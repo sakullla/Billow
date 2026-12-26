@@ -66,9 +66,13 @@ object BillowShortcuts {
             putExtra(EXTRA_TAP, toggle)
         }
 
-    /** A tile tap on a cold process: start Tauri in the background and connect. */
+    /**
+     * A tile tap on a cold process: start Tauri in the background and connect.
+     * It targets [TileLaunchActivity] rather than MainActivity directly because
+     * only the translucent trampoline avoids the system starting window/splash.
+     */
     fun backgroundTapIntent(context: Context): Intent =
-        Intent(context, MainActivity::class.java).apply {
+        Intent(context, TileLaunchActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or
                 Intent.FLAG_ACTIVITY_SINGLE_TOP or
                 Intent.FLAG_ACTIVITY_NO_ANIMATION

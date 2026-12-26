@@ -70,6 +70,17 @@
             <!-- DEEP LINK PLUGIN. AUTO-GENERATED. DO NOT REMOVE. -->
         </activity>
 
+        <!-- Invisible launcher for a cold Quick Settings tile tap. Forwarding
+             through this translucent activity keeps the system from creating a
+             splash/starting window before MainActivity hides itself. -->
+        <activity
+            android:name=".TileLaunchActivity"
+            android:exported="false"
+            android:theme="@style/Theme.billow.Translucent"
+            android:noHistory="true"
+            android:launchMode="singleTop"
+            android:configChanges="orientation|keyboardHidden|keyboard|screenSize|locale|smallestScreenSize|screenLayout|uiMode" />
+
         <activity
             android:name=".QrScannerActivity"
             android:exported="false"

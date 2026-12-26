@@ -3,4 +3,15 @@
     <style name="Theme.billow" parent="Theme.Material3.DayNight.NoActionBar">
         <!-- Customize your theme here. -->
     </style>
+
+    <!-- Zero-window trampoline theme for a cold Quick Settings tile tap.
+         WindowManager skips the starting window/splash for translucent
+         activities (ActivityRecord.validateStartingWindowTheme), so the tap
+         can start Tauri in the background without flashing any window. -->
+    <style name="Theme.billow.Translucent" parent="Theme.billow">
+        <item name="android:windowIsTranslucent">true</item>
+        <item name="android:windowBackground">@android:color/transparent</item>
+        <item name="android:windowDisablePreview">true</item>
+        <item name="android:backgroundDimEnabled">false</item>
+    </style>
 </resources>

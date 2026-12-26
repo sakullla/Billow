@@ -19,10 +19,12 @@ import android.util.Log
  * after the process was restarted for the tap. In a warm process a tap only
  * toggles the connection and never leaves Quick Settings. Android has no way
  * to run Tauri without an Activity, so on a cold process the tile asks the
- * system to start MainActivity behind the panel and collapse Quick Settings
- * once the activity starts (API 34+ uses the PendingIntent overload, API 24–33
- * the legacy Intent overload). MainActivity hides its window, moves itself
- * behind the current task and finishes the same tap once the runtime is ready.
+ * system to start the zero-window TileLaunchActivity behind the panel and
+ * collapse Quick Settings once it starts (API 34+ uses the PendingIntent
+ * overload, API 24–33 the legacy Intent overload). TileLaunchActivity forwards
+ * the tap to MainActivity after the process is already running, which hides its
+ * window, moves itself behind the current task and finishes the same tap once
+ * the runtime is ready.
  */
 class BillowTileService : TileService() {
     private val main = Handler(Looper.getMainLooper())
