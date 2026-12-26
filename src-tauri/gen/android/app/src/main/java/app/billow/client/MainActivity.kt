@@ -85,11 +85,14 @@ class MainActivity : TauriActivity() {
                 // Move the task back before Tauri initializes so SystemUI cancels
                 // the tile launch transition early and the hidden activity stays
                 // behind the launcher instead of covering Quick Settings.
-                earlyBackMove = moveTaskToBack(true)
-                if (earlyBackMove) {
-                    @Suppress("DEPRECATION")
-                    overridePendingTransition(0, 0)
+                if (!earlyBackMove) {
+                    earlyBackMove = moveTaskToBack(true)
+                    if (earlyBackMove) {
+                        @Suppress("DEPRECATION")
+                        overridePendingTransition(0, 0)
+                    }
                 }
+                if (earlyBackMove) BillowTileService.notifyBackgroundMoveDone()
             }
         }
         super.onCreate(savedInstanceState)
@@ -177,6 +180,7 @@ class MainActivity : TauriActivity() {
                     movedToBack = true
                     @Suppress("DEPRECATION")
                     overridePendingTransition(0, 0)
+                    BillowTileService.notifyBackgroundMoveDone()
                 } else {
                     // Never leave an invisible foreground activity behind if the
                     // platform refused to move the task back.

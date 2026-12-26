@@ -146,28 +146,37 @@ class BillowTileService : TileService() {
 
     /**
      * SystemUI hides Quick Settings for the tile launch transition. MainActivity
-     * moves its task back early so the transition is cancelled, but the panel
-     * becomes expandable only after that transition settles. Try a bounded
-     * number of expand requests from a worker thread (the main thread is busy
-     * starting Tauri). The retry loop stops as soon as the panel reports it is
-     * listening again, a deterministic platform failure is seen, or the user
-     * starts another action (tap, long press, normal launch).
+     * hides its window and moves its task back as soon as it starts; once that
+     * move has been issued, try a bounded number of expand requests from a
+     * worker thread (the main thread is busy starting Tauri). Wait for that
+     * signal instead of counting from the tap so slow cold starts do not spend
+     * their retry budget while the hidden activity is still launching. The loop
+     * stops as soon as the panel reports it is listening again, a deterministic
+     * platform failure is seen, or the user starts another action (tap, long
+     * press, normal launch).
      */
     private fun reopenQuickSettings() {
         val generation: Int
         synchronized(qsReopenLock) {
             generation = ++qsReopenGeneration
             qsReopenActive = true
+            qsReopenMoveDone = false
             qsReopenSawStop = false
+            qsReopenAttempted = false
         }
         val appContext = applicationContext
         Thread {
             var attempts = 0
             try {
+                if (!awaitBackgroundMove(generation)) return@Thread
                 SystemClock.sleep(QS_REOPEN_FIRST_DELAY_MS)
                 while (attempts < QS_REOPEN_ATTEMPTS) {
                     if (!isQuickSettingsReopenActive(generation)) return@Thread
-                    if (!QsPanel.expandQuickSettings(appContext)) {
+                    synchronized(qsReopenLock) {
+                        qsReopenAttempted = true
+                    }
+                    val ok = QsPanel.expandQuickSettings(appContext)
+                    if (!ok) {
                         finishQuickSettingsReopen(generation)
                         return@Thread
                     }
@@ -180,11 +189,31 @@ class BillowTileService : TileService() {
         }.start()
     }
 
+    private fun awaitBackgroundMove(generation: Int): Boolean {
+        val deadline = SystemClock.uptimeMillis() + QS_REOPEN_MOVE_TIMEOUT_MS
+        synchronized(qsReopenLock) {
+            while (qsReopenActive && qsReopenGeneration == generation && !qsReopenMoveDone) {
+                val remaining = deadline - SystemClock.uptimeMillis()
+                if (remaining <= 0) break
+                try {
+                    qsReopenLock.wait(remaining)
+                } catch (_: InterruptedException) {
+                    return false
+                }
+            }
+            return qsReopenActive && qsReopenGeneration == generation
+        }
+    }
+
     private fun onQsPanelListening() {
         synchronized(qsReopenLock) {
-            if (!qsReopenActive || !qsReopenSawStop) return
+            // Ignore a transient listening callback until at least one expand
+            // attempt has been issued; otherwise a rebind during the launch
+            // transition can cancel recovery before it ever runs.
+            if (!qsReopenActive || !qsReopenSawStop || !qsReopenAttempted) return
             qsReopenGeneration++
             qsReopenActive = false
+            qsReopenLock.notifyAll()
         }
     }
 
@@ -232,13 +261,16 @@ class BillowTileService : TileService() {
         private const val BACKGROUND_TAP_REQUEST_CODE = 5
         private const val POLL_INTERVAL_MS = 200L
         private const val POLL_TIMEOUT_MS = 20_000L
+        private const val QS_REOPEN_MOVE_TIMEOUT_MS = 3_000L
         private const val QS_REOPEN_FIRST_DELAY_MS = 200L
-        private const val QS_REOPEN_INTERVAL_MS = 90L
+        private const val QS_REOPEN_INTERVAL_MS = 100L
         private const val QS_REOPEN_ATTEMPTS = 8
-        private val qsReopenLock = Any()
+        private val qsReopenLock = java.lang.Object()
         private var qsReopenGeneration = 0
         private var qsReopenActive = false
+        private var qsReopenMoveDone = false
         private var qsReopenSawStop = false
+        private var qsReopenAttempted = false
 
         private fun isQuickSettingsReopenActive(generation: Int): Boolean =
             synchronized(qsReopenLock) {
@@ -257,6 +289,20 @@ class BillowTileService : TileService() {
                 if (!qsReopenActive) return
                 qsReopenGeneration++
                 qsReopenActive = false
+                qsReopenLock.notifyAll()
+            }
+        }
+
+        /**
+         * MainActivity has issued its early moveTaskToBack(); start the bounded
+         * Quick Settings reopen attempts from that point, tied to the transition
+         * cancellation.
+         */
+        fun notifyBackgroundMoveDone() {
+            synchronized(qsReopenLock) {
+                if (!qsReopenActive) return
+                qsReopenMoveDone = true
+                qsReopenLock.notifyAll()
             }
         }
 
