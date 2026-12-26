@@ -47,6 +47,10 @@ class BillowVpnService : VpnService() {
     @Volatile
     private var blocking = false
 
+    /** True while Builder.establish() / native fd handoff is in progress. */
+    @Volatile
+    private var establishing = false
+
     private fun enterForeground(status: BillowStatus.Status) {
         val notif = notification(status)
         if (Build.VERSION.SDK_INT >= 34) {
@@ -79,7 +83,9 @@ class BillowVpnService : VpnService() {
     override fun onDestroy() {
         val closed = closeTunnel()
         stopForeground(STOP_FOREGROUND_REMOVE)
-        if (BillowStatus.service === this) BillowStatus.service = null
+        synchronized(BillowStatus::class.java) {
+            if (BillowStatus.service === this) BillowStatus.service = null
+        }
         if (closed != null) {
             BillowVpnBridge.reportServiceDestroyed(closed)
         }
@@ -127,6 +133,10 @@ class BillowVpnService : VpnService() {
         if (!established) {
             BillowVpnBridge.reportFd(request, -1)
             stopIfNoTunnel(startId)
+        } else {
+            // A CONNECTED publish can race the fd handoff. Redraw once the TUN
+            // is adopted so the tile reflects the live tunnel even then.
+            BillowStatus.refreshSurfaces(this)
         }
         return START_NOT_STICKY
     }
@@ -171,6 +181,9 @@ class BillowVpnService : VpnService() {
 
     /** True while this process owns a live TUN; false after revoke or process death. */
     internal fun hasTunnel(): Boolean = tunnel != null
+
+    /** True while the live service is still creating its TUN. */
+    internal fun isEstablishing(): Boolean = establishing
 
     /** Re-render the foreground notification after Rust published a new status. */
     fun render(status: BillowStatus.Status) {
@@ -222,6 +235,16 @@ class BillowVpnService : VpnService() {
 
     @Synchronized
     private fun establishTun(packages: List<String>, only: Boolean, captureIpv6: Boolean, request: Long): Boolean {
+        establishing = true
+        return try {
+            establishTunLocked(packages, only, captureIpv6, request)
+        } finally {
+            establishing = false
+        }
+    }
+
+    @Synchronized
+    private fun establishTunLocked(packages: List<String>, only: Boolean, captureIpv6: Boolean, request: Long): Boolean {
         val builder = Builder()
             .setSession("Billow")
             .setMtu(1500)

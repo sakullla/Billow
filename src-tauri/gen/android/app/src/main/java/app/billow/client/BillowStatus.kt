@@ -68,8 +68,12 @@ object BillowStatus {
     @Volatile
     var service: BillowVpnService? = null
 
-    @Synchronized
-    fun current(context: Context): Status {
+    fun current(context: Context): Status = synchronized(BillowStatus::class.java) {
+        currentLocked(context)
+    }
+
+    /** Caller must hold [BillowStatus]'s class lock. */
+    private fun currentLocked(context: Context): Status {
         cached?.let { return it }
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val status = Status(
@@ -92,22 +96,33 @@ object BillowStatus {
      * [current] reconciled with the live tunnel. A tile or widget process started
      * after the OS killed Billow's VpnService must not show the old "connected"
      * preference as lit; it has no tunnel in this process, so report disconnected.
+     * While a live service is still creating its TUN, show "connecting" without
+     * discarding the live snapshot; once the TUN exists, the next render sees it.
      */
-    @Synchronized
     fun reconciled(context: Context): Status {
-        val status = current(context)
-        // A live service may not have adopted the TUN yet while a fresh
-        // CONNECTED publish is in flight; only a restarted process with no
-        // service at all is stale.
-        if (status.state != CONNECTED || service != null || BillowVpnService.tunnelActive()) return status
-        val live = status.copy(state = DISCONNECTED, reason = "")
-        cached = live
-        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-            .putString(KEY_STATE, DISCONNECTED)
-            .putString(KEY_REASON, "")
-            .apply()
-        refreshTile(context)
-        return live
+        var staleCorrected = false
+        val result = synchronized(BillowStatus::class.java) {
+            val status = currentLocked(context)
+            if (status.state != CONNECTED || BillowVpnService.tunnelActive()) {
+                return@synchronized status
+            }
+            val vpn = service
+            if (vpn != null && vpn.isEstablishing()) {
+                return@synchronized status.copy(state = CONNECTING, reason = "")
+            }
+            // No live tunnel: a failed or restored service must not keep an
+            // active tile. Correct the shared snapshot and persisted state.
+            val live = status.copy(state = DISCONNECTED, reason = "")
+            cached = live
+            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                .putString(KEY_STATE, DISCONNECTED)
+                .putString(KEY_REASON, "")
+                .apply()
+            staleCorrected = true
+            live
+        }
+        if (staleCorrected) refreshTile(context)
+        return result
     }
 
     /**
@@ -166,7 +181,6 @@ object BillowStatus {
      * with `node`, `delay_ms` (negative = unknown) and `mode` appended.
      */
     @JvmStatic
-    @Synchronized
     fun publish(
         context: Context,
         state: String,
@@ -179,32 +193,45 @@ object BillowStatus {
         delayMs: Long,
         mode: String,
     ) {
-        val previous = current(context)
-        val status = Status(state, profile, up, down, language, reason, node, delayMs, mode)
-        cached = status
-        // Only the widget displays volatile rates. Persist fields that are still
-        // meaningful after a process restart and update the other surfaces when
-        // the fields they show change.
-        val stateChanged = previous.state != state
-        val languageChanged = previous.language != language
-        val profileChanged = previous.profile != profile
-        val reasonChanged = previous.reason != reason
-        val nodeChanged = previous.node != node
-        val modeChanged = previous.mode != mode
-        if (stateChanged || languageChanged || profileChanged || reasonChanged || nodeChanged || modeChanged) {
-            context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
-                .putString(KEY_STATE, status.state)
-                .putString(KEY_PROFILE, status.profile)
-                .putString(KEY_LANGUAGE, status.language)
-                .putString(KEY_REASON, status.reason)
-                .putString(KEY_NODE, status.node)
-                .putString(KEY_MODE, status.mode)
-                .apply()
+        var stateChanged = false
+        var languageChanged = false
+        var profileChanged = false
+        var reasonChanged = false
+        var previousState = ""
+        var serviceToRender: BillowVpnService? = null
+        lateinit var status: Status
+        synchronized(BillowStatus::class.java) {
+            val previous = currentLocked(context)
+            status = Status(state, profile, up, down, language, reason, node, delayMs, mode)
+            cached = status
+            // Only the widget displays volatile rates. Persist fields that are still
+            // meaningful after a process restart and update the other surfaces when
+            // the fields they show change.
+            stateChanged = previous.state != state
+            languageChanged = previous.language != language
+            profileChanged = previous.profile != profile
+            reasonChanged = previous.reason != reason
+            val nodeChanged = previous.node != node
+            val modeChanged = previous.mode != mode
+            if (stateChanged || languageChanged || profileChanged || reasonChanged || nodeChanged || modeChanged) {
+                context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+                    .putString(KEY_STATE, status.state)
+                    .putString(KEY_PROFILE, status.profile)
+                    .putString(KEY_LANGUAGE, status.language)
+                    .putString(KEY_REASON, status.reason)
+                    .putString(KEY_NODE, status.node)
+                    .putString(KEY_MODE, status.mode)
+                    .apply()
+            }
+            previousState = previous.state
+            serviceToRender = service
         }
+        // Update other surfaces outside the status lock so their callbacks can
+        // never re-enter a half-updated snapshot.
         if (stateChanged || languageChanged) refreshTile(context)
         BillowWidgetProvider.refresh(context)
-        if (stateChanged || profileChanged || languageChanged) service?.render(status)
-        if (stateChanged || reasonChanged) announceFailure(context, previous.state, status)
+        if (stateChanged || profileChanged || languageChanged) serviceToRender?.render(status)
+        if (stateChanged || reasonChanged) announceFailure(context, previousState, status)
     }
 
     fun ensureChannel(context: Context, channel: String, name: String, importance: Int) {
@@ -229,6 +256,12 @@ object BillowStatus {
 
     private fun refreshTile(context: Context) {
         BillowTileService.refresh(context)
+    }
+
+    /** A TUN just became live; redraw surfaces that may have rendered "connecting". */
+    internal fun refreshSurfaces(context: Context) {
+        refreshTile(context)
+        BillowWidgetProvider.refresh(context)
     }
 
     /**
