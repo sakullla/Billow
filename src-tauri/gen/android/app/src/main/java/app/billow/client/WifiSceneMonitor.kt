@@ -24,12 +24,14 @@ import java.lang.ref.WeakReference
 
 // Accessed under the monitor lock. Only losing the last network confirms departure.
 internal class WifiNetworkEvents {
-    private val active = linkedMapOf<Long, String?>()
+    private val active = mutableMapOf<Long, String?>()
+    private var preferred: Long? = null
     private var confirmedLoss = false
     private var sequence = 0L
     fun nextOrder() = ++sequence
     fun clear() {
         active.clear()
+        preferred = null
         confirmedLoss = false
     }
     fun ssid(handle: Long) = active[handle]
@@ -37,12 +39,20 @@ internal class WifiNetworkEvents {
         confirmedLoss = false
         active[handle] = ssid
     }
-    fun current(enumerated: Long? = null) = enumerated ?: active.keys.lastOrNull() ?: if (confirmedLoss) 0L else UNKNOWN
-    fun lost(handle: Long): Long {
-        if (!active.containsKey(handle)) return current()
+    // A VPN can hide the physical default. Keep an existing choice among
+    // multiple candidates; neither callback nor allNetworks order is priority.
+    fun current(primary: Long? = null, enumerated: Collection<Long> = emptyList()): Long {
+        val handle = primary ?: preferred ?: enumerated.minOrNull()
+            ?: return active.keys.minOrNull() ?: if (confirmedLoss) 0L else UNKNOWN
+        preferred = handle
+        available(handle, active[handle])
+        return handle
+    }
+    fun lost(handle: Long) {
+        if (!active.containsKey(handle)) return
         active.remove(handle)
+        if (preferred == handle) preferred = null
         confirmedLoss = active.isEmpty()
-        return current()
     }
 
     companion object {
@@ -115,6 +125,7 @@ object WifiSceneMonitor {
                 // Joining Wi-Fi while backgrounded caches a redacted null SSID; re-register
                 // in foreground so Android replays unredacted WifiInfo via FLAG_INCLUDE_LOCATION_INFO.
                 reregisterNetworkCallbackLocked(appContext, true)
+                networks.current(probe.handle)
             }
             prepareReportLocked(probe, force = false)
         }
@@ -410,7 +421,7 @@ object WifiSceneMonitor {
         val permission = permissionState(appContext)
         val report = synchronized(lock) {
             if (!started || networkCallback !== callback) return
-            val handle = if (present) {
+            if (present) {
                 val nextSsid = when {
                     permission != PERMISSION_GRANTED -> null
                     ssid != null -> ssid
@@ -418,14 +429,11 @@ object WifiSceneMonitor {
                     else -> null
                 }
                 networks.available(networkHandle, nextSsid)
-                networks.current()
             } else {
                 networks.lost(networkHandle)
             }
-            val name = if (permission == PERMISSION_GRANTED && handle > 0L) {
-                networks.ssid(handle) ?: if (Build.VERSION.SDK_INT < 31) queryLegacyWifiManagerSsid(appContext) else null
-            } else null
-            prepareReportLocked(Sample(handle, name, permission), force = false)
+            val sample = sampleLocked(appContext, permission, lost = if (present) null else networkHandle)
+            prepareReportLocked(sample, force = false)
         }
         report?.let(::dispatchNative)
     }
@@ -434,28 +442,28 @@ object WifiSceneMonitor {
     @Keep
     @JvmStatic
     fun tileWifiEvent(context: Context): LongArray = synchronized(lock) {
-        val cm = context.getSystemService(ConnectivityManager::class.java)
-        val handle = networks.current(cm?.let { findPhysicalWifiNetworks(it).firstOrNull()?.first?.networkHandle })
-        if (started && handle > 0L) networks.available(handle, networks.ssid(handle))
+        val handle = sampleLocked(context, PERMISSION_UNKNOWN).handle
         // An already queued report can now be obsolete, even for the same handle.
         lastReport = null
         longArrayOf(networks.nextOrder(), handle)
     }
 
-    private fun sampleLocked(appContext: Context, permission: String): Sample {
-        val physicalWifi = appContext.getSystemService(ConnectivityManager::class.java)
-            ?.let(::findPhysicalWifiNetworks).orEmpty()
-        val primary = physicalWifi.firstOrNull()
-        val handle = networks.current(primary?.first?.networkHandle)
+    private fun sampleLocked(appContext: Context, permission: String, lost: Long? = null): Sample {
+        val cm = appContext.getSystemService(ConnectivityManager::class.java)
+        val physicalWifi = mutableMapOf<Long, NetworkCapabilities>()
+        val primary = cm?.let { findPhysicalWifiNetworks(it, physicalWifi) }
+        if (lost != null) physicalWifi.remove(lost)
+        // A cold tile without a registered callback cannot observe future losses.
+        val events = if (started) networks else WifiNetworkEvents()
+        val handle = events.current(primary?.takeUnless { it == lost }, physicalWifi.keys)
         if (permission != PERMISSION_GRANTED) return Sample(handle, null, permission)
         // Never borrow a secondary network's SSID for the primary handle.
-        val ssid = networks.ssid(handle) ?: extractSsidFromCapabilities(primary?.second)
-            ?: if (physicalWifi.size == 1) queryLegacyWifiManagerSsid(appContext) else null
+        val ssid = events.ssid(handle) ?: extractSsidFromCapabilities(physicalWifi[handle])
+            ?: if (physicalWifi.size == 1 && handle in physicalWifi) queryLegacyWifiManagerSsid(appContext) else null
         return Sample(handle, ssid, permission)
     }
 
-    private fun findPhysicalWifiNetworks(cm: ConnectivityManager): List<Pair<Network, NetworkCapabilities>> {
-        val result = mutableListOf<Pair<Network, NetworkCapabilities>>()
+    private fun findPhysicalWifiNetworks(cm: ConnectivityManager, result: MutableMap<Long, NetworkCapabilities>): Long? {
         val active = try {
             cm.activeNetwork
         } catch (_: Throwable) {
@@ -468,7 +476,7 @@ object WifiSceneMonitor {
                 null
             }
             if (caps != null && isPhysicalWifi(caps)) {
-                result.add(active to caps)
+                result[active.networkHandle] = caps
             }
         }
         @Suppress("DEPRECATION")
@@ -485,10 +493,10 @@ object WifiSceneMonitor {
                 null
             } ?: continue
             if (isPhysicalWifi(caps)) {
-                result.add(network to caps)
+                result[network.networkHandle] = caps
             }
         }
-        return result
+        return active?.networkHandle?.takeIf { it in result }
     }
 
     private fun isPhysicalWifi(caps: NetworkCapabilities): Boolean =
