@@ -1385,6 +1385,7 @@ defineExpose({ store })
       :open="paletteOpen"
       :compact="compact"
       :packet-tunnel="store.snapshot.value.packet_tunnel"
+      :offline-node-test="snap.offline_node_test"
       :platform="store.isIos.value ? 'ios' : isAndroid ? 'android' : 'desktop'"
       :connected="store.connected.value"
       :kernel-running="snap.kernel_running"

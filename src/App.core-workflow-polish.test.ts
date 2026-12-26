@@ -204,7 +204,7 @@ describe('Core workflow polish (R1–R2)', () => {
       expect(storeOf(wrapper).snapshot.value.node_catalog.find((g) => g.name === '节点选择')!.now).toBe(targetName)
     })
 
-    it('supports pinning and unfixing an automatic group, and disables test/unfix when disconnected', async () => {
+    it('supports pinning and unfixing an automatic group, keeps testing available offline, and disables pin controls when disconnected', async () => {
       const { wrapper, backend } = await mountApp()
       await connect(wrapper)
       const unfixSpy = vi.spyOn(backend, 'unfixGroup')
@@ -223,9 +223,11 @@ describe('Core workflow polish (R1–R2)', () => {
       await settle(1200)
       await wrapper.find('[data-testid="groups-card"] [data-group="自动选择"]').trigger('click')
       await flushPromises()
-      expect(body().find('[data-testid="node-picker-test"]').attributes('disabled')).toBeDefined()
+      expect(body().find('[data-testid="node-picker-test"]').attributes('disabled')).toBeUndefined()
+      expect(body().find('[data-testid="node-picker-test"]').attributes('title')).toContain('测试该组延迟')
       expect(body().find('[data-testid="node-picker-unfix"]').attributes('disabled')).toBeDefined()
-      expect(body().find('[data-testid="node-picker-offline-hint"]').text()).toContain('连接后才能固定节点')
+      expect(body().find('[data-testid="node-picker-offline-hint"]').text()).toContain('未连接时可测速')
+      expect(body().find('[data-testid="node-picker-offline-hint"]').text()).toContain('固定节点或恢复自动仍需连接')
       const offlineAutoRow = body().find('[data-testid="picker-node-香港 01"]')
       expect(offlineAutoRow.attributes('disabled')).toBeDefined()
       expect(offlineAutoRow.attributes('title')).toContain('内核没有运行，连接后才能固定节点')
@@ -540,7 +542,7 @@ describe('Core workflow polish (R3–R4)', () => {
       expect(wrapper.find('[data-group-card="自动选择"]').exists()).toBe(true)
       expect(wrapper.find('[data-group-card="自动选择"]').classes()).toContain('open')
 
-      // Disconnect -> test disabled with 未连接; auto-group pin disabled with 未连接
+      // Disconnect -> auto-group pin disabled with 未连接; latency test stays available offline
       void storeOf(wrapper).disconnect()
       await settle(1200)
       await wrapper.find('[data-group-card="自动选择"] [data-node="香港 01"]').trigger('contextmenu')
@@ -548,8 +550,8 @@ describe('Core workflow polish (R3–R4)', () => {
       expect(menu().find('[data-menu-item="pick"]').text()).toContain('固定此节点')
       expect(menu().find('[data-menu-item="pick"]').attributes('aria-disabled')).toBe('true')
       expect(menu().find('[data-menu-item="pick"]').text()).toContain('未连接')
-      expect(menu().find('[data-menu-item="test"]').attributes('aria-disabled')).toBe('true')
-      expect(menu().find('[data-menu-item="test"]').text()).toContain('未连接')
+      expect(menu().find('[data-menu-item="test"]').attributes('aria-disabled')).toBeUndefined()
+      expect(menu().find('[data-menu-item="test"]').text()).toContain('测试延迟')
 
       // English localization in ContextMenu
       locale.value = 'en'
@@ -1296,12 +1298,12 @@ describe('T3: Home takeover, profile sheet search/refresh, group pinning & NodeP
     await flushPromises()
     const offlineTestBtn = body().find('[data-testid="picker-test-node-日本 01"]')
     expect(offlineTestBtn.exists()).toBe(true)
-    expect(offlineTestBtn.attributes('disabled')).toBeDefined()
-    expect(offlineTestBtn.attributes('title')).toContain('连接后才能测速')
+    expect(offlineTestBtn.attributes('disabled')).toBeUndefined()
+    expect(offlineTestBtn.attributes('title')).toContain('测试延迟')
     testNodeSpy.mockClear()
     await offlineTestBtn.trigger('click')
-    await flushPromises()
-    expect(testNodeSpy).not.toHaveBeenCalled()
+    await settle(300)
+    expect(testNodeSpy).toHaveBeenCalledWith('日本 01')
   })
 
   it('R3/R4: supports cancelling in-flight latency test, retesting timed-out nodes, and gating Home traffic stats entry', async () => {

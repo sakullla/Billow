@@ -230,6 +230,24 @@ describe('ProxiesView native layout', () => {
     }
   })
 
+  it('only offers disconnected speed tests when the backend can start a probe kernel', async () => {
+    const { wrapper, store } = await mountProxies()
+    store.snapshot.value = { ...store.snapshot.value, connected: false, kernel_running: false, offline_node_test: true }
+    await flushPromises()
+    expect(wrapper.get('[data-testid="test-all"]').classes()).toContain('ghost')
+    expect(wrapper.get('[data-testid="proxies-connect-bar"]').text()).toContain('测速可用')
+    expect(wrapper.get('[data-testid="test-group-节点选择"]').attributes('disabled')).toBeUndefined()
+    expect(wrapper.get('[data-testid="test-node-香港 01"]').attributes('disabled')).toBeUndefined()
+
+    store.snapshot.value = { ...store.snapshot.value, offline_node_test: false }
+    await flushPromises()
+    expect(wrapper.find('[data-testid="test-all"]').exists()).toBe(false)
+    expect(wrapper.get('[data-testid="proxies-connect-bar"]').text()).toContain('连接后即可测速')
+    expect(wrapper.get('[data-testid="test-group-节点选择"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="test-node-香港 01"]').attributes('disabled')).toBeDefined()
+    expect(wrapper.get('[data-testid="test-node-香港 01"]').attributes('title')).toBe('连接后才能测速')
+  })
+
   it('shows speed test progress in place and lets the user cancel it', async () => {
     const { wrapper, store } = await mountProxies()
     const testAll = vi.spyOn(store, 'testAll').mockResolvedValue(undefined as never)

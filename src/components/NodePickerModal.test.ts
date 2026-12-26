@@ -94,6 +94,33 @@ afterEach(() => {
 })
 
 describe('NodePickerModal R6 parity (name sort, protocol/region chips, favorites)', () => {
+  it('gates disconnected latency tests on the backend offline-probe capability', async () => {
+    const { store } = await mountPicker()
+    const testGroupButton = () => findEl('[data-testid="node-picker-test"]') as HTMLButtonElement
+    const testNodeButton = () => findEl('[data-testid="picker-test-node-🇭🇰 香港 01"]') as HTMLButtonElement
+
+    store.snapshot.value = { ...store.snapshot.value, connected: false, kernel_running: false, offline_node_test: true }
+    await flushPromises()
+    expect(testGroupButton().disabled).toBe(false)
+    expect(testNodeButton().disabled).toBe(false)
+
+    store.snapshot.value = { ...store.snapshot.value, offline_node_test: false }
+    await flushPromises()
+    expect(testGroupButton().disabled).toBe(true)
+    expect(testNodeButton().disabled).toBe(true)
+    expect(testNodeButton().title).toBe('连接后才能测速')
+    expect(findEl('[data-testid="node-picker-offline-hint"]').textContent).toContain('未连接时无法测速或恢复自动，连接后可用。')
+  })
+
+  it('offers retest-failed while disconnected when offline probe is supported', async () => {
+    const { store } = await mountPicker()
+    store.snapshot.value = { ...store.snapshot.value, connected: false, kernel_running: false, offline_node_test: true }
+    await flushPromises()
+    const retestSpy = vi.spyOn(store, 'retestFailedNodes').mockResolvedValue(undefined)
+    findEl('[data-testid="node-picker-retest-failed"]').click()
+    expect(retestSpy).toHaveBeenCalledWith('节点选择')
+  })
+
   it('supports name sort with localStorage persistence and safe fallback on corrupt storage', async () => {
     localStorage.setItem('billow:node-picker-sort', 'not-valid-json')
     await mountPicker()
