@@ -7264,7 +7264,7 @@ static ANDROID_APP: Mutex<Option<AppHandle>> = Mutex::new(None);
 static ANDROID_CONNECTING: AtomicBool = AtomicBool::new(false);
 
 #[cfg(target_os = "android")]
-static ANDROID_PENDING_WIFI_OVERRIDE: AtomicBool = AtomicBool::new(false);
+static ANDROID_PENDING_WIFI_OVERRIDE: Mutex<Option<i64>> = Mutex::new(None);
 
 #[cfg(target_os = "android")]
 fn android_app() -> Option<AppHandle> {
@@ -7604,7 +7604,11 @@ fn android_tap(in_app: bool) -> i32 {
         in_app,
     ) {
         takeover::TapPlan::Toggle => {
-            ANDROID_PENDING_WIFI_OVERRIDE.store(true, Ordering::Release);
+            let network = wifi_scene::android_wifi_handle().unwrap_or_else(|error| {
+                eprintln!("Billow Wi-Fi handle unavailable: {error}");
+                0
+            });
+            *lock_mutex(&ANDROID_PENDING_WIFI_OVERRIDE) = Some(network);
             let handle = app.clone();
             tauri::async_runtime::spawn_blocking(move || {
                 apply_android_wifi_override(&handle);
@@ -7965,6 +7969,8 @@ pub extern "system" fn Java_app_billow_client_BillowVpnBridge_nativeWidgetPresen
 pub extern "system" fn Java_app_billow_client_WifiSceneMonitor_nativeWifiSsidChanged(
     mut env: jni::JNIEnv,
     _class: jni::objects::JClass,
+    order: i64,
+    network: i64,
     ssid: jni::objects::JString,
     permission: jni::objects::JString,
 ) {
@@ -7984,7 +7990,7 @@ pub extern "system" fn Java_app_billow_client_WifiSceneMonitor_nativeWifiSsidCha
         // Offload off Android's mainHandler thread so locking ProfileStore or
         // toggling VPN never blocks the UI thread or causes ANRs.
         tauri::async_runtime::spawn_blocking(move || {
-            handle_observed_wifi_scene(&app, ssid_text.as_deref(), perm);
+            handle_observed_wifi_scene(&app, order, network, ssid_text.as_deref(), perm);
         });
     }
 }
@@ -8345,10 +8351,8 @@ fn apply_android_wifi_override(app: &AppHandle) {
     let Some(store) = app.try_state::<WifiSceneStore>() else { return };
     let status = {
         let mut rt = lock_mutex(&store.runtime);
-        if !ANDROID_PENDING_WIFI_OVERRIDE.swap(false, Ordering::AcqRel) {
-            return;
-        }
-        rt.machine.note_tile_override();
+        let Some(network) = lock_mutex(&ANDROID_PENDING_WIFI_OVERRIDE).take() else { return };
+        rt.machine.note_tile_override(network);
         rt.machine.status()
     };
     let _ = app.emit("wifi-scene-changed", status);
@@ -8434,9 +8438,11 @@ fn sync_ios_on_demand_from_store(app: &AppHandle) {
     }
 }
 
-#[allow(dead_code)]
+#[cfg(target_os = "android")]
 fn handle_observed_wifi_scene(
     app: &AppHandle,
+    order: i64,
+    network: i64,
     ssid: Option<&str>,
     permission: wifi_scene::PermissionState,
 ) {
@@ -8446,7 +8452,9 @@ fn handle_observed_wifi_scene(
     let (connected, mode) = current_connection_and_mode(app);
     let (effect, status, should_spawn_debouncer) = {
         let mut rt = lock_mutex(&store.runtime);
-        let effect = rt.machine.observe(
+        let effect = rt.machine.observe_android(
+            order,
+            network,
             ssid,
             permission,
             std::time::Instant::now(),
