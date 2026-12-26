@@ -7253,8 +7253,9 @@ fn on_window_event(app: &AppHandle, label: &str, event: tauri::WindowEvent) {
 // from here after it changed.
 // ---------------------------------------------------------------------------
 
-/// Set once the Tauri runtime exists. A tile tap before that opens the app,
-/// which is also the only place the VPN permission dialog can appear (R41).
+/// Set once the Tauri runtime exists. A tile tap before that cannot toggle and
+/// stays on the panel; the widget can still open the app, which is also the
+/// only place the VPN permission dialog can appear (R41).
 #[cfg(target_os = "android")]
 static ANDROID_APP: Mutex<Option<AppHandle>> = Mutex::new(None);
 
@@ -7583,8 +7584,10 @@ fn open_page(app: &AppHandle, target: &str) {
 ///
 /// 0 = handled in the background, 1 = the app has to show a page (or ask for the
 /// VPN permission), 2 = the runtime is not ready yet, try again after it starts.
+/// `allow_open` false is the tile path: it toggles when possible and never
+/// navigates or stores a page to open later.
 #[cfg(target_os = "android")]
-fn android_tap(in_app: bool) -> i32 {
+fn android_tap(in_app: bool, allow_open: bool) -> i32 {
     let Some(app) = android_app() else {
         return 2;
     };
@@ -7624,7 +7627,9 @@ fn android_tap(in_app: bool) -> i32 {
             0
         }
         takeover::TapPlan::OpenProfiles => {
-            open_page(&app, "profiles");
+            if allow_open {
+                open_page(&app, "profiles");
+            }
             1
         }
         takeover::TapPlan::OpenForConsent => 1,
@@ -7638,8 +7643,9 @@ pub extern "system" fn Java_app_billow_client_BillowVpnBridge_nativeTap(
     _env: *mut std::ffi::c_void,
     _class: *mut std::ffi::c_void,
     in_app: i32,
+    allow_open: i32,
 ) -> i32 {
-    android_tap(in_app != 0)
+    android_tap(in_app != 0, allow_open != 0)
 }
 
 /// The system revoked our VPN permission: disconnect and keep the app, the tile,

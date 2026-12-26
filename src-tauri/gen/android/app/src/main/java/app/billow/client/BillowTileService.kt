@@ -9,8 +9,9 @@ import android.service.quicksettings.TileService
  * runs the same connection toggle as the tray (R41).
  *
  * The tile renders the status Rust published, so it keeps showing the truth
- * after the process was restarted for the tap, and a tap that needs a profile or
- * the VPN permission opens Billow instead of failing silently.
+ * after the process was restarted for the tap. A tap only toggles the
+ * connection and never leaves Quick Settings: when a profile, VPN permission
+ * or the native runtime is unavailable the tile simply keeps its current state.
  */
 class BillowTileService : TileService() {
     override fun onStartListening() {
@@ -20,24 +21,7 @@ class BillowTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
-        BillowShortcuts.tap(false) { result ->
-            if (result == BillowShortcuts.HANDLED) {
-                render()
-            } else {
-                // No profile (profiles page) or no VPN permission (the activity
-                // runs the system dialog, R41).
-                open()
-            }
-        }
-    }
-
-    private fun open() {
-        if (Build.VERSION.SDK_INT >= 34) {
-            startActivityAndCollapse(BillowShortcuts.activityIntent(this, 3, true))
-        } else {
-            @Suppress("DEPRECATION")
-            startActivityAndCollapse(BillowShortcuts.launchIntent(this, true))
-        }
+        BillowShortcuts.tap(false, allowOpen = false) { render() }
     }
 
     private fun render() {

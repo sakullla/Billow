@@ -469,10 +469,11 @@ class BillowVpnBridge {
          * One tap on the tile or the widget switch, answered by Rust (R41):
          * 0 = handled, 1 = the app has to show a page, 2 = the runtime is not
          * loaded yet (a tap can start the process before Tauri is up).
+         * [allowOpen] false makes the tile-only path avoid page navigation.
          */
         @JvmStatic
-        fun tap(inApp: Boolean): Int = try {
-            nativeTap(if (inApp) 1 else 0)
+        fun tap(inApp: Boolean, allowOpen: Boolean = true): Int = try {
+            nativeTap(if (inApp) 1 else 0, if (allowOpen) 1 else 0)
         } catch (_: Throwable) {
             2
         }
@@ -635,7 +636,7 @@ class BillowVpnBridge {
         private external fun nativeTunClosed(request: Long)
 
         @JvmStatic
-        private external fun nativeTap(inApp: Int): Int
+        private external fun nativeTap(inApp: Int, allowOpen: Int): Int
 
         @JvmStatic
         private external fun nativeSetMode(mode: String): Int

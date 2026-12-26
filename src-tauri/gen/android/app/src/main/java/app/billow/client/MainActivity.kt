@@ -22,7 +22,7 @@ class MainActivity : TauriActivity() {
     @Volatile private var insetsJson = "{\"top\":0,\"right\":0,\"bottom\":0,\"left\":0,\"ime\":0}"
     private var webView: WebView? = null
     private var insetsTarget: View? = null
-    /** A tile or widget tap that still has to reach Rust (R41). */
+    /** A widget tap that still has to reach Rust (R41). */
     private var pendingTap = false
     private var tapAttempts = 0
     private var tapping = false
@@ -139,7 +139,7 @@ class MainActivity : TauriActivity() {
     }
 
     /**
-     * A tile tap that needed the app continues here (R41). Rust keeps the tap
+     * A widget tap that needed the app continues here (R41). Rust keeps the tap
      * until its runtime is up, so a cold start still reaches the same toggle,
      * and the permission dialog appears with this activity in front.
      */
