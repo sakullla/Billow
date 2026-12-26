@@ -1941,6 +1941,19 @@ fn android_bridge_call(method: &str, signature: &str, flag: Option<bool>) -> Opt
 }
 
 #[cfg(target_os = "android")]
+pub(crate) fn android_allow_startup_connect() -> Result<bool, String> {
+    let (vm, context) = crate::android_tile::context();
+    let mut env = vm.attach_current_thread().map_err(|err| err.to_string())?;
+    let bridge = vpn_bridge_class(&mut env, context)?;
+    env.call_static_method(bridge, "allowStartupConnect", "()Z", &[])
+        .and_then(|value| value.z())
+        .map_err(|err| {
+            let _ = env.exception_clear();
+            err.to_string()
+        })
+}
+
+#[cfg(target_os = "android")]
 fn android_bridge_resume() -> Option<()> {
     let (vm, context) = crate::android_tile::context();
     let mut env = vm.attach_current_thread().ok()?;

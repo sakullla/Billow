@@ -121,6 +121,8 @@ class BillowTileService : TileService() {
         private const val POLL_TIMEOUT_MS = 20_000L
         private val pendingTap = TileTapLifecycle<BillowTileService>(ViewConfiguration.getDoubleTapTimeout().toLong())
 
+        fun allowStartupConnect(): Boolean = pendingTap.allowStartupConnect
+
         private val main = Handler(Looper.getMainLooper())
 
         /**

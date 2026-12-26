@@ -5867,7 +5867,6 @@ fn desktop_network_signature() -> Option<String> {
 fn spawn_kernel_guardian(
     #[cfg(not(target_os = "android"))] handle: AppHandle,
     #[cfg(target_os = "android")] handle: &'static android_tile::Runtime,
-    #[cfg(target_os = "android")] auto_connect: bool,
 ) {
     #[cfg(target_os = "ios")]
     std::thread::spawn(move || {
@@ -5885,8 +5884,13 @@ fn spawn_kernel_guardian(
     std::thread::spawn(move || {
         let auto = handle.change(|session| {
             #[cfg(target_os = "android")]
-            if !auto_connect {
-                return None;
+            match takeover::android_allow_startup_connect() {
+                Ok(true) => {}
+                Ok(false) => return None,
+                Err(error) => {
+                    eprintln!("Billow startup intent unavailable: {error}");
+                    return None;
+                }
             }
             let ProfileSession {
                 book,

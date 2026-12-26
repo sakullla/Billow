@@ -488,6 +488,9 @@ class BillowVpnBridge {
         @JvmStatic
         fun hasConsent(context: Context): Boolean = VpnService.prepare(context) == null
 
+        @JvmStatic
+        fun allowStartupConnect(): Boolean = BillowTileService.allowStartupConnect()
+
         /**
          * One tap on the tile or the widget switch, answered by Rust (R41):
          * 0 = handled, 1 = the app has to show a page, 2 = the runtime is not

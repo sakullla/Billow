@@ -7,6 +7,12 @@ internal class TileTapLifecycle<T : Any>(private val doubleTapMs: Long) {
     private var current: Request? = null
     private var nextTapAt = 0L
 
+    // The guardian makes one startup decision per process. Even a completed
+    // tap takes precedence if the guardian thread starts late.
+    @Volatile
+    var allowStartupConnect = true
+        private set
+
     @Volatile
     var listening: T? = null
         private set
@@ -21,6 +27,7 @@ internal class TileTapLifecycle<T : Any>(private val doubleTapMs: Long) {
 
     fun begin(now: Long): Request? {
         if (current != null || now < nextTapAt) return null
+        allowStartupConnect = false
         nextTapAt = now + doubleTapMs
         return Request().also { current = it }
     }

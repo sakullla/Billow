@@ -8,6 +8,22 @@ class TileTapLifecycleTest {
     private val service = Any()
     private val request = cycle.begin(0)!!
 
+    @Test fun coldTapWinsEvenWhenUiChecksAutoConnectBeforeWorkerStarts() {
+        val cold = TileTapLifecycle<Any>(300)
+        val accepted = cold.begin(0)!!
+        val guardian = java.util.concurrent.FutureTask { cold.allowStartupConnect }
+        Thread(guardian).start()
+        assertFalse(guardian.get())
+        assertTrue(cold.finish(accepted))
+        assertFalse(cold.allowStartupConnect)
+    }
+
+    @Test fun listeningAloneDoesNotSuppressUiStartupInANewProcess() {
+        val recreated = TileTapLifecycle<Any>(300)
+        recreated.listen(service)
+        assertTrue(recreated.allowStartupConnect)
+    }
+
     @Test fun coldTapDispatchesWithoutWaitingForListening() {
         assertNull(cycle.listening)
         assertTrue(cycle.finish(request))

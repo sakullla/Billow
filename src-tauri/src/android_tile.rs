@@ -17,7 +17,6 @@ pub(super) struct Runtime {
     session: Arc<Mutex<ProfileSession>>,
     pub(super) traffic: TrafficStore,
     kernel_version: Option<String>,
-    from_tile: bool,
 }
 
 impl SessionHost for Runtime {
@@ -48,7 +47,7 @@ pub(super) fn runtime() -> Option<&'static Runtime> {
 
 fn start_workers(host: &'static Runtime) {
     WORKERS.call_once(|| {
-        spawn_kernel_guardian(host, !host.from_tile);
+        spawn_kernel_guardian(host);
         spawn_traffic_recorder(host.clone(), host.traffic.clone());
         spawn_auto_update(host.clone());
         spawn_android_status(host);
@@ -57,7 +56,7 @@ fn start_workers(host: &'static Runtime) {
 
 pub(super) fn attach(app: &tauri::App) -> tauri::Result<()> {
     let root = app.path().app_data_dir()?;
-    let host = RUNTIME.get_or_init(|| open(&root, false));
+    let host = RUNTIME.get_or_init(|| open(&root));
     app.manage(ProfileStore::shared(host.session.clone()));
     app.manage(host.traffic.clone());
     bind_install_links(app.handle());
@@ -102,7 +101,7 @@ pub(super) fn rust_kernel() -> Option<std::path::PathBuf> {
         .filter(|path| path.is_file())
 }
 
-fn open(root: &std::path::Path, from_tile: bool) -> Runtime {
+fn open(root: &std::path::Path) -> Runtime {
     let state = read_shell_state(&root.join("shell-state.json"));
     i18n::apply_preference(&state.language);
     let directory = root.join("profiles");
@@ -140,7 +139,6 @@ fn open(root: &std::path::Path, from_tile: bool) -> Runtime {
             state.traffic_insights,
         ),
         kernel_version,
-        from_tile,
     }
 }
 
@@ -168,7 +166,7 @@ pub extern "system" fn Java_app_billow_client_BillowVpnBridge_nativeTileTap(
     let Some(root) = kernel::android_app_dir("dataDir") else {
         return 2;
     };
-    let host = RUNTIME.get_or_init(|| open(&root, true));
+    let host = RUNTIME.get_or_init(|| open(&root));
     start_workers(host);
     // Consent can be revoked after plan_tap. Never prompt from this worker,
     // even if a previous activity is still reachable in the background.
