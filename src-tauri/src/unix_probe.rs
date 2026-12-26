@@ -6,6 +6,8 @@ use std::io::{self, Read, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
+#[cfg(target_os = "linux")]
+use std::os::unix::fs::PermissionsExt;
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::{Child, Command};
@@ -35,6 +37,22 @@ impl Record {
 
     pub fn config(&self) -> PathBuf {
         self.marker.with_extension("yaml")
+    }
+
+    #[cfg(target_os = "linux")]
+    pub fn copy_executable(&self, source: &Path) -> io::Result<PathBuf> {
+        // Executing a TUN-authorized image can hide /proc/<pid>/exe from its
+        // owner. A fresh inode receives bytes only, never security.capability.
+        let path = self.marker.with_extension("bin");
+        let mut input = File::open(source)?;
+        let mut output = OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .mode(0o600)
+            .open(&path)?;
+        io::copy(&mut input, &mut output)?;
+        output.set_permissions(fs::Permissions::from_mode(0o700))?;
+        Ok(path)
     }
 
     pub fn spawn(&mut self, command: &mut Command) -> io::Result<Child> {
@@ -72,9 +90,15 @@ impl Drop for Record {
         if let Some(active) = ACTIVE.lock().unwrap().as_mut() {
             active.remove(&self.marker);
         }
-        remove(&self.config());
-        remove(&self.marker);
+        cleanup(&self.marker);
     }
+}
+
+fn cleanup(marker: &Path) {
+    #[cfg(target_os = "linux")]
+    remove(&marker.with_extension("bin"));
+    remove(&marker.with_extension("yaml"));
+    remove(marker);
 }
 
 fn remove(path: &Path) {
@@ -219,10 +243,7 @@ pub fn reap(dir: &Path) -> io::Result<()> {
             Ok(()) => {}
         }
         match terminate(&marker) {
-            Ok(()) => {
-                remove(&marker.with_extension("yaml"));
-                remove(&marker);
-            }
+            Ok(()) => cleanup(&marker),
             Err(err) => eprintln!("Billow probe recovery {}: {err}", marker.display()),
         }
     }
@@ -234,6 +255,34 @@ mod tests {
     use super::*;
     use std::process::Stdio;
 
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn probe_copies_only_bytes_and_owns_its_executable() {
+        use std::os::unix::fs::MetadataExt;
+        let dir = std::env::temp_dir().join(format!("billow images {}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let source = dir.join("kernel");
+        fs::write(&source, b"test kernel").unwrap();
+        fs::set_permissions(&source, fs::Permissions::from_mode(0o6755)).unwrap();
+        let first = Record::create(&dir).unwrap();
+        let second = Record::create(&dir).unwrap();
+        let a = first.copy_executable(&source).unwrap();
+        let b = second.copy_executable(&source).unwrap();
+        assert_ne!(
+            a.metadata().unwrap().ino(),
+            source.metadata().unwrap().ino()
+        );
+        assert_ne!(a.metadata().unwrap().ino(), b.metadata().unwrap().ino());
+        assert_eq!(a.metadata().unwrap().mode() & 0o7777, 0o700);
+        assert_eq!(fs::read(&a).unwrap(), b"test kernel");
+        drop(first);
+        assert!(!a.exists() && b.is_file());
+        drop(second);
+        assert!(!b.exists() && source.is_file());
+        fs::remove_file(source).unwrap();
+        fs::remove_dir(dir).unwrap();
+    }
+
     #[test]
     fn active_lock_wrong_image_nonce_and_group_prevent_reaping() {
         let dir = std::env::temp_dir().join(format!("billow probe {}", std::process::id()));
@@ -241,9 +290,13 @@ mod tests {
         let mut record = Record::create(&dir).unwrap();
         let config = record.config();
         fs::write(&config, "read input\n").unwrap();
+        #[cfg(target_os = "linux")]
+        let program = record.copy_executable(Path::new("/bin/sh")).unwrap();
+        #[cfg(target_os = "macos")]
+        let program = Path::new("/bin/sh");
         let mut child = record
             .spawn(
-                Command::new("/bin/sh")
+                Command::new(&program)
                     .arg(&config)
                     .arg("--geosite-dir")
                     .arg(&dir)
@@ -262,7 +315,7 @@ mod tests {
         fs::write(&record.marker, wrong).unwrap();
         assert!(terminate(&record.marker).is_err());
         fs::write(&record.marker, &data).unwrap();
-        let mut unrelated = Command::new("/bin/sh")
+        let mut unrelated = Command::new(&program)
             .arg(&config)
             .arg("--geosite-dir")
             .arg(&dir)

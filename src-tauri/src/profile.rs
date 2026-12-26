@@ -3633,6 +3633,12 @@ impl ProcessRuntime {
             .transpose().map_err(|err| format!("测速记录创建失败：{err}"))?;
         #[cfg(any(target_os = "linux", target_os = "macos"))]
         let config_path = record.as_ref().map_or(config_path, crate::unix_probe::Record::config);
+        #[cfg(target_os = "linux")]
+        let path = match &record {
+            Some(owner) => owner.copy_executable(&path)
+                .map_err(|err| format!("测速内核复制失败：{err}"))?,
+            None => path,
+        };
         if cancelled() {
             return Err("测速已取消".into());
         }
