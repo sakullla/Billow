@@ -30,16 +30,23 @@ class BillowTileService : TileService() {
     private var pollStartedAt = 0L
     private var pollInitialState: String? = null
     private var pollSawChange = false
+    private var polling = false
+    private var pollToken = 0
 
     private val poll = object : Runnable {
         override fun run() {
+            if (!polling) return
             val status = BillowStatus.reconciled(this@BillowTileService)
             if (status.state != pollInitialState) pollSawChange = true
             render(force = false, status)
             val settled = pollSawChange &&
                 (status.state == BillowStatus.CONNECTED || status.state == BillowStatus.DISCONNECTED)
-            if (!settled && SystemClock.uptimeMillis() - pollStartedAt < POLL_TIMEOUT_MS) {
+            if (settled) {
+                polling = false
+            } else if (SystemClock.uptimeMillis() - pollStartedAt < POLL_TIMEOUT_MS) {
                 main.postDelayed(this, POLL_INTERVAL_MS)
+            } else {
+                polling = false
             }
         }
     }
@@ -51,6 +58,7 @@ class BillowTileService : TileService() {
     }
 
     override fun onStopListening() {
+        stopTapRefresh()
         if (listening === this) listening = null
         super.onStopListening()
     }
@@ -63,8 +71,13 @@ class BillowTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
-        startTapRefresh()
+        val token = startTapRefresh()
         BillowShortcuts.tap(false, allowOpen = false) { result ->
+            if (token != pollToken) {
+                // A newer tap or onStopListening already owns the refresh cycle.
+                render()
+                return@tap
+            }
             render()
             if (result == BillowShortcuts.NOT_READY) {
                 stopTapRefresh()
@@ -81,16 +94,21 @@ class BillowTileService : TileService() {
      * settling, poll the shared state briefly so the tile in place still turns
      * active as soon as Rust persists the new state.
      */
-    private fun startTapRefresh() {
+    private fun startTapRefresh(): Int {
         val status = BillowStatus.reconciled(this)
         pollInitialState = status.state
         pollSawChange = false
         pollStartedAt = SystemClock.uptimeMillis()
         main.removeCallbacks(poll)
+        polling = true
+        pollToken += 1
         main.postDelayed(poll, POLL_INTERVAL_MS)
+        return pollToken
     }
 
     private fun stopTapRefresh() {
+        polling = false
+        pollToken += 1
         main.removeCallbacks(poll)
     }
 
@@ -128,7 +146,6 @@ class BillowTileService : TileService() {
         val tile = qsTile ?: return
         val key = "${status.state}|${status.language}"
         if (!force && key == renderedKey) return
-        renderedKey = key
         val view = BillowStatus.localized(this, status)
         val state = BillowStatus.stateText(view, status.state)
         tile.label = if (Build.VERSION.SDK_INT >= 29) {
@@ -144,6 +161,7 @@ class BillowTileService : TileService() {
         tile.state = if (status.state == BillowStatus.CONNECTED) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
         try {
             tile.updateTile()
+            renderedKey = key
         } catch (e: RuntimeException) {
             Log.w("BillowTile", "tile update failed", e)
         }
@@ -174,8 +192,8 @@ class BillowTileService : TileService() {
                     context,
                     ComponentName(context, BillowTileService::class.java),
                 )
-            } catch (_: Exception) {
-                // Not placed in the panel yet: nothing to refresh.
+            } catch (e: RuntimeException) {
+                Log.w("BillowTile", "requestListeningState failed", e)
             }
         }
     }
