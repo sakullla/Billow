@@ -17,6 +17,9 @@ object BillowShortcuts {
     /** Marks an activity launch that should continue a widget tap. */
     const val EXTRA_TAP = "app.billow.client.extra.TAP"
 
+    /** A tile tap on a cold process: start Tauri behind the current task and connect. */
+    const val EXTRA_BACKGROUND_TAP = "app.billow.client.extra.BACKGROUND_TAP"
+
     /** Rust answers a tap with: handled, the app has to show a page, or not ready yet. */
     const val HANDLED = 0
     const val OPEN_APP = 1
@@ -60,5 +63,15 @@ object BillowShortcuts {
         Intent(context, MainActivity::class.java).apply {
             flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
             putExtra(EXTRA_TAP, toggle)
+        }
+
+    /** A tile tap on a cold process: start Tauri in the background and connect. */
+    fun backgroundTapIntent(context: Context): Intent =
+        Intent(context, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP or
+                Intent.FLAG_ACTIVITY_NO_ANIMATION
+            putExtra(EXTRA_TAP, true)
+            putExtra(EXTRA_BACKGROUND_TAP, true)
         }
 }

@@ -5,6 +5,8 @@ import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.os.Build
 import android.os.Bundle
+import android.os.Handler
+import android.os.Looper
 import android.os.PowerManager
 import android.view.View
 import android.view.ViewGroup
@@ -24,8 +26,12 @@ class MainActivity : TauriActivity() {
     private var insetsTarget: View? = null
     /** A widget tap that still has to reach Rust (R41). */
     private var pendingTap = false
+    private var backgroundTap = false
+    private var movedToBack = false
+    private var resumed = false
     private var tapAttempts = 0
     private var tapping = false
+    private val mainHandler = Handler(Looper.getMainLooper())
     private val tapRetry = Runnable { runPendingTap() }
     /** Last OS night mode pushed to the page; uiMode changes keep this activity alive. */
     private var lastSystemDark: Boolean? = null
@@ -52,7 +58,11 @@ class MainActivity : TauriActivity() {
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        pendingTap = takeTap(intent)
+        pendingTap = takeTap(intent) || savedInstanceState?.getBoolean(KEY_PENDING_TAP) == true
+        backgroundTap = takeBackgroundTap(intent) ||
+            savedInstanceState?.getBoolean(KEY_BACKGROUND_TAP) == true
+        movedToBack = backgroundTap && savedInstanceState?.getBoolean(KEY_MOVED_TO_BACK) == true
+        tapAttempts = if (pendingTap) savedInstanceState?.getInt(KEY_TAP_ATTEMPTS) ?: 0 else 0
         enableEdgeToEdge()
         // The glass tab bar draws under the navigation bar itself; the system scrim
         // for three-button navigation would paint a second, mismatched band.
@@ -60,19 +70,50 @@ class MainActivity : TauriActivity() {
             window.isNavigationBarContrastEnforced = false
             window.isStatusBarContrastEnforced = false
         }
+        // Hide before super.onCreate(): Tauri's native setup blocks the main thread,
+        // and the window must stay invisible during that whole first frame.
+        if (backgroundTap) hideWindow()
         super.onCreate(savedInstanceState)
+        if (backgroundTap) hideWindow()
         BillowVpnBridge.attach(this)
         WifiSceneMonitor.attach(this)
-        requestNotificationPermission()
+        if (!backgroundTap) requestNotificationPermission()
+        if (pendingTap) mainHandler.post(tapRetry)
     }
 
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        if (takeBackgroundTap(intent) && (backgroundTap || !resumed)) {
+            // A later tile tap reused the hidden activity: stay hidden and run it there.
+            backgroundTap = true
+            movedToBack = false
+            hideWindow()
+        } else {
+            backgroundTap = false
+            movedToBack = false
+            restoreWindow()
+        }
         if (takeTap(intent)) {
             pendingTap = true
             tapAttempts = 0
+            mainHandler.removeCallbacks(tapRetry)
+            mainHandler.post(tapRetry)
         }
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        outState.putBoolean(KEY_BACKGROUND_TAP, backgroundTap)
+        outState.putBoolean(KEY_MOVED_TO_BACK, movedToBack)
+        outState.putBoolean(KEY_PENDING_TAP, pendingTap)
+        outState.putInt(KEY_TAP_ATTEMPTS, tapAttempts)
+    }
+
+    private fun takeBackgroundTap(intent: Intent?): Boolean {
+        if (intent?.getBooleanExtra(BillowShortcuts.EXTRA_BACKGROUND_TAP, false) != true) return false
+        intent.removeExtra(BillowShortcuts.EXTRA_BACKGROUND_TAP)
+        return true
     }
 
     /** Reads the tap flag and clears it, so a configuration change cannot repeat it. */
@@ -84,22 +125,56 @@ class MainActivity : TauriActivity() {
 
     override fun onStart() {
         super.onStart()
-        BillowWidgetProvider.reportPresence(this)
-        BillowVpnBridge.reportActivityVisible(true)
+        if (!backgroundTap) {
+            BillowWidgetProvider.reportPresence(this)
+            BillowVpnBridge.reportActivityVisible(true)
+        }
     }
 
     override fun onStop() {
-        BillowVpnBridge.reportActivityVisible(false)
+        if (!backgroundTap) BillowVpnBridge.reportActivityVisible(false)
         super.onStop()
+    }
+
+    override fun onPause() {
+        resumed = false
+        super.onPause()
     }
 
     override fun onResume() {
         super.onResume()
+        resumed = true
+        if (backgroundTap) {
+            if (!movedToBack) {
+                movedToBack = true
+                hideWindow()
+                moveTaskToBack(true)
+            } else {
+                // The user chose the hidden task in Recents: show the app normally.
+                backgroundTap = false
+                movedToBack = false
+                restoreWindow()
+                BillowWidgetProvider.reportPresence(this)
+                BillowVpnBridge.reportActivityVisible(true)
+            }
+        } else {
+            restoreWindow()
+        }
         getSystemService(PowerManager::class.java)?.let { BillowVpnBridge.reportScreenInteractive(it.isInteractive) }
         runPendingTap()
-        BillowVpnBridge.checkHealthOnResume()
+        if (!backgroundTap) BillowVpnBridge.checkHealthOnResume()
         WifiSceneMonitor.onActivityResume(this)
-        pushSystemDark()
+        if (!backgroundTap) pushSystemDark()
+    }
+
+    private fun hideWindow() {
+        window.attributes = window.attributes.apply { alpha = 0f }
+    }
+
+    private fun restoreWindow() {
+        if (window.attributes.alpha != 1f) {
+            window.attributes = window.attributes.apply { alpha = 1f }
+        }
     }
 
     // The manifest handles uiMode itself, so the WebView's prefers-color-scheme keeps
@@ -128,7 +203,7 @@ class MainActivity : TauriActivity() {
         qrScanPending = false
         wifiPermissionPending = false
         WifiSceneMonitor.detach(this)
-        window.decorView.removeCallbacks(tapRetry)
+        mainHandler.removeCallbacks(tapRetry)
         insetsTarget?.let { ViewCompat.setOnApplyWindowInsetsListener(it, null) }
         insetsTarget = null
         webView?.removeJavascriptInterface("BillowInsets")
@@ -146,7 +221,7 @@ class MainActivity : TauriActivity() {
     private fun runPendingTap() {
         if (!pendingTap || tapping) return
         tapping = true
-        BillowShortcuts.tap(true) { result ->
+        BillowShortcuts.tap(!backgroundTap, allowOpen = !backgroundTap) { result ->
             if (isDestroyed) return@tap
             tapping = false
             when (result) {
@@ -156,7 +231,7 @@ class MainActivity : TauriActivity() {
                     if (tapAttempts > TAP_ATTEMPTS) {
                         pendingTap = false
                     } else {
-                        window.decorView.postDelayed(tapRetry, TAP_RETRY_MS)
+                        mainHandler.postDelayed(tapRetry, TAP_RETRY_MS)
                     }
                 }
             }
@@ -391,5 +466,9 @@ class MainActivity : TauriActivity() {
         const val TAP_RETRY_MS = 250L
         const val REQUEST_NOTIFICATIONS = 45
         const val REQUEST_QR_SCAN = 46
+        const val KEY_BACKGROUND_TAP = "billow.backgroundTap"
+        const val KEY_MOVED_TO_BACK = "billow.movedToBack"
+        const val KEY_PENDING_TAP = "billow.pendingTap"
+        const val KEY_TAP_ATTEMPTS = "billow.tapAttempts"
     }
 }

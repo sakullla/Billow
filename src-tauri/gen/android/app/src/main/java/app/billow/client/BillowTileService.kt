@@ -1,5 +1,6 @@
 package app.billow.client
 
+import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
 import android.os.Build
@@ -7,6 +8,7 @@ import android.os.Handler
 import android.os.Looper
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
+import android.util.Log
 
 /**
  * Quick Settings tile: connected, disconnected or connecting, and a tap that
@@ -36,7 +38,31 @@ class BillowTileService : TileService() {
 
     override fun onClick() {
         super.onClick()
-        BillowShortcuts.tap(false, allowOpen = false) { render() }
+        BillowShortcuts.tap(false, allowOpen = false) { result ->
+            render()
+            if (result == BillowShortcuts.NOT_READY) startBackgroundTap()
+        }
+    }
+
+    /**
+     * The process was cold, so Tauri is not running yet. Android does not let a
+     * tile start an activity in the background directly, but it does allow
+     * `startActivityAndCollapse(PendingIntent)`. MainActivity hides itself again
+     * and finishes the same tap once the runtime is ready.
+     */
+    private fun startBackgroundTap() {
+        try {
+            val intent = BillowShortcuts.backgroundTapIntent(this)
+            val pending = PendingIntent.getActivity(
+                this,
+                0,
+                intent,
+                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+            )
+            startActivityAndCollapse(pending)
+        } catch (t: Throwable) {
+            Log.w("BillowTile", "background tap start failed", t)
+        }
     }
 
     private fun render() {
