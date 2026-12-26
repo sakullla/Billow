@@ -1,9 +1,12 @@
 # Add project specific ProGuard rules here.
 -keep class app.billow.client.BillowVpnBridge { *; }
 -keep class app.billow.client.BillowVpnService { *; }
-# Rust looks up this class and static method by name to update the VPN notification.
+# Rust looks up BillowStatus.publish by exact JNI signature to update the tile,
+# widget and VPN notification. Keep both overloads: R8 inlines/removes public
+# methods that only native code calls unless their exact signatures are kept.
 -keep class app.billow.client.BillowStatus {
     public static void publish(android.content.Context, java.lang.String, java.lang.String, long, long, java.lang.String, java.lang.String);
+    public static void publish(android.content.Context, java.lang.String, java.lang.String, long, long, java.lang.String, java.lang.String, java.lang.String, long, java.lang.String);
 }
 # You can control the set of applied configuration files using the
 # proguardFiles setting in build.gradle.
