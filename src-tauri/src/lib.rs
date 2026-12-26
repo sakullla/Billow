@@ -27,6 +27,8 @@ mod snapshots;
 mod sync;
 mod takeover;
 mod tray;
+#[cfg(any(target_os = "linux", target_os = "macos"))]
+mod unix_probe;
 mod traffic_history;
 mod traffic_insights;
 mod traffic_links;
@@ -212,7 +214,7 @@ fn run_node_test_inner(
     store: &ProfileStore,
     scope: profile::NodeTestScope<'_>,
     prepare_phase1: impl FnOnce(&mut ProfileSession),
-    start_probe: impl FnOnce(&mut ProcessRuntime, &str) -> Result<(), String>,
+    start_probe: impl FnOnce(&mut ProcessRuntime, &str, &AtomicBool) -> Result<(), String>,
     on_event: impl FnMut(nodes::NodeTestEvent),
 ) -> ProfileSnapshot {
     let (run_id, cancel) = store.begin_node_test();
@@ -248,7 +250,7 @@ fn run_node_test_inner(
 
             // The run owns its probe through Drop. Neither startup, provider
             // polling nor process teardown may hold up an interactive connect.
-            let ready = start_probe(&mut probe, &yaml).and_then(|()| {
+            let ready = start_probe(&mut probe, &yaml, &cancel).and_then(|()| {
                 profile::wait_for_probe_providers(
                     &mut probe, &yaml, profile::PROBE_PROVIDER_WAIT, Some(&cancel),
                 )?;
@@ -369,7 +371,7 @@ fn run_node_test(app: &AppHandle, scope: profile::NodeTestScope<'_>) -> ProfileS
         &store,
         scope,
         |session| prepare_runtime_paths(session, mihomo, rust),
-        |probe, yaml| probe.start_or_reload_with(yaml, true),
+        ProcessRuntime::start_probe,
         |event| {
             let _ = events.emit("node-test", event);
         },
@@ -1185,6 +1187,10 @@ fn prepare_profiles(app: &tauri::App) {
         )),
     };
     let mut book = ProfileBook::open(&directory);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    if directory.is_dir() && let Err(err) = unix_probe::reap(&directory) {
+        eprintln!("Billow probe recovery: {err}");
+    }
     if let Ok(data_dir) = app.path().app_data_dir() {
         book.set_snapshots_dir(data_dir.join("snapshots"));
     }
@@ -7238,6 +7244,8 @@ static PACKET_TUNNEL_EXIT_READY: AtomicBool = AtomicBool::new(false);
 
 fn release_proxy_on_exit(app: &AppHandle) {
     cancel_active_node_test(app);
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    unix_probe::shutdown();
     // The macOS bridge waits for NetworkExtension callbacks on the main run
     // loop. ExitRequested performs this package's cleanup on a worker.
     if ios_vpn::mac_packet_tunnel() { return; }
@@ -10331,7 +10339,7 @@ rules:
                 &store_bg,
                 profile::NodeTestScope::All,
                 |_| {},
-                |_, _| unreachable!(),
+                |_, _, _| unreachable!(),
                 |event| events_bg.lock().unwrap().push(event),
             )
         });
@@ -10385,7 +10393,7 @@ rules:
                 &store_bg,
                 profile::NodeTestScope::Failed(Some("Proxy")),
                 |_| {},
-                |_, _| unreachable!(),
+                |_, _, _| unreachable!(),
                 |event| cancel_events_bg.lock().unwrap().push(event),
             )
         });
@@ -10425,7 +10433,7 @@ rules:
             &store,
             profile::NodeTestScope::Failed(None),
             |_| {},
-            |_, _| unreachable!(),
+            |_, _, _| unreachable!(),
             |_| {},
         );
         let proxy_group = recovered
@@ -10455,7 +10463,7 @@ rules:
                 tun: takeover::host_tun(),
                 vpn: takeover::host_vpn(),
             });
-            let result = run_node_test_inner(&store, profile::NodeTestScope::All, |_| {}, |_, _| {
+            let result = run_node_test_inner(&store, profile::NodeTestScope::All, |_| {}, |_, _, cancel| {
                 let mut session = store.session.try_lock().expect("session held during launch");
                 match change {
                     "supersede" => { store.begin_node_test(); }
@@ -10468,6 +10476,7 @@ rules:
                     _ => unreachable!(),
                 }
                 session.book.set_nodes_error(Some("newer state".into()));
+                assert_eq!(cancel.load(Ordering::Acquire), matches!(change, "supersede" | "cancel"));
                 Err("stale launch error".into())
             }, |_| unreachable!());
             assert_eq!(result.nodes_error.as_deref(), Some("newer state"), "{change}");
@@ -10499,7 +10508,7 @@ rules: ['MATCH,Airport']
         std::thread::scope(|threads| {
             let worker = threads.spawn(|| run_node_test_inner(
                 &store, profile::NodeTestScope::All, |_| {},
-                |probe, _| {
+                |probe, _, _| {
                     probe.attach_test_controller(
                         nodes::ControllerEndpoint { host: "127.0.0.1".into(), port, secret: "probe".into() },
                         nodes::RuntimeCatalog::default(), 1,

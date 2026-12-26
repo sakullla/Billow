@@ -2756,6 +2756,8 @@ pub struct ProcessRuntime {
     /// Offline latency probes disable every TCP inbound listener; readiness
     /// must come from the loopback controller instead of connecting to a listener.
     controller_only: bool,
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    probe_record: Option<crate::unix_probe::Record>,
     // The profile book shares this snapshot across status polls.
     cached_catalog: Arc<nodes::RuntimeCatalog>,
     catalog_updated: Option<Instant>,
@@ -2868,6 +2870,8 @@ impl ProcessRuntime {
             last_requested_yaml: None,
             controller: None,
             controller_only: false,
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            probe_record: None,
             cached_catalog: Arc::default(),
             catalog_updated: None,
             provider_catalog: None,
@@ -3126,8 +3130,12 @@ impl ProcessRuntime {
             }
             let _ = child.wait();
             #[cfg(all(unix, not(target_os = "android")))]
-            remove_kernel_pid(&self.work_dir, child.id());
+            if !self.controller_only {
+                remove_kernel_pid(&self.work_dir, child.id());
+            }
         }
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        drop(self.probe_record.take());
         #[cfg(target_os = "windows")]
         drop(self.elevated.take());
         #[cfg(target_os = "windows")]
@@ -3461,7 +3469,15 @@ impl ProcessRuntime {
         Ok(())
     }
 
-    fn launch(&mut self, config_yaml: &str, force: bool) -> Result<(), String> {
+    pub(crate) fn start_probe(&mut self, yaml: &str, cancel: &AtomicBool) -> Result<(), String> {
+        self.launch(yaml, true, Some(cancel))
+    }
+
+    fn launch(&mut self, config_yaml: &str, force: bool, cancel: Option<&AtomicBool>) -> Result<(), String> {
+        let cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Acquire));
+        if cancelled() {
+            return Err("测速已取消".into());
+        }
         #[cfg(target_os = "macos")]
         if crate::ios_vpn::mac_packet_tunnel() {
             return self.apply_mac_tunnel(config_yaml, if force { PacketIntent::Restart } else { PacketIntent::Connect });
@@ -3612,6 +3628,14 @@ impl ProcessRuntime {
             .unwrap_or_default()
             .as_nanos();
         let config_path = self.work_dir.join(format!("runtime-{nanos}.yaml"));
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let mut record = self.controller_only.then(|| crate::unix_probe::Record::create(&self.work_dir))
+            .transpose().map_err(|err| format!("测速记录创建失败：{err}"))?;
+        #[cfg(any(target_os = "linux", target_os = "macos"))]
+        let config_path = record.as_ref().map_or(config_path, crate::unix_probe::Record::config);
+        if cancelled() {
+            return Err("测速已取消".into());
+        }
         fs::write(&config_path, &effective_yaml).map_err(|_| "配置没有写入".to_string())?;
         let controller = nodes::controller_from_yaml(&effective_yaml);
         let mut command = Command::new(&path);
@@ -3713,10 +3737,19 @@ impl ProcessRuntime {
         }
         let started = Instant::now();
         let mut spawn_normal = || -> Result<Vec<LogReader>, String> {
-            let mut child = command.spawn().map_err(|error| {
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            let spawned = match record.as_mut() {
+                Some(owner) => owner.spawn(&mut command),
+                None => command.spawn(),
+            };
+            #[cfg(not(any(target_os = "linux", target_os = "macos")))]
+            let spawned = command.spawn();
+            let mut child = spawned.map_err(|error| {
                 let _ = fs::remove_file(&config_path);
                 format!("{}：{error}", kernel_error())
             })?;
+            #[cfg(any(target_os = "linux", target_os = "macos"))]
+            { self.probe_record = record.take(); }
             #[cfg(target_os = "windows")]
             crate::win_process::bind_to_app_lifetime(&child);
             #[cfg(all(unix, not(target_os = "android")))]
@@ -3819,6 +3852,10 @@ impl ProcessRuntime {
         };
         let deadline = Instant::now() + wait;
         loop {
+            if cancelled() {
+                self.stop();
+                return Err("测速已取消".into());
+            }
             if self.engine == Engine::Rust {
                 let state = self.log_buffer.as_ref().map(|logs| {
                     let lines = logs.lines.lock().unwrap_or_else(|p| p.into_inner());
@@ -3886,11 +3923,11 @@ impl ProcessRuntime {
 
 impl KernelLaunch for ProcessRuntime {
     fn start_or_reload(&mut self, config_yaml: &str) -> Result<(), String> {
-        self.launch(config_yaml, false)
+        self.launch(config_yaml, false, None)
     }
 
     fn start_or_reload_with(&mut self, config_yaml: &str, force: bool) -> Result<(), String> {
-        self.launch(config_yaml, force)
+        self.launch(config_yaml, force, None)
     }
 
     fn process_started(&self) -> Option<Instant> {
@@ -3997,7 +4034,9 @@ impl KernelLaunch for ProcessRuntime {
     fn stop_kernel(&mut self) {
         self.stop();
         #[cfg(all(unix, not(target_os = "android")))]
-        reap_stale_unix_kernel(&self.work_dir);
+        if !self.controller_only {
+            reap_stale_unix_kernel(&self.work_dir);
+        }
     }
 
     /// Runs the target binary in its own validation mode before the caller
@@ -4094,7 +4133,7 @@ impl KernelLaunch for ProcessRuntime {
                 self.service = None;
             }
             #[cfg(all(unix, not(target_os = "android")))]
-            if let Some(child) = &self.child {
+            if !self.controller_only && let Some(child) = &self.child {
                 remove_kernel_pid(&self.work_dir, child.id());
             }
             self.child = None;
@@ -16741,6 +16780,30 @@ proxy-groups:
         let restored = ProfileBook::open(&dir.0);
         assert!(restored.snapshot().failure.is_none());
         assert!(restored.logs.iter().any(|line| line.message.contains("7890")));
+    }
+
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    fn cancel_probe_while_waiting_for_startup_preserves_live_kernel_marker() {
+        let dir = temp_dir("cancel-probe");
+        let marker = dir.0.join("kernel.pid");
+        fs::write(&marker, "live").unwrap();
+        let mut probe = ProcessRuntime::new(&dir.0).probe_runtime();
+        probe.engine = Engine::Rust;
+        probe.rust_path = Some("/bin/sh".into());
+        let cancel = AtomicBool::new(false);
+        let start = Instant::now();
+        std::thread::scope(|threads| {
+            threads.spawn(|| {
+                std::thread::sleep(Duration::from_millis(250));
+                cancel.store(true, Ordering::Release);
+            });
+            assert_eq!(probe.start_probe("sleep 15", &cancel).unwrap_err(), "测速已取消");
+        });
+        assert!(start.elapsed() < Duration::from_secs(3));
+        assert!(probe.child.is_none());
+        assert_eq!(fs::read_to_string(marker).unwrap(), "live");
+        assert!(!fs::read_dir(&dir.0).unwrap().any(|e| e.unwrap().file_name().to_string_lossy().starts_with("probe-")));
     }
 
     #[cfg(any(target_os = "linux", target_os = "macos"))]
