@@ -2,7 +2,7 @@
 //! A file lock distinguishes an active owner from an interrupted invocation.
 use std::collections::BTreeSet;
 use std::fs::{self, File, OpenOptions};
-use std::io::{self, Read, Write};
+use std::io::{self, Read, Seek, Write};
 use std::os::fd::AsRawFd;
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::OpenOptionsExt;
@@ -16,6 +16,10 @@ use std::sync::Mutex;
 // Closing the registry serializes exit with the last possible spawn.
 static ACTIVE: Mutex<Option<BTreeSet<PathBuf>>> = Mutex::new(Some(BTreeSet::new()));
 
+// No executable path starts with NUL. Never infer staging from an empty
+// file: another owner may still be between create_new and lock.
+const STAGING: &[u8] = b"\0staged";
+
 pub struct Record {
     marker: PathBuf,
     file: File,
@@ -26,12 +30,14 @@ impl Record {
         let mut nonce = [0u8; 16];
         File::open("/dev/urandom")?.read_exact(&mut nonce)?;
         let marker = dir.join(format!("probe-{:032x}.pid", u128::from_ne_bytes(nonce)));
-        let file = OpenOptions::new()
+        let mut file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
             .open(&marker)?;
         file.lock()?;
+        file.write_all(STAGING)?;
+        file.rewind()?; // spawn overwrites the marker before forking.
         Ok(Self { marker, file })
     }
 
@@ -170,6 +176,9 @@ fn identity(pid: i32) -> io::Result<(PathBuf, Vec<u8>)> {
 
 fn terminate(marker: &Path) -> io::Result<()> {
     let data = fs::read(marker)?;
+    if data == STAGING {
+        return Ok(());
+    }
     let mut fields = data.splitn(3, |&b| b == 0);
     let invalid = || io::Error::other("unverified probe identity");
     let exe = fields.next().ok_or_else(invalid)?;
@@ -254,6 +263,27 @@ pub fn reap(dir: &Path) -> io::Result<()> {
 mod tests {
     use super::*;
     use std::process::Stdio;
+
+    #[test]
+    fn only_unlocked_staging_records_are_discarded_before_spawn() {
+        let dir = std::env::temp_dir().join(format!("billow staging {}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let record = Record::create(&dir).unwrap();
+        fs::write(record.config(), "staging").unwrap();
+        reap(&dir).unwrap();
+        assert!(record.config().is_file());
+        let marker = record.marker.clone();
+        let config = record.config();
+        drop(record);
+        fs::write(&config, "interrupted").unwrap();
+        for bytes in [&b""[..], b"/partial", STAGING] {
+            fs::write(&marker, bytes).unwrap();
+            reap(&dir).unwrap();
+            assert_eq!(marker.exists(), bytes != STAGING);
+            assert_eq!(config.exists(), bytes != STAGING);
+        }
+        fs::remove_dir(dir).unwrap();
+    }
 
     #[cfg(target_os = "linux")]
     #[test]
