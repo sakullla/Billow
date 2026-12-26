@@ -1044,7 +1044,7 @@ fn put_config_with_timeouts(
     } else {
         ReloadSnapshot::default()
     };
-    match request_config(endpoint, "PUT", "/configs?force=true", &body, request_timeout) {
+    match request_config(endpoint, "PUT", "/configs?force=true", &body, request_timeout, None) {
         Ok(()) => Ok(()),
         Err(ConfigRequestError::TimedOut(_)) => {
             wait_for_config_applied(endpoint, &target, &baseline, apply_wait).map_err(ConfigRequestError::into_message)
@@ -1264,7 +1264,16 @@ pub fn patch_inbound_config(
     endpoint: &ControllerEndpoint,
     fields: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<(), ConfigRequestError> {
-    request_config(endpoint, "PATCH", "/configs", fields, Duration::from_secs(12))
+    request_config(endpoint, "PATCH", "/configs", fields, Duration::from_secs(12), None)
+}
+
+// The embedded handler acknowledges only after ApplyConfig returns. Matching
+// rules/groups cannot prove that changed node credentials have been applied.
+#[cfg(any(target_os = "android", test))]
+pub fn put_embedded_config(endpoint: &ControllerEndpoint, yaml: &str, token: &str) -> Result<(), String> {
+    let body = serde_json::json!({ "payload": yaml });
+    request_config(endpoint, "PUT", "/configs?force=true", &body, Duration::from_secs(45), Some(token))
+        .map_err(ConfigRequestError::into_message)
 }
 
 fn request_config(
@@ -1273,6 +1282,7 @@ fn request_config(
     path: &str,
     body: &impl Serialize,
     timeout: Duration,
+    reload_token: Option<&str>,
 ) -> Result<(), ConfigRequestError> {
     if !loopback(&endpoint.host) || endpoint.port == 0 {
         return Err(ConfigRequestError::Rejected(KERNEL_DOWN.to_string()));
@@ -1288,9 +1298,17 @@ fn request_config(
     } else {
         request.set("Authorization", &format!("Bearer {}", endpoint.secret))
     };
+    // Give large payloads the full request budget, not the 400 ms probe write timeout.
+    let request = match reload_token {
+        Some(token) => request.set("X-Billow-Reload", token).timeout(timeout),
+        None => request,
+    };
     let body = serde_json::to_string(body)
         .map_err(|error| ConfigRequestError::Rejected(error.to_string()))?;
     match request.send_string(&body) {
+        Ok(response) if reload_token.is_some() && response.status() != 204 => {
+            Err(ConfigRequestError::Unconfirmed("配置没有热重载".to_string()))
+        }
         Ok(_) => Ok(()),
         Err(ureq::Error::Status(status, response)) => {
             let detail = response
@@ -3429,6 +3447,27 @@ proxy-groups:
         assert_eq!(infos["e"].tags.is_empty(), true);
         assert_eq!(infos["G"].kind, "select");
         assert!(infos["G"].tags.is_empty());
+    }
+
+    #[test]
+    fn embedded_reload_requires_host_authorization_and_explicit_completion() {
+        let (port, handle) = serve(vec![
+            http_response("405 Method Not Allowed", ""),
+            http_response("202 Accepted", ""),
+            http_response("204 No Content", ""),
+        ]);
+        let endpoint = ControllerEndpoint { host: "127.0.0.1".into(), port, secret: "controller".into() };
+        let yaml = "mode: rule\ntun: {enable: true, file-descriptor: 42}\n";
+        for expected in [false, false, true] {
+            assert_eq!(put_embedded_config(&endpoint, yaml, "host").is_ok(), expected);
+        }
+        for request in handle.join().unwrap() {
+            let (headers, body) = request.split_once("\r\n\r\n").unwrap();
+            assert!(headers.starts_with("PUT /configs?force=true "));
+            assert!(headers.contains("X-Billow-Reload: host"));
+            assert!(headers.contains("Authorization: Bearer controller"));
+            assert_eq!(serde_json::from_str::<serde_json::Value>(body).unwrap(), serde_json::json!({"payload": yaml}));
+        }
     }
 
     #[test]

@@ -2167,6 +2167,14 @@ impl SubscriptionSource for HttpSubscriptionClient {
         }
         let request = |agent: &ureq::Agent| agent.get(url).set("User-Agent", user_agent).call();
         let response = match request(&self.agent) {
+            // A network change can close the socket during TLS or before the
+            // response headers. Retry this GET once, without changing routes.
+            Err(ureq::Error::Transport(error)) if std::error::Error::source(&error)
+                .and_then(|cause| cause.downcast_ref::<std::io::Error>())
+                .is_some_and(|io| matches!(io.kind(),
+                    std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted |
+                    std::io::ErrorKind::BrokenPipe | std::io::ErrorKind::UnexpectedEof
+                )) => request(&self.agent),
             Err(ureq::Error::Transport(error)) if error.kind() == ureq::ErrorKind::Dns => {
                 match &self.dns_fallback {
                     Some(agent) => request(agent),
@@ -2609,6 +2617,8 @@ pub struct ProcessRuntime {
     service: Option<crate::win_service::WinServiceSession>,
     config_path: Option<PathBuf>,
     last_requested_yaml: Option<String>,
+    #[cfg(target_os = "android")]
+    mihomo_reload_token: String,
     controller: Option<ControllerEndpoint>,
     // The profile book shares this snapshot across status polls.
     cached_catalog: Arc<nodes::RuntimeCatalog>,
@@ -2720,6 +2730,8 @@ impl ProcessRuntime {
             service: None,
             config_path: None,
             last_requested_yaml: None,
+            #[cfg(target_os = "android")]
+            mihomo_reload_token: String::new(),
             controller: None,
             cached_catalog: Arc::default(),
             catalog_updated: None,
@@ -3478,6 +3490,13 @@ impl ProcessRuntime {
         }
         #[cfg(target_os = "android")]
         if self.engine == Engine::Mihomo {
+            // The subscription can supply an empty controller secret. Keep
+            // reload authorization private to this host/child pair.
+            let mut nonce = [0u8; 32];
+            fs::File::open("/dev/urandom").and_then(|mut f| f.read_exact(&mut nonce))
+                .map_err(|error| error.to_string())?;
+            self.mihomo_reload_token = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(nonce);
+            command.env("BILLOW_RELOAD_TOKEN", &self.mihomo_reload_token);
             if tun {
                 takeover::inherit_vpn_tunnel(&mut command, read_i64(&config["tun"], "file-descriptor"))?;
             }
@@ -3986,8 +4005,13 @@ impl KernelLaunch for ProcessRuntime {
             return Err(KERNEL_DOWN.to_string());
         };
         let effective_yaml = nodes::rewrite_controller_endpoint(config_yaml, &endpoint);
-        let put = if self.engine == Engine::Rust { nodes::put_rust_config } else { nodes::put_config };
-        put(&endpoint, &effective_yaml)?;
+        match self.engine {
+            Engine::Rust => nodes::put_rust_config(&endpoint, &effective_yaml)?,
+            #[cfg(target_os = "android")]
+            Engine::Mihomo => nodes::put_embedded_config(&endpoint, &effective_yaml, &self.mihomo_reload_token)?,
+            #[cfg(not(target_os = "android"))]
+            Engine::Mihomo => nodes::put_config(&endpoint, &effective_yaml)?,
+        }
         self.last_requested_yaml = Some(config_yaml.to_string());
         self.cached_catalog = Arc::default();
         self.invalidate_node_catalog();
@@ -18597,6 +18621,30 @@ rules:\n  - MATCH,pick\n",
         client.fetch_with_user_agent(&url, "other-client/2").unwrap();
         client.fetch_with_user_agent(&url, " ").unwrap();
         assert_eq!(server.join().unwrap(), ["clash.meta/v1.19.34", "other-client/2", "clash.meta/v1.19.34"]);
+    }
+
+    #[test]
+    fn subscription_retries_one_dropped_get_but_not_http_errors() {
+        let listener = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let url = format!("http://{}/subscription", listener.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            for status in [None, Some("200 OK"), Some("403 Forbidden"), None, None] {
+                let (mut stream, _) = listener.accept().unwrap();
+                let mut reader = BufReader::new(&stream);
+                let mut line = String::new();
+                while reader.read_line(&mut line).unwrap() > 0 && line != "\r\n" {
+                    line.clear();
+                }
+                if let Some(status) = status {
+                    write!(stream, "HTTP/1.1 {status}\r\nContent-Length: 2\r\nConnection: close\r\n\r\nok").unwrap();
+                }
+            }
+        });
+        let client = HttpSubscriptionClient::new();
+        assert_eq!(client.fetch(&url).unwrap().content, "ok");
+        assert_eq!(client.fetch(&url).err().unwrap(), format!("{}（HTTP 403）", fetch_error()));
+        assert_eq!(client.fetch(&url).err().unwrap(), format!("{}（网络请求失败）", fetch_error()));
+        server.join().unwrap();
     }
 
     #[test]
