@@ -96,13 +96,17 @@ object BillowStatus {
     @Synchronized
     fun reconciled(context: Context): Status {
         val status = current(context)
-        if (status.state != CONNECTED || BillowVpnService.tunnelActive()) return status
+        // A live service may not have adopted the TUN yet while a fresh
+        // CONNECTED publish is in flight; only a restarted process with no
+        // service at all is stale.
+        if (status.state != CONNECTED || service != null || BillowVpnService.tunnelActive()) return status
         val live = status.copy(state = DISCONNECTED, reason = "")
         cached = live
         context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
             .putString(KEY_STATE, DISCONNECTED)
             .putString(KEY_REASON, "")
             .apply()
+        refreshTile(context)
         return live
     }
 
