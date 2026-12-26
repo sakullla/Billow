@@ -11,14 +11,14 @@ internal class QuickSettingsReopen {
     private var active = false
     private var moved = false
     private var sawStop = false
-    private var attempted = false
+    private var attemptedAfterStop = false
 
     fun start(): Long = synchronized(lock) {
         generation++
         active = true
         moved = false
         sawStop = false
-        attempted = false
+        attemptedAfterStop = false
         lock.notifyAll()
         generation
     }
@@ -54,7 +54,8 @@ internal class QuickSettingsReopen {
     // Cancellation can still prevent every subsequent attempt.
     fun commitAttempt(id: Long): Boolean = synchronized(lock) {
         if (!active || id != generation || !moved) return false
-        attempted = true
+        // SystemUI can ignore requests while it is still collapsing the shade.
+        attemptedAfterStop = sawStop
         true
     }
 
@@ -63,7 +64,7 @@ internal class QuickSettingsReopen {
     }
 
     fun listening() = synchronized(lock) {
-        // A rebind before the first attempt is not evidence of recovery.
-        if (active && sawStop && attempted) active = false
+        // A transient rebind is only a recovery hint after a post-stop attempt.
+        if (attemptedAfterStop) active = false
     }
 }
