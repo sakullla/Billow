@@ -77,7 +77,8 @@ object BillowStatus {
         cached?.let { return it }
         val prefs = context.getSharedPreferences(PREFS, Context.MODE_PRIVATE)
         val status = Status(
-            prefs.getString(KEY_STATE, DISCONNECTED) ?: DISCONNECTED,
+            // Connecting belongs to an in-process request, never a restored task.
+            if (prefs.getString(KEY_STATE, DISCONNECTED) == CONNECTED) CONNECTED else DISCONNECTED,
             prefs.getString(KEY_PROFILE, "") ?: "",
             -1L,
             -1L,

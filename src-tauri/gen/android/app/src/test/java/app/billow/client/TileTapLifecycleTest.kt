@@ -1,77 +1,80 @@
 package app.billow.client
 
-import org.junit.Assert.assertEquals
-import org.junit.Assert.assertFalse
-import org.junit.Assert.assertNotEquals
-import org.junit.Assert.assertTrue
+import org.junit.Assert.*
 import org.junit.Test
 
 class TileTapLifecycleTest {
-    @Test fun coldTapSurvivesStopListeningAndIsDeliveredExactlyOnce() {
-        val lifecycle = TileTapLifecycle()
-        val request = lifecycle.startTap()
-        assertTrue(lifecycle.polling)
-        val pollToken = lifecycle.currentPollToken
+    private val cycle = TileTapLifecycle<Any>(300)
+    private val service = Any()
+    private val request = cycle.begin(0)!!
 
-        // Panel collapses before the async native probe returns NOT_READY.
-        lifecycle.stopListening()
-
-        assertFalse(lifecycle.polling)
-        assertNotEquals(pollToken, lifecycle.currentPollToken)
-        assertTrue(lifecycle.isCurrent(request))
-        var coldStarts = 0
-        assertTrue(lifecycle.dispatch(request, notReady = true) { coldStarts += 1 })
-        assertEquals(1, coldStarts)
-        // A duplicate callback for the same request must not start a second toggle.
-        assertFalse(lifecycle.dispatch(request, notReady = true) { coldStarts += 1 })
-        assertEquals(1, coldStarts)
+    @Test fun coldTapDispatchesWithoutWaitingForListening() {
+        assertNull(cycle.listening)
+        assertTrue(cycle.finish(request))
     }
 
-    @Test fun staleCallbackCannotCancelNewPollingOrColdStart() {
-        val lifecycle = TileTapLifecycle()
-        val first = lifecycle.startTap()
-        lifecycle.stopListening()
-        val second = lifecycle.startTap()
-
-        assertTrue(lifecycle.polling)
-        assertFalse(lifecycle.isCurrent(first))
-        var firstStarts = 0
-        assertFalse(lifecycle.dispatch(first, notReady = true) { firstStarts += 1 })
-        assertEquals(0, firstStarts)
-        assertTrue(lifecycle.polling)
-        assertTrue(lifecycle.isCurrent(second))
-
-        lifecycle.stopListening()
-        var secondStarts = 0
-        assertTrue(lifecycle.dispatch(second, notReady = true) { secondStarts += 1 })
-        assertEquals(1, secondStarts)
+    @Test fun staleCompletionCannotCancelANewerRequest() {
+        assertTrue(cycle.finish(request))
+        val next = cycle.begin(300)!!
+        assertFalse(cycle.finish(request))
+        assertNull(cycle.begin(700))
+        assertTrue(cycle.finish(next))
     }
 
-    @Test fun destroyInvalidatesPendingTapAndStopsPolling() {
-        val lifecycle = TileTapLifecycle()
-        val request = lifecycle.startTap()
-
-        lifecycle.destroy()
-
-        assertFalse(lifecycle.polling)
-        assertFalse(lifecycle.isCurrent(request))
-        var coldStarts = 0
-        assertFalse(lifecycle.dispatch(request, notReady = true) { coldStarts += 1 })
-        assertEquals(0, coldStarts)
+    @Test fun failedDispatchIsTerminalAndDoesNotNeedAPanelCallback() {
+        cycle.listen(service)
+        assertTrue(cycle.finish(request))
+        assertFalse(cycle.finish(request))
+        assertSame(service, cycle.listening)
+        assertNotNull(cycle.begin(300))
     }
 
-    @Test fun firstColdStartIsDeliveredOnceThenSecondClickStartsFreshRequest() {
-        val lifecycle = TileTapLifecycle()
-        val first = lifecycle.startTap()
-        var coldStarts = 0
-        assertTrue(lifecycle.dispatch(first, notReady = true) { coldStarts += 1 })
-        assertFalse(lifecycle.dispatch(first, notReady = true) { coldStarts += 1 })
-        assertEquals(1, coldStarts)
+    @Test fun transientListeningDoesNotEndDelivery() {
+        cycle.listen(service)
+        cycle.stop(service)
+        cycle.listen(service)
+        assertNull(cycle.begin(400))
+        assertTrue(cycle.finish(request))
+    }
 
-        val second = lifecycle.startTap()
-        assertFalse(lifecycle.isCurrent(first))
-        assertTrue(lifecycle.isCurrent(second))
-        assertTrue(lifecycle.dispatch(second, notReady = true) { coldStarts += 1 })
-        assertEquals(2, coldStarts)
+    @Test fun duplicateStopsCannotDetachNewListener() {
+        val replacement = Any()
+        cycle.listen(service)
+        cycle.stop(service)
+        cycle.listen(replacement)
+        cycle.stop(service)
+        assertSame(replacement, cycle.listening)
+        assertTrue(cycle.finish(request))
+    }
+
+    @Test fun manualCollapseDoesNotCancelOrRestoreThePanel() {
+        cycle.listen(service)
+        cycle.stop(service)
+        cycle.stop(service)
+        assertTrue(cycle.finish(request))
+        assertNull(cycle.listening)
+    }
+
+    @Test fun coldDoubleClickHasOneDispatchEvenWithoutStop() {
+        cycle.listen(service)
+        assertNull(cycle.begin(100))
+        assertTrue(cycle.finish(request))
+        assertNotNull(cycle.begin(300))
+    }
+
+    @Test fun fastFailureStillDebouncesTheSecondClickAfterRebind() {
+        cycle.listen(service)
+        assertTrue(cycle.finish(request))
+        cycle.stop(service)
+        cycle.listen(Any())
+        assertNull(cycle.begin(299))
+        assertNotNull(cycle.begin(300))
+    }
+
+    @Test fun recreatedProcessCannotReplayATapFromRecents() {
+        val recreated = TileTapLifecycle<Any>(300)
+        recreated.listen(Any())
+        assertFalse(recreated.finish(request))
+        assertNotNull(recreated.begin(0))
     }
 }

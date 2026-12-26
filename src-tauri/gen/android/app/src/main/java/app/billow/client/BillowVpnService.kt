@@ -497,8 +497,16 @@ class BillowVpnBridge {
         @JvmStatic
         fun tap(inApp: Boolean, allowOpen: Boolean = true): Int = try {
             nativeTap(if (inApp) 1 else 0, if (allowOpen) 1 else 0)
-        } catch (_: Throwable) {
-            2
+        } catch (_: UnsatisfiedLinkError) {
+            BillowShortcuts.NOT_READY
+        }
+
+        fun tileTap(application: Context): Int = try {
+            System.loadLibrary("billow_lib")
+            nativeTileTap(application)
+        } catch (error: UnsatisfiedLinkError) {
+            android.util.Log.e("BillowTile", "tile runtime unavailable", error)
+            BillowShortcuts.NOT_READY
         }
 
         @JvmStatic
@@ -597,19 +605,13 @@ class BillowVpnBridge {
         /** System destroyed the VPN service while its tunnel was still open. */
         @JvmStatic
         fun reportServiceDestroyed(request: Long) {
-            try {
-                nativeServiceDestroyed(request)
-            } catch (_: Throwable) {
-            }
+            nativeServiceDestroyed(request)
         }
 
         /** A route change invalidates upstream sockets. A DNS-only change preserves them. */
         @JvmStatic
         internal fun reportNetworkChanged(change: UpstreamChange) {
-            try {
-                nativeNetworkChanged(change.code, SystemClock.elapsedRealtimeNanos())
-            } catch (_: Throwable) {
-            }
+            nativeNetworkChanged(change.code, SystemClock.elapsedRealtimeNanos())
         }
 
         /** App returned to foreground: verify kernel liveness so UI never shows a stale connected state. */
@@ -660,6 +662,9 @@ class BillowVpnBridge {
 
         @JvmStatic
         private external fun nativeTap(inApp: Int, allowOpen: Int): Int
+
+        @JvmStatic
+        private external fun nativeTileTap(application: Context): Int
 
         @JvmStatic
         private external fun nativeSetMode(mode: String): Int

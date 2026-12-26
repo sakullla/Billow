@@ -1,6 +1,5 @@
 package app.billow.client
 
-import android.app.PendingIntent
 import android.content.ComponentName
 import android.content.Context
 import android.os.Build
@@ -10,18 +9,15 @@ import android.os.SystemClock
 import android.service.quicksettings.Tile
 import android.service.quicksettings.TileService
 import android.util.Log
+import android.view.ViewConfiguration
 
 /**
  * Quick Settings tile: connected, disconnected or connecting, and a tap that
  * runs the same connection toggle as the tray (R41).
  *
- * A warm tap only toggles the connection. A cold tap starts Tauri via a
- * translucent activity. SystemUI can collapse the panel during that launch;
- * reopening it after the task moves back is best effort.
+ * The process owns the tap. A bound service only owns its live tile updates.
  */
 class BillowTileService : TileService() {
-    private val main = Handler(Looper.getMainLooper())
-    private val tapLifecycle = TileTapLifecycle()
     private var renderedKey: String? = null
     private var pollStartedAt = 0L
     private var pollInitialState: String? = null
@@ -29,58 +25,50 @@ class BillowTileService : TileService() {
 
     private val poll = object : Runnable {
         override fun run() {
-            if (!tapLifecycle.polling) return
             val status = BillowStatus.reconciled(this@BillowTileService)
             if (status.state != pollInitialState) pollSawChange = true
             val updated = render(force = false, status)
             val settled = pollSawChange &&
                 (status.state == BillowStatus.CONNECTED || status.state == BillowStatus.DISCONNECTED)
-            if (settled && updated) {
-                tapLifecycle.finishPolling()
-            } else if (SystemClock.uptimeMillis() - pollStartedAt < POLL_TIMEOUT_MS) {
+            if (!(settled && updated) && SystemClock.uptimeMillis() - pollStartedAt < POLL_TIMEOUT_MS) {
                 main.postDelayed(this, POLL_INTERVAL_MS)
-            } else {
-                tapLifecycle.finishPolling()
             }
         }
     }
 
     override fun onStartListening() {
         super.onStartListening()
-        listening = this
-        reopen.listening()
+        pendingTap.listen(this)
         render()
     }
 
     override fun onStopListening() {
-        reopen.stoppedListening()
         // Stop UI polling only: an in-flight cold tap must still reach the runtime.
-        stopPolling()
-        if (listening === this) listening = null
+        main.removeCallbacks(poll)
+        pendingTap.stop(this)
         super.onStopListening()
     }
 
     override fun onDestroy() {
-        stopPolling()
-        tapLifecycle.destroy()
-        if (listening === this) listening = null
+        main.removeCallbacks(poll)
+        pendingTap.stop(this)
         super.onDestroy()
     }
 
     override fun onClick() {
         super.onClick()
-        cancelPendingQuickSettingsReopen()
-        val request = startTapRefresh()
-        BillowShortcuts.tap(false, allowOpen = false) { result ->
-            if (!tapLifecycle.isCurrent(request)) return@tap
-            render()
-            if (result == BillowShortcuts.NOT_READY) {
-                stopPolling()
-                tapLifecycle.dispatch(request, notReady = true) { startBackgroundTap() }
-            } else if (result != BillowShortcuts.HANDLED) {
-                stopPolling()
+        val request = pendingTap.begin(SystemClock.uptimeMillis()) ?: return
+        startTapRefresh()
+        val app = application
+        Thread {
+            try {
+                BillowVpnBridge.tileTap(app)
+            } finally {
+                main.post {
+                    if (pendingTap.finish(request)) pendingTap.listening?.render()
+                }
             }
-        }
+        }.start()
     }
 
     /**
@@ -89,72 +77,13 @@ class BillowTileService : TileService() {
      * settling, poll the shared state briefly so the tile in place still turns
      * active as soon as Rust persists the new state.
      */
-    private fun startTapRefresh(): TileTapLifecycle.Request {
+    private fun startTapRefresh() {
         val status = BillowStatus.reconciled(this)
         pollInitialState = status.state
         pollSawChange = false
         pollStartedAt = SystemClock.uptimeMillis()
         main.removeCallbacks(poll)
-        val request = tapLifecycle.startTap()
         main.postDelayed(poll, POLL_INTERVAL_MS)
-        return request
-    }
-
-    private fun stopPolling() {
-        tapLifecycle.stopListening()
-        main.removeCallbacks(poll)
-    }
-
-    /**
-     * The process was cold, so Tauri is not running yet. MainActivity hides
-     * itself again and finishes the same tap once the runtime is ready.
-     *
-     * Android 14+ only allows the `PendingIntent` overload; Android 7–13 has
-     * the original `Intent` overload, so each range needs its own call.
-     */
-    private fun startBackgroundTap() {
-        val generation = reopen.start()
-        try {
-            val intent = BillowShortcuts.backgroundTapIntent(this)
-                .putExtra(BillowShortcuts.EXTRA_REOPEN_GENERATION, generation)
-            if (Build.VERSION.SDK_INT >= 34) {
-                val pending = PendingIntent.getActivity(
-                    this,
-                    BACKGROUND_TAP_REQUEST_CODE,
-                    intent,
-                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-                )
-                startActivityAndCollapse(pending)
-            } else {
-                @Suppress("DEPRECATION")
-                startActivityAndCollapse(intent)
-            }
-        } catch (e: RuntimeException) {
-            cancelPendingQuickSettingsReopen(generation)
-            Log.w("BillowTile", "background tap start failed", e)
-            return
-        }
-        reopenQuickSettings(generation)
-    }
-
-    // Tauri initialization can block the main thread during the transition.
-    private fun reopenQuickSettings(generation: Long) {
-        val appContext = applicationContext
-        Thread {
-            try {
-                val move = reopen.awaitMove(generation, QS_REOPEN_MOVE_TIMEOUT_MS)
-                if (move != QuickSettingsReopen.Move.MOVED) return@Thread
-                repeat(QS_REOPEN_ATTEMPTS) { attempt ->
-                    if (attempt > 0) SystemClock.sleep(QS_REOPEN_INTERVAL_MS)
-                    val sent = QsPanel.expandQuickSettings(appContext) { reopen.commitAttempt(generation) }
-                    if (!sent) return@Thread
-                }
-            } catch (_: InterruptedException) {
-                Thread.currentThread().interrupt()
-            } finally {
-                reopen.cancel(generation)
-            }
-        }.start()
     }
 
     private fun render(
@@ -188,22 +117,10 @@ class BillowTileService : TileService() {
     }
 
     companion object {
-        private const val BACKGROUND_TAP_REQUEST_CODE = 5
         private const val POLL_INTERVAL_MS = 200L
         private const val POLL_TIMEOUT_MS = 20_000L
-        private const val QS_REOPEN_MOVE_TIMEOUT_MS = 3_000L
-        private const val QS_REOPEN_INTERVAL_MS = 100L
-        private const val QS_REOPEN_ATTEMPTS = 8
-        private val reopen = QuickSettingsReopen()
+        private val pendingTap = TileTapLifecycle<BillowTileService>(ViewConfiguration.getDoubleTapTimeout().toLong())
 
-        /** Stops any pending Quick Settings recovery before a new user action. */
-        fun cancelPendingQuickSettingsReopen(generation: Long? = null) = reopen.cancel(generation)
-
-        fun notifyBackgroundMoveDone(generation: Long) = reopen.moved(generation)
-
-        /** The instance the panel is listening to, so a published change is drawn at once. */
-        @Volatile
-        private var listening: BillowTileService? = null
         private val main = Handler(Looper.getMainLooper())
 
         /**
@@ -213,8 +130,8 @@ class BillowTileService : TileService() {
          * listening request until the next bind, so both routes are kept.
          */
         fun refresh(context: Context) {
-            listening?.let { service ->
-                main.post { if (listening === service) service.render() }
+            pendingTap.listening?.let { service ->
+                main.post { if (pendingTap.listening === service) service.render() }
             }
             try {
                 TileService.requestListeningState(
