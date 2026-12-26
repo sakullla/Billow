@@ -61,14 +61,18 @@ class MainActivity : TauriActivity() {
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        val tapWasInFlight = savedInstanceState?.getBoolean(KEY_TAP_IN_FLIGHT) == true
-        pendingTap = takeTap(intent) ||
-            (!tapWasInFlight && savedInstanceState?.getBoolean(KEY_PENDING_TAP) == true)
-        backgroundTap = takeBackgroundTap(intent) ||
-            savedInstanceState?.getBoolean(KEY_BACKGROUND_TAP) == true
-        movedToBack = backgroundTap && savedInstanceState?.getBoolean(KEY_MOVED_TO_BACK) == true
+        // After process death Android can supply the original launch extras
+        // again. Only the saved state knows whether that tap is still pending.
+        if (savedInstanceState == null) {
+            pendingTap = takeTap(intent)
+            backgroundTap = takeBackgroundTap(intent)
+        } else {
+            pendingTap = savedInstanceState.getBoolean(KEY_PENDING_TAP)
+            backgroundTap = savedInstanceState.getBoolean(KEY_BACKGROUND_TAP)
+            movedToBack = savedInstanceState.getBoolean(KEY_MOVED_TO_BACK)
+            if (pendingTap) tapAttempts = savedInstanceState.getInt(KEY_TAP_ATTEMPTS)
+        }
         if (!backgroundTap) BillowTileService.cancelPendingQuickSettingsReopen()
-        tapAttempts = if (pendingTap) savedInstanceState?.getInt(KEY_TAP_ATTEMPTS) ?: 0 else 0
         enableEdgeToEdge()
         // The glass tab bar draws under the navigation bar itself; the system scrim
         // for three-button navigation would paint a second, mismatched band.
@@ -114,14 +118,12 @@ class MainActivity : TauriActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
-        val tapInFlight = tapping && pendingTap
         outState.putBoolean(KEY_BACKGROUND_TAP, backgroundTap)
         outState.putBoolean(KEY_MOVED_TO_BACK, movedToBack)
         // A tap already handed to Rust is not replayed after recreation: toggling
         // is not idempotent, so replaying it could connect and immediately disconnect.
-        outState.putBoolean(KEY_PENDING_TAP, pendingTap && !tapInFlight)
-        outState.putBoolean(KEY_TAP_IN_FLIGHT, tapInFlight)
-        outState.putInt(KEY_TAP_ATTEMPTS, if (tapInFlight) 0 else tapAttempts)
+        outState.putBoolean(KEY_PENDING_TAP, pendingTap && !tapping)
+        outState.putInt(KEY_TAP_ATTEMPTS, tapAttempts)
     }
 
     private fun takeBackgroundTap(intent: Intent?): Boolean {
@@ -489,7 +491,6 @@ class MainActivity : TauriActivity() {
         const val KEY_BACKGROUND_TAP = "billow.backgroundTap"
         const val KEY_MOVED_TO_BACK = "billow.movedToBack"
         const val KEY_PENDING_TAP = "billow.pendingTap"
-        const val KEY_TAP_IN_FLIGHT = "billow.tapInFlight"
         const val KEY_TAP_ATTEMPTS = "billow.tapAttempts"
     }
 }
