@@ -18,39 +18,25 @@ import android.view.ViewConfiguration
  * The process owns the tap. A bound service only owns its live tile updates.
  */
 class BillowTileService : TileService() {
-    private var renderedKey: String? = null
-    private var pollStartedAt = 0L
-    private var pollInitialState: String? = null
-    private var pollSawChange = false
-
-    private val poll = object : Runnable {
-        override fun run() {
-            val status = BillowStatus.reconciled(this@BillowTileService)
-            if (status.state != pollInitialState) pollSawChange = true
-            val updated = render(force = false, status)
-            val settled = pollSawChange &&
-                (status.state == BillowStatus.CONNECTED || status.state == BillowStatus.DISCONNECTED)
-            if (!(settled && updated) && SystemClock.uptimeMillis() - pollStartedAt < POLL_TIMEOUT_MS) {
-                main.postDelayed(this, POLL_INTERVAL_MS)
-            }
-        }
+    override fun onCreate() {
+        super.onCreate()
+        // An active tile can be rebound after process death without a listening
+        // callback. A stale connected preference must trigger a fresh request.
+        BillowStatus.reconciled(this)
     }
 
     override fun onStartListening() {
         super.onStartListening()
         pendingTap.listen(this)
-        render()
+        updates(application).run()
     }
 
     override fun onStopListening() {
-        // Stop UI polling only: an in-flight cold tap must still reach the runtime.
-        main.removeCallbacks(poll)
         pendingTap.stop(this)
         super.onStopListening()
     }
 
     override fun onDestroy() {
-        main.removeCallbacks(poll)
         pendingTap.stop(this)
         super.onDestroy()
     }
@@ -58,41 +44,21 @@ class BillowTileService : TileService() {
     override fun onClick() {
         super.onClick()
         val request = pendingTap.begin(SystemClock.uptimeMillis()) ?: return
-        startTapRefresh()
         val app = application
         Thread {
             try {
                 BillowVpnBridge.tileTap(app)
             } finally {
                 main.post {
-                    if (pendingTap.finish(request)) pendingTap.listening?.render()
+                    if (pendingTap.finish(request)) updates(app).changed()
                 }
             }
         }.start()
     }
 
-    /**
-     * SystemUI normally applies a published tile update itself, but some panels
-     * ignore or defer updates while the panel stays open. While a tap is
-     * settling, poll the shared state briefly so the tile in place still turns
-     * active as soon as Rust persists the new state.
-     */
-    private fun startTapRefresh() {
-        val status = BillowStatus.reconciled(this)
-        pollInitialState = status.state
-        pollSawChange = false
-        pollStartedAt = SystemClock.uptimeMillis()
-        main.removeCallbacks(poll)
-        main.postDelayed(poll, POLL_INTERVAL_MS)
-    }
-
-    private fun render(
-        force: Boolean = true,
-        status: BillowStatus.Status = BillowStatus.reconciled(this),
-    ): Boolean {
+    private fun render(): Boolean {
         val tile = qsTile ?: return false
-        val key = "${status.state}|${status.language}"
-        if (!force && key == renderedKey) return true
+        val status = BillowStatus.reconciled(this)
         val view = BillowStatus.localized(this, status)
         val state = BillowStatus.stateText(view, status.state)
         tile.label = if (Build.VERSION.SDK_INT >= 29) {
@@ -108,7 +74,6 @@ class BillowTileService : TileService() {
         tile.state = if (status.state == BillowStatus.CONNECTED) Tile.STATE_ACTIVE else Tile.STATE_INACTIVE
         return try {
             tile.updateTile()
-            renderedKey = key
             true
         } catch (e: RuntimeException) {
             Log.w("BillowTile", "tile update failed", e)
@@ -117,24 +82,28 @@ class BillowTileService : TileService() {
     }
 
     companion object {
-        private const val POLL_INTERVAL_MS = 200L
-        private const val POLL_TIMEOUT_MS = 20_000L
         private val pendingTap = TileTapLifecycle<BillowTileService>(ViewConfiguration.getDoubleTapTimeout().toLong())
 
         fun allowStartupConnect(): Boolean = pendingTap.allowStartupConnect
 
         private val main = Handler(Looper.getMainLooper())
 
-        /**
-         * Called from Rust's status thread after the tile's state changed. Update
-         * the live Tile directly and also ask SystemUI to re-read it: some panels
-         * defer the direct update while the panel is open, and others ignore the
-         * listening request until the next bind, so both routes are kept.
-         */
+        private var delivery: TileRefresh? = null
+
+        // Main thread only. Don't capture a service or a snapshot across rebinds.
+        private fun updates(app: Context): TileRefresh = delivery ?: TileRefresh(
+            render = { pendingTap.listening?.render() == true },
+            requestListening = { requestUpdate(app) },
+            schedule = { task, delay -> main.postDelayed(task, delay) },
+            cancel = { main.removeCallbacks(it) },
+        ).also { delivery = it }
+
         fun refresh(context: Context) {
-            pendingTap.listening?.let { service ->
-                main.post { if (pendingTap.listening === service) service.render() }
-            }
+            val app = context.applicationContext
+            main.post { updates(app).changed() }
+        }
+
+        private fun requestUpdate(context: Context) {
             try {
                 TileService.requestListeningState(
                     context,

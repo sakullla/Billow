@@ -38,3 +38,31 @@ internal class TileTapLifecycle<T : Any>(private val doubleTapMs: Long) {
         return true
     }
 }
+
+/** A request to listen is not a delivery. Only a live tile can consume the update. */
+internal class TileRefresh(
+    private val render: () -> Boolean,
+    private val requestListening: () -> Unit,
+    private val schedule: (Runnable, Long) -> Unit,
+    private val cancel: (Runnable) -> Unit,
+) : Runnable {
+    private var attempts = 0
+
+    fun changed() {
+        attempts = 0
+        run()
+    }
+
+    override fun run() {
+        cancel(this)
+        if (render()) {
+            attempts = 0
+            return
+        }
+        // SystemUI may still be unbinding the old service when the request arrives.
+        if (attempts >= 6) return
+        attempts++
+        requestListening()
+        if (attempts < 6) schedule(this, 250L shl (attempts - 1))
+    }
+}

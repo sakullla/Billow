@@ -94,3 +94,67 @@ class TileTapLifecycleTest {
         assertNotNull(recreated.begin(0))
     }
 }
+
+class TileRefreshTest {
+    private val cycle = TileTapLifecycle<Any>(300)
+    private var scheduled: Runnable? = null
+    private var requests = 0
+    private var available = true
+    private var connected = false
+    private val renders = mutableListOf<Pair<Any, Boolean>>()
+    private val delivery = TileRefresh(
+        render = {
+            val listener = cycle.listening
+            if (listener != null && available) renders.add(listener to connected) else false
+        },
+        requestListening = { requests++ },
+        schedule = { task, _ -> assertNull(scheduled); scheduled = task },
+        cancel = { if (scheduled === it) scheduled = null },
+    )
+
+    @Test fun coldClickStopsListeningBeforeTunnelAndFinalPublication() {
+        val old = Any()
+        cycle.listen(old)
+        delivery.run()
+        val tap = cycle.begin(0)!!
+        cycle.stop(old)
+        connected = true
+        delivery.changed()
+        assertTrue(cycle.finish(tap))
+        delivery.changed()
+        assertNotNull(scheduled)
+        val replacement = Any()
+        cycle.listen(replacement)
+        cycle.stop(old)
+        delivery.run()
+        assertEquals(listOf(old to false, replacement to true), renders)
+        assertNull(scheduled)
+        assertFalse(cycle.allowStartupConnect)
+    }
+
+    @Test fun delayedRetryReadsLatestStateAfterFailureOrDisconnect() {
+        val service = Any()
+        cycle.listen(service)
+        available = false
+        connected = true
+        delivery.changed()
+        connected = false
+        delivery.changed()
+        available = true
+        scheduled!!.run()
+        assertEquals(listOf(service to false), renders)
+        assertNull(scheduled)
+    }
+
+    @Test fun missedRequestsAreBoundedAndALateBindStillRenders() {
+        delivery.changed()
+        repeat(10) { scheduled?.run() }
+        assertNull(scheduled)
+        assertEquals(6, requests)
+        val service = Any()
+        cycle.listen(service)
+        connected = true
+        delivery.run()
+        assertEquals(listOf(service to true), renders)
+    }
+}
