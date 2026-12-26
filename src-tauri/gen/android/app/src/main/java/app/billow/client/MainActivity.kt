@@ -65,6 +65,10 @@ class MainActivity : TauriActivity() {
         backgroundTap = takeBackgroundTap(intent) ||
             savedInstanceState?.getBoolean(KEY_BACKGROUND_TAP) == true
         movedToBack = backgroundTap && savedInstanceState?.getBoolean(KEY_MOVED_TO_BACK) == true
+        earlyBackMove = backgroundTap &&
+            !movedToBack &&
+            savedInstanceState?.getBoolean(KEY_EARLY_BACK_MOVE) == true
+        if (!backgroundTap) BillowTileService.cancelPendingQuickSettingsReopen()
         tapAttempts = if (pendingTap) savedInstanceState?.getInt(KEY_TAP_ATTEMPTS) ?: 0 else 0
         enableEdgeToEdge()
         // The glass tab bar draws under the navigation bar itself; the system scrim
@@ -107,6 +111,8 @@ class MainActivity : TauriActivity() {
         } else {
             backgroundTap = false
             movedToBack = false
+            earlyBackMove = false
+            BillowTileService.cancelPendingQuickSettingsReopen()
             restoreWindow()
         }
         if (takeTap(intent)) {
@@ -122,6 +128,7 @@ class MainActivity : TauriActivity() {
         val tapInFlight = tapping && pendingTap
         outState.putBoolean(KEY_BACKGROUND_TAP, backgroundTap)
         outState.putBoolean(KEY_MOVED_TO_BACK, movedToBack)
+        outState.putBoolean(KEY_EARLY_BACK_MOVE, earlyBackMove)
         // A tap already handed to Rust is not replayed after recreation: toggling
         // is not idempotent, so replaying it could connect and immediately disconnect.
         outState.putBoolean(KEY_PENDING_TAP, pendingTap && !tapInFlight)
@@ -165,13 +172,26 @@ class MainActivity : TauriActivity() {
                 movedToBack = true
                 hideWindow()
             } else if (!movedToBack) {
-                movedToBack = true
                 hideWindow()
-                moveTaskToBack(true)
+                if (moveTaskToBack(true)) {
+                    movedToBack = true
+                    @Suppress("DEPRECATION")
+                    overridePendingTransition(0, 0)
+                } else {
+                    // Never leave an invisible foreground activity behind if the
+                    // platform refused to move the task back.
+                    backgroundTap = false
+                    BillowTileService.cancelPendingQuickSettingsReopen()
+                    restoreWindow()
+                    BillowWidgetProvider.reportPresence(this)
+                    BillowVpnBridge.reportActivityVisible(true)
+                }
             } else {
                 // The user chose the hidden task in Recents: show the app normally.
                 backgroundTap = false
                 movedToBack = false
+                earlyBackMove = false
+                BillowTileService.cancelPendingQuickSettingsReopen()
                 restoreWindow()
                 BillowWidgetProvider.reportPresence(this)
                 BillowVpnBridge.reportActivityVisible(true)
@@ -488,6 +508,7 @@ class MainActivity : TauriActivity() {
         const val REQUEST_QR_SCAN = 46
         const val KEY_BACKGROUND_TAP = "billow.backgroundTap"
         const val KEY_MOVED_TO_BACK = "billow.movedToBack"
+        const val KEY_EARLY_BACK_MOVE = "billow.earlyBackMove"
         const val KEY_PENDING_TAP = "billow.pendingTap"
         const val KEY_TAP_IN_FLIGHT = "billow.tapInFlight"
         const val KEY_TAP_ATTEMPTS = "billow.tapAttempts"
