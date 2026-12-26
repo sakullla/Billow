@@ -4,12 +4,10 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
-import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
 import android.content.res.Configuration
 import android.os.Build
-import android.service.quicksettings.TileService
 import java.util.Locale
 
 /**
@@ -226,12 +224,7 @@ object BillowStatus {
     private fun defaultLanguage(): String = if (Locale.getDefault().language == "zh") "zh-CN" else "en"
 
     private fun refreshTile(context: Context) {
-        try {
-            // The panel re-reads the cached status through onStartListening (R41).
-            TileService.requestListeningState(context, ComponentName(context, BillowTileService::class.java))
-        } catch (_: Exception) {
-            // Not placed in the panel yet: nothing to refresh.
-        }
+        BillowTileService.refresh(context)
     }
 
     /**
