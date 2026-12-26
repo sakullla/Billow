@@ -2530,14 +2530,15 @@ pub enum TapPlan {
 /// activity has to run the system dialog. A tap that happens inside the app skips
 /// the permission branch, because the activity is already there to show it.
 #[cfg_attr(not(any(target_os = "android", test)), allow(dead_code))]
-pub fn plan_tap(connected: bool, has_profile: bool, consent: bool, in_app: bool) -> TapPlan {
+pub fn plan_tap(connected: bool, has_profile: bool, consent: impl FnOnce() -> bool, in_app: bool) -> TapPlan {
     if connected {
         return TapPlan::Toggle;
     }
     if !has_profile {
         return TapPlan::OpenProfiles;
     }
-    if !in_app && !consent {
+    // VpnService.prepare can take VPN ownership even without a dialog.
+    if !in_app && !consent() {
         return TapPlan::OpenForConsent;
     }
     TapPlan::Toggle
@@ -6796,18 +6797,16 @@ mod tests {
     #[test]
     fn a_tap_only_opens_the_app_when_it_cannot_run_the_toggle_itself() {
         // Connected: a tap disconnects, whatever else is missing.
-        assert_eq!(plan_tap(true, true, true, false), TapPlan::Toggle);
-        assert_eq!(plan_tap(true, true, false, false), TapPlan::Toggle);
-        assert_eq!(plan_tap(true, false, false, false), TapPlan::Toggle);
+        let never = || panic!("must not prepare a VPN without a new connection");
+        assert_eq!(plan_tap(true, true, never, false), TapPlan::Toggle);
+        assert_eq!(plan_tap(true, false, never, false), TapPlan::Toggle);
         // Nothing to run: the profiles page is the useful answer, permission or not.
-        assert_eq!(plan_tap(false, false, false, false), TapPlan::OpenProfiles);
-        assert_eq!(plan_tap(false, false, true, false), TapPlan::OpenProfiles);
+        assert_eq!(plan_tap(false, false, never, false), TapPlan::OpenProfiles);
         // A profile but no VPN permission: only the activity can show the dialog.
-        assert_eq!(plan_tap(false, true, false, false), TapPlan::OpenForConsent);
+        assert_eq!(plan_tap(false, true, || false, false), TapPlan::OpenForConsent);
         // A tap already inside the app has the activity it needs.
-        assert_eq!(plan_tap(false, true, false, true), TapPlan::Toggle);
-        assert_eq!(plan_tap(false, true, true, false), TapPlan::Toggle);
-        assert_eq!(plan_tap(false, true, true, true), TapPlan::Toggle);
+        assert_eq!(plan_tap(false, true, never, true), TapPlan::Toggle);
+        assert_eq!(plan_tap(false, true, || true, false), TapPlan::Toggle);
     }
 
     #[test]

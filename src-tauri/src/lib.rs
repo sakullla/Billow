@@ -7665,7 +7665,7 @@ fn android_tap(in_app: bool, allow_open: bool) -> i32 {
     match takeover::plan_tap(
         connected,
         has_profile,
-        takeover::android_has_consent(),
+        takeover::android_has_consent,
         in_app,
     ) {
         takeover::TapPlan::Toggle => {
