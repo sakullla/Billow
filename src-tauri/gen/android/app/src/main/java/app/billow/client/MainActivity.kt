@@ -28,7 +28,7 @@ class MainActivity : TauriActivity() {
     private var pendingTap = false
     private var backgroundTap = false
     private var movedToBack = false
-    private var resumed = false
+    private var started = false
     private var tapAttempts = 0
     private var tapping = false
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -58,7 +58,9 @@ class MainActivity : TauriActivity() {
         }
 
     override fun onCreate(savedInstanceState: Bundle?) {
-        pendingTap = takeTap(intent) || savedInstanceState?.getBoolean(KEY_PENDING_TAP) == true
+        val tapWasInFlight = savedInstanceState?.getBoolean(KEY_TAP_IN_FLIGHT) == true
+        pendingTap = takeTap(intent) ||
+            (!tapWasInFlight && savedInstanceState?.getBoolean(KEY_PENDING_TAP) == true)
         backgroundTap = takeBackgroundTap(intent) ||
             savedInstanceState?.getBoolean(KEY_BACKGROUND_TAP) == true
         movedToBack = backgroundTap && savedInstanceState?.getBoolean(KEY_MOVED_TO_BACK) == true
@@ -84,8 +86,8 @@ class MainActivity : TauriActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
-        if (takeBackgroundTap(intent) && (backgroundTap || !resumed)) {
-            // A later tile tap reused the hidden activity: stay hidden and run it there.
+        if (takeBackgroundTap(intent) && (backgroundTap || !started)) {
+            // A later tile tap reused the hidden (stopped) activity: stay hidden.
             backgroundTap = true
             movedToBack = false
             hideWindow()
@@ -104,10 +106,14 @@ class MainActivity : TauriActivity() {
 
     override fun onSaveInstanceState(outState: Bundle) {
         super.onSaveInstanceState(outState)
+        val tapInFlight = tapping && pendingTap
         outState.putBoolean(KEY_BACKGROUND_TAP, backgroundTap)
         outState.putBoolean(KEY_MOVED_TO_BACK, movedToBack)
-        outState.putBoolean(KEY_PENDING_TAP, pendingTap)
-        outState.putInt(KEY_TAP_ATTEMPTS, tapAttempts)
+        // A tap already handed to Rust is not replayed after recreation: toggling
+        // is not idempotent, so replaying it could connect and immediately disconnect.
+        outState.putBoolean(KEY_PENDING_TAP, pendingTap && !tapInFlight)
+        outState.putBoolean(KEY_TAP_IN_FLIGHT, tapInFlight)
+        outState.putInt(KEY_TAP_ATTEMPTS, if (tapInFlight) 0 else tapAttempts)
     }
 
     private fun takeBackgroundTap(intent: Intent?): Boolean {
@@ -125,6 +131,7 @@ class MainActivity : TauriActivity() {
 
     override fun onStart() {
         super.onStart()
+        started = true
         if (!backgroundTap) {
             BillowWidgetProvider.reportPresence(this)
             BillowVpnBridge.reportActivityVisible(true)
@@ -132,18 +139,13 @@ class MainActivity : TauriActivity() {
     }
 
     override fun onStop() {
+        started = false
         if (!backgroundTap) BillowVpnBridge.reportActivityVisible(false)
         super.onStop()
     }
 
-    override fun onPause() {
-        resumed = false
-        super.onPause()
-    }
-
     override fun onResume() {
         super.onResume()
-        resumed = true
         if (backgroundTap) {
             if (!movedToBack) {
                 movedToBack = true
@@ -469,6 +471,7 @@ class MainActivity : TauriActivity() {
         const val KEY_BACKGROUND_TAP = "billow.backgroundTap"
         const val KEY_MOVED_TO_BACK = "billow.movedToBack"
         const val KEY_PENDING_TAP = "billow.pendingTap"
+        const val KEY_TAP_IN_FLIGHT = "billow.tapInFlight"
         const val KEY_TAP_ATTEMPTS = "billow.tapAttempts"
     }
 }

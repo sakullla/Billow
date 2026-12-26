@@ -15,9 +15,12 @@ import android.util.Log
  * runs the same connection toggle as the tray (R41).
  *
  * The tile renders the status Rust published, so it keeps showing the truth
- * after the process was restarted for the tap. A tap only toggles the
- * connection and never leaves Quick Settings: when a profile, VPN permission
- * or the native runtime is unavailable the tile simply keeps its current state.
+ * after the process was restarted for the tap. In a warm process a tap only
+ * toggles the connection and never leaves Quick Settings. In a cold process
+ * Android has no way to run Tauri without an Activity, so the tile starts
+ * MainActivity through `startActivityAndCollapse`, which collapses the panel:
+ * MainActivity immediately moves itself behind the current task without ever
+ * showing a Billow window, and finishes the same tap once the runtime is ready.
  */
 class BillowTileService : TileService() {
     override fun onStartListening() {
@@ -39,29 +42,35 @@ class BillowTileService : TileService() {
     override fun onClick() {
         super.onClick()
         BillowShortcuts.tap(false, allowOpen = false) { result ->
-            render()
+            if (listening === this) render()
             if (result == BillowShortcuts.NOT_READY) startBackgroundTap()
         }
     }
 
     /**
-     * The process was cold, so Tauri is not running yet. Android does not let a
-     * tile start an activity in the background directly, but it does allow
-     * `startActivityAndCollapse(PendingIntent)`. MainActivity hides itself again
-     * and finishes the same tap once the runtime is ready.
+     * The process was cold, so Tauri is not running yet. MainActivity hides
+     * itself again and finishes the same tap once the runtime is ready.
+     *
+     * Android 14+ only allows the `PendingIntent` overload; Android 7–13 has
+     * the original `Intent` overload, so each range needs its own call.
      */
     private fun startBackgroundTap() {
         try {
             val intent = BillowShortcuts.backgroundTapIntent(this)
-            val pending = PendingIntent.getActivity(
-                this,
-                0,
-                intent,
-                PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
-            )
-            startActivityAndCollapse(pending)
-        } catch (t: Throwable) {
-            Log.w("BillowTile", "background tap start failed", t)
+            if (Build.VERSION.SDK_INT >= 34) {
+                val pending = PendingIntent.getActivity(
+                    this,
+                    BACKGROUND_TAP_REQUEST_CODE,
+                    intent,
+                    PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
+                )
+                startActivityAndCollapse(pending)
+            } else {
+                @Suppress("DEPRECATION")
+                startActivityAndCollapse(intent)
+            }
+        } catch (e: RuntimeException) {
+            Log.w("BillowTile", "background tap start failed", e)
         }
     }
 
@@ -85,6 +94,8 @@ class BillowTileService : TileService() {
     }
 
     companion object {
+        private const val BACKGROUND_TAP_REQUEST_CODE = 5
+
         /** The instance the panel is listening to, so a published change is drawn at once. */
         @Volatile
         private var listening: BillowTileService? = null
