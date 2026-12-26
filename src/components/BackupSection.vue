@@ -336,7 +336,7 @@ const draftDirty = computed(
 
 // ── WebDAV bidirectional auto-sync & conflict resolution (R6)
 const sync = computed(() => store.syncStatus.value)
-const syncBusy = computed(() => Boolean(store.busy.webdavSync))
+const syncBusy = computed(() => Boolean(store.busy.webdavSync) || sync.value.phase === 'syncing')
 const SYNC_INTERVALS = computed(() => [
   { value: '5', label: tr('5 分钟') },
   { value: '15', label: tr('15 分钟') },
@@ -1239,10 +1239,9 @@ async function confirmRestore() {
       } else {
         await store.restoreBackup(target.text, target.passphrase)
       }
-    } else if (categories) {
-      await store.restoreRemoteBackup(target.name, target.passphrase, categories, profileConflict)
     } else {
-      await store.restoreRemoteBackup(target.name, target.passphrase)
+      const restored = await store.restoreRemoteBackup(target.name, target.passphrase, categories, profileConflict)
+      if (!restored) return
     }
     pending.value = null
     exported.value = null
@@ -1691,7 +1690,7 @@ function backupTitle(item: RemoteBackup): string {
                   type="button"
                   class="btn sm backup-row-btn"
                   data-testid="webdav-restore"
-                  :disabled="probingRestoreName === item.name || restoring"
+                  :disabled="probingRestoreName === item.name || restoring || syncBusy"
                   @click="askRestore({ kind: 'remote', name: item.name, device: item.device, modified: item.modified, size: item.size, encrypted: isRemoteEncrypted(item) })"
                 >
                   <span v-if="probingRestoreName === item.name" class="spinner xs" aria-hidden="true" />
@@ -1754,7 +1753,7 @@ function backupTitle(item: RemoteBackup): string {
           </div>
         </div>
 
-        <div v-else-if="sync.last_error" class="srow srow-info backup-feedback-row">
+        <div v-if="sync.last_error && sync.phase !== 'syncing'" class="srow srow-info backup-feedback-row">
           <p class="field-error small backup-note" role="alert" data-testid="webdav-sync-error">
             <Icon name="alert" :size="14" /><span>{{ sync.last_error }}</span>
           </p>
@@ -1779,7 +1778,7 @@ function backupTitle(item: RemoteBackup): string {
               <button
                 type="button"
                 class="btn sm primary"
-                :disabled="!available || syncBusy"
+                :disabled="!available || syncBusy || restoring"
                 data-testid="webdav-sync-now"
                 @click="onTriggerSyncNow"
               >
@@ -2324,7 +2323,7 @@ function backupTitle(item: RemoteBackup): string {
           type="button"
           class="btn primary"
           data-testid="webdav-detail-restore"
-          :disabled="Boolean(dialog.error)"
+          :disabled="Boolean(dialog.error) || syncBusy"
           @click="restoreFromDetails(dialog.item)"
         >
           {{ t('backup.webdav.restore') }}
@@ -2561,7 +2560,7 @@ function backupTitle(item: RemoteBackup): string {
         type="button"
         class="btn danger"
         data-testid="backup-confirm-restore"
-        :disabled="restoring || Boolean(restoreCategoryError)"
+        :disabled="restoring || (pending?.kind === 'remote' && syncBusy) || Boolean(restoreCategoryError)"
         @click="confirmRestore"
       >
         <span v-if="restoring" class="spinner xs" aria-hidden="true" />

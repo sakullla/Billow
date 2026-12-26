@@ -218,6 +218,44 @@ describe('BackupSection', () => {
     )
   })
 
+  it('refreshes the paused sync card after a matching cloud restore without resolving by overwrite', async () => {
+    const { backend, store } = await setup({ syncConflict: true })
+    await type('webdav-url', 'https://dav.example.com/billow')
+    await click('webdav-test')
+    await click('webdav-sync-toggle')
+    await click('webdav-upload')
+    expect(find('[data-testid="webdav-sync-conflict-banner"]')).toBeTruthy()
+    expect(find('[data-testid="webdav-sync-actions-row"]').textContent).toContain('未同步更改')
+
+    const resolve = vi.spyOn(backend, 'resolveWebdavSyncConflict')
+    const trigger = vi.spyOn(backend, 'triggerWebdavSync')
+    const paused = store.syncStatus.value
+    store.syncStatus.value = { ...paused, last_error: '同步检查超时' }
+    await flushPromises()
+    expect(find('[data-testid="webdav-sync-error"]').textContent).toContain('同步检查超时')
+    expect(find('[data-testid="webdav-sync-conflict-banner"]')).toBeTruthy()
+    store.syncStatus.value = { ...paused, phase: 'syncing' }
+    await flushPromises()
+    expect(find<HTMLButtonElement>('[data-testid="webdav-restore"]').disabled).toBe(true)
+    store.syncStatus.value = paused
+    await flushPromises()
+    await click('webdav-restore')
+    const status = vi.spyOn(backend, 'webdavSyncStatus').mockResolvedValue({
+      ...paused, phase: 'synced', local_dirty: false, conflict: null, last_error: null,
+      last_synced_rev: paused.conflict!.remote_rev, last_synced_ms: Date.now(),
+    })
+    await click('backup-confirm-restore')
+    await vi.waitFor(() => expect(status).toHaveBeenCalled())
+    expect(find('[data-testid="webdav-sync-phase"]').textContent).toContain('已同步')
+    expect(find('[data-testid="webdav-sync-actions-row"]').textContent).not.toContain('未同步更改')
+    expect(document.querySelector('[data-testid="webdav-sync-conflict-banner"]')).toBeNull()
+    expect(document.querySelector('[data-testid="webdav-sync-error"]')).toBeNull()
+    expect(document.querySelector('[data-testid="webdav-sync-resolve-btn"]')).toBeNull()
+    expect(find<HTMLButtonElement>('[data-testid="webdav-sync-now"]').disabled).toBe(false)
+    expect(resolve).not.toHaveBeenCalled()
+    expect(trigger).not.toHaveBeenCalled()
+  })
+
   it('toggles WebDAV password visibility and collapses verified credentials into a summary bar', async () => {
     await setup()
     const password = find<HTMLInputElement>('[data-testid="webdav-password"]')

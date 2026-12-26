@@ -447,12 +447,14 @@ fn pull_revision(
     })
 }
 
-fn record_failure(cursor: &mut SyncCursor, path: &Path, now_ms: u64, error: &str) {
+pub(crate) fn record_failure(cursor: &mut SyncCursor, path: &Path, now_ms: u64, error: &str) {
     cursor.last_error = Some(error.to_string());
     cursor.consecutive_failures = cursor.consecutive_failures.saturating_add(1);
     let delay = backoff_delay_ms(cursor.consecutive_failures);
     cursor.next_retry_after_ms = Some(now_ms.saturating_add(delay));
-    let _ = write_cursor(path, cursor);
+    if let Err(save_error) = write_cursor(path, cursor) {
+        cursor.last_error = Some(format!("{error}: {save_error}"));
+    }
 }
 
 /// Downloads and parses a remote sync revision to compute a sanitized local-vs-remote
@@ -479,6 +481,89 @@ fn try_compute_conflict_diff(
     compute_conflict_diff(transport, local_file, remote_file_name, passphrase).ok()
 }
 
+fn accept_matching_revision(
+    cursor: &mut SyncCursor,
+    path: &Path,
+    now_ms: u64,
+    local_hash: String,
+    meta: RemoteSyncMeta,
+) -> Result<(), String> {
+    let next = SyncCursor {
+        last_synced_rev: meta.rev,
+        last_synced_file: Some(meta.file),
+        last_synced_local_hash: Some(local_hash),
+        last_synced_remote_hash: Some(meta.content_hash),
+        last_synced_ms: Some(now_ms),
+        ..SyncCursor::default()
+    };
+    write_cursor(path, &next)?;
+    *cursor = next;
+    Ok(())
+}
+
+fn detect_conflict(
+    transport: &dyn SyncTransport,
+    cursor: &mut SyncCursor,
+    ctx: &SyncContext<'_>,
+    local_hash: String,
+    meta: RemoteSyncMeta,
+) -> Result<SyncOutcome, String> {
+    let diff = try_compute_conflict_diff(
+        transport,
+        &ctx.local_file,
+        &meta.file,
+        ctx.passphrase.as_deref(),
+    );
+    let info = SyncConflictInfo {
+        detected_ms: ctx.now_ms,
+        local_hash,
+        remote_rev: meta.rev,
+        remote_file: meta.file,
+        remote_device: meta.device,
+        remote_updated_ms: meta.updated_ms,
+        remote_encrypted: meta.encrypted,
+        remote_hash: meta.content_hash,
+        diff,
+    };
+    cursor.conflict = Some(info.clone());
+    cursor.last_error = Some(i18n::tr(Key::SyncConflictPaused).to_string());
+    cursor.consecutive_failures = 0;
+    cursor.next_retry_after_ms = None;
+    write_cursor(ctx.cursor_path, cursor)?;
+    Ok(SyncOutcome::ConflictDetected(info))
+}
+
+/// A manual WebDAV restore is not permission to push or pull. Only a full
+/// restore can use the original hash before device-specific settings were merged.
+pub fn reconcile_restore(
+    transport: &dyn SyncTransport,
+    cursor: &mut SyncCursor,
+    ctx: &SyncContext<'_>,
+    full_source_hash: Option<&str>,
+) -> Result<(), String> {
+    let local_hash = backup::canonical_content_hash(&ctx.local_file);
+    if let Some(conflict) = &mut cursor.conflict {
+        // Even if the server disappears now, don't offer a pre-restore merge preview.
+        conflict.local_hash = local_hash.clone();
+        conflict.diff = None;
+    }
+    let Some(meta) = discover_remote_meta(transport, ctx.passphrase.as_deref())? else {
+        if cursor.conflict.is_some() {
+            return Err(i18n::tr(Key::WebdavUnknownBackup).to_string());
+        }
+        return Ok(());
+    };
+    if local_hash == meta.content_hash || full_source_hash == Some(meta.content_hash.as_str()) {
+        accept_matching_revision(cursor, ctx.cursor_path, ctx.now_ms, local_hash, meta)?;
+    } else if cursor.conflict.is_some()
+        || meta.rev != cursor.last_synced_rev
+        || cursor.last_synced_remote_hash.as_deref() != Some(meta.content_hash.as_str())
+    {
+        detect_conflict(transport, cursor, ctx, local_hash, meta)?;
+    }
+    Ok(())
+}
+
 /// Runs one bidirectional sync cycle.
 ///
 /// `apply_remote` is invoked ONLY after the remote payload has been downloaded,
@@ -491,7 +576,7 @@ pub fn run_sync_cycle(
     ctx: &SyncContext<'_>,
     apply_remote: &mut dyn FnMut(BackupFile) -> Result<String, String>,
 ) -> Result<SyncOutcome, String> {
-    if cursor.conflict.is_some() {
+    if cursor.conflict.is_some() && !ctx.manual {
         return Ok(SyncOutcome::ConflictPaused);
     }
     if !ctx.manual {
@@ -512,47 +597,23 @@ pub fn run_sync_cycle(
     };
 
     let outcome = match remote {
+        None if cursor.conflict.is_some() => Ok(SyncOutcome::ConflictPaused),
         None => {
             let next_rev = cursor.last_synced_rev.saturating_add(1).max(1);
             upload_revision(transport, cursor, ctx, &local_hash, next_rev)
         }
         Some(meta) => {
             if local_hash == meta.content_hash {
-                cursor.last_synced_rev = meta.rev;
-                cursor.last_synced_file = Some(meta.file);
-                cursor.last_synced_local_hash = Some(local_hash);
-                cursor.last_synced_remote_hash = Some(meta.content_hash);
-                cursor.last_synced_ms = Some(ctx.now_ms);
-                cursor.last_error = None;
-                cursor.consecutive_failures = 0;
-                cursor.next_retry_after_ms = None;
-                let _ = write_cursor(ctx.cursor_path, cursor);
-                Ok(SyncOutcome::UpToDate)
+                accept_matching_revision(cursor, ctx.cursor_path, ctx.now_ms, local_hash, meta)
+                    .map(|()| SyncOutcome::UpToDate)
+            } else if cursor.conflict.is_some() {
+                // A manual check may recognize an already restored copy, never overwrite it.
+                detect_conflict(transport, cursor, ctx, local_hash, meta)
             } else if cursor.last_synced_rev == 0 {
                 if ctx.local_is_empty {
                     pull_revision(transport, cursor, ctx, &meta, apply_remote)
                 } else {
-                    let diff = try_compute_conflict_diff(
-                        transport,
-                        &ctx.local_file,
-                        &meta.file,
-                        ctx.passphrase.as_deref(),
-                    );
-                    let info = SyncConflictInfo {
-                        detected_ms: ctx.now_ms,
-                        local_hash,
-                        remote_rev: meta.rev,
-                        remote_file: meta.file,
-                        remote_device: meta.device,
-                        remote_updated_ms: meta.updated_ms,
-                        remote_encrypted: meta.encrypted,
-                        remote_hash: meta.content_hash,
-                        diff,
-                    };
-                    cursor.conflict = Some(info.clone());
-                    cursor.last_error = Some(i18n::tr(Key::SyncConflictPaused).to_string());
-                    let _ = write_cursor(ctx.cursor_path, cursor);
-                    Ok(SyncOutcome::ConflictDetected(info))
+                    detect_conflict(transport, cursor, ctx, local_hash, meta)
                 }
             } else {
                 let local_dirty =
@@ -575,29 +636,7 @@ pub fn run_sync_cycle(
                         upload_revision(transport, cursor, ctx, &local_hash, next_rev)
                     }
                     (false, true) => pull_revision(transport, cursor, ctx, &meta, apply_remote),
-                    (true, true) => {
-                        let diff = try_compute_conflict_diff(
-                            transport,
-                            &ctx.local_file,
-                            &meta.file,
-                            ctx.passphrase.as_deref(),
-                        );
-                        let info = SyncConflictInfo {
-                            detected_ms: ctx.now_ms,
-                            local_hash,
-                            remote_rev: meta.rev,
-                            remote_file: meta.file,
-                            remote_device: meta.device,
-                            remote_updated_ms: meta.updated_ms,
-                            remote_encrypted: meta.encrypted,
-                            remote_hash: meta.content_hash,
-                            diff,
-                        };
-                        cursor.conflict = Some(info.clone());
-                        cursor.last_error = Some(i18n::tr(Key::SyncConflictPaused).to_string());
-                        let _ = write_cursor(ctx.cursor_path, cursor);
-                        Ok(SyncOutcome::ConflictDetected(info))
-                    }
+                    (true, true) => detect_conflict(transport, cursor, ctx, local_hash, meta),
                 }
             }
         }
@@ -755,7 +794,7 @@ pub fn build_status(
         SyncPhase::Conflict
     } else if cursor.last_error.is_some() {
         SyncPhase::Error
-    } else if cursor.last_synced_ms.is_some() {
+    } else if cursor.last_synced_ms.is_some() && !local_dirty {
         SyncPhase::Synced
     } else {
         SyncPhase::Idle
@@ -773,7 +812,13 @@ pub fn build_status(
         last_synced_ms: cursor.last_synced_ms,
         last_synced_rev: cursor.last_synced_rev,
         conflict: cursor.conflict.clone(),
-        last_error: cursor.last_error.clone(),
+        // The conflict banner already describes the pause. A subsequent
+        // transport failure, however, must remain visible alongside it.
+        last_error: if cursor.conflict.is_some() && cursor.consecutive_failures == 0 {
+            None
+        } else {
+            cursor.last_error.clone()
+        },
         local_dirty,
     }
 }
@@ -1131,6 +1176,120 @@ mod tests {
     }
 
     #[test]
+    fn matching_restore_rebases_a_paused_cursor_and_survives_restart() {
+        let dir = tempfile::tempdir().unwrap();
+        let transport = MockTransport::new();
+        let mut ctx = SyncContext {
+            local_file: make_backup("remote", "dark", true),
+            local_is_empty: false,
+            encrypted: false,
+            passphrase: None,
+            max_remote: 10,
+            now_ms: 1_700_000_001_000,
+            manual: false,
+            cursor_path: &dir.path().join("remote.json"),
+        };
+        let mut sender = SyncCursor::default();
+        run_sync_cycle(&transport, &mut sender, &ctx, &mut |_| unreachable!()).unwrap();
+        let files = transport.files.lock().unwrap().clone();
+        let path = cursor_path(dir.path());
+        ctx.cursor_path = &path;
+        ctx.local_file = make_backup("local", "light", true);
+        let mut cursor = SyncCursor::default();
+        run_sync_cycle(&transport, &mut cursor, &ctx, &mut |_| unreachable!()).unwrap();
+        assert!(cursor.conflict.is_some());
+
+        ctx.local_file = make_backup("local", "dark", true);
+        ctx.local_file.created_ms += 5000;
+        let source_hash = backup::canonical_content_hash(&ctx.local_file);
+        let mut old_install = read_cursor(&path);
+        ctx.manual = true;
+        assert_eq!(
+            run_sync_cycle(&transport, &mut old_install, &ctx, &mut |_| unreachable!()).unwrap(),
+            SyncOutcome::UpToDate
+        );
+        assert!(old_install.conflict.is_none());
+
+        // Full cross-platform restore keeps the local tray preference.
+        ctx.local_file.shell.close_to_tray = !ctx.local_file.shell.close_to_tray;
+        let post_hash = backup::canonical_content_hash(&ctx.local_file);
+        assert_ne!(post_hash, source_hash);
+        record_failure(&mut cursor, &path, ctx.now_ms, "offline");
+        for manual in [true, false] {
+            ctx.manual = manual;
+            ctx.now_ms += 1000;
+            reconcile_restore(&transport, &mut cursor, &ctx, Some(&source_hash)).unwrap();
+            cursor = read_cursor(&path);
+            assert_eq!(cursor.last_synced_rev, 1);
+            assert_eq!(cursor.last_synced_file, sender.last_synced_file);
+            assert_eq!(cursor.last_synced_local_hash.as_ref(), Some(&post_hash));
+            assert_eq!(cursor.last_synced_remote_hash.as_ref(), Some(&source_hash));
+            assert_eq!(cursor.last_synced_ms, Some(ctx.now_ms));
+            assert!(cursor.conflict.is_none() && cursor.last_error.is_none());
+            assert!(cursor.next_retry_after_ms.is_none());
+            assert_eq!(cursor.consecutive_failures, 0);
+            assert_eq!(
+                run_sync_cycle(&transport, &mut cursor, &ctx, &mut |_| unreachable!()).unwrap(),
+                SyncOutcome::UpToDate
+            );
+        }
+        assert_eq!(*transport.files.lock().unwrap(), files);
+    }
+
+    #[test]
+    fn partial_or_stale_restore_cannot_acknowledge_a_different_sync_head() {
+        let dir = tempfile::tempdir().unwrap();
+        let transport = MockTransport::new();
+        let mut sender = SyncCursor::default();
+        let mut remote = SyncContext {
+            local_file: make_backup("remote", "light", true),
+            local_is_empty: false,
+            encrypted: false,
+            passphrase: None,
+            max_remote: 10,
+            now_ms: 1_700_000_001_000,
+            manual: false,
+            cursor_path: &dir.path().join("remote.json"),
+        };
+        run_sync_cycle(&transport, &mut sender, &remote, &mut |_| unreachable!()).unwrap();
+        let mut ctx = SyncContext {
+            local_file: make_backup("local", "system", true),
+            cursor_path: &dir.path().join("local.json"),
+            passphrase: None,
+            ..remote
+        };
+        let mut cursor = SyncCursor::default();
+        reconcile_restore(&transport, &mut cursor, &ctx, None).unwrap();
+        assert_eq!(cursor.conflict.as_ref().unwrap().remote_rev, 1);
+        let old = remote.local_file.clone();
+        remote.local_file = make_backup("remote", "dark", true);
+        run_sync_cycle(&transport, &mut sender, &remote, &mut |_| unreachable!()).unwrap();
+        let files = transport.files.lock().unwrap().clone();
+        ctx.local_file = old;
+        let stale = backup::canonical_content_hash(&ctx.local_file);
+        reconcile_restore(&transport, &mut cursor, &ctx, Some(&stale)).unwrap();
+        let conflict = cursor.conflict.as_ref().unwrap();
+        assert_eq!(conflict.remote_rev, 2);
+        assert_eq!(conflict.local_hash, stale);
+        assert!(conflict.diff.is_some());
+        assert_eq!(cursor.last_synced_rev, 0);
+        for manual in [false, true] {
+            ctx.manual = manual;
+            run_sync_cycle(&transport, &mut cursor, &ctx, &mut |_| unreachable!()).unwrap();
+            assert!(cursor.conflict.is_some());
+        }
+        ctx.local_file = remote.local_file;
+        *transport.fail_next.lock().unwrap() = Some("offline".into());
+        assert!(reconcile_restore(&transport, &mut cursor, &ctx, None).is_err());
+        assert!(cursor.conflict.as_ref().unwrap().diff.is_none());
+        assert_eq!(cursor.last_synced_rev, 0);
+        reconcile_restore(&transport, &mut cursor, &ctx, None).unwrap();
+        assert!(cursor.conflict.is_none());
+        assert_eq!(cursor.last_synced_rev, 2);
+        assert_eq!(*transport.files.lock().unwrap(), files);
+    }
+
+    #[test]
     fn encrypted_sync_wrong_passphrase_or_corrupt_remote_leaves_local_intact_and_backs_off() {
         let dir = tempfile::tempdir().unwrap();
         let cursor_a_path = dir.path().join("cursor-a.json");
@@ -1149,6 +1308,21 @@ mod tests {
             cursor_path: &cursor_a_path,
         };
         run_sync_cycle(&transport, &mut cursor_a, &ctx_a, &mut |_| unreachable!()).unwrap();
+
+        // Manual and sync encryption are independent: compare decrypted
+        // content, not the two envelopes, and never re-upload the backup.
+        let manual = backup::to_encrypted_text(&ctx_a.local_file, "manual-pass").unwrap();
+        let mut restored = SyncCursor::default();
+        let restored_ctx = SyncContext {
+            local_file: backup::parse_with_passphrase(&manual, Some("manual-pass")).unwrap(),
+            passphrase: None,
+            cursor_path: &dir.path().join("restored.json"),
+            ..ctx_a
+        };
+        reconcile_restore(&transport, &mut restored, &restored_ctx, None).unwrap();
+        assert_eq!(restored.last_synced_rev, 1);
+        assert_eq!(restored.last_synced_remote_hash, cursor_a.last_synced_remote_hash);
+        assert_eq!(transport.list_revisions().unwrap().len(), 1);
 
         // Missing passphrase when uploading encrypted refuses plaintext upload.
         let mut cursor_no_pw = SyncCursor::default();
