@@ -254,8 +254,8 @@ fn run_node_test_inner(
                 profile::wait_for_probe_providers(
                     &mut probe, &yaml, profile::PROBE_PROVIDER_WAIT, Some(&cancel),
                 )?;
-                // Populate the same short-lived catalog the planner reads.
-                probe.try_node_catalog().map(|_| ())
+                // The session lock may outlive the controller cache's five-second TTL.
+                probe.try_node_catalog()
             });
             let mut session = lock_profiles(&store.session);
             let ProfileSession { book, runtime, .. } = &mut *session;
@@ -269,12 +269,8 @@ fn run_node_test_inner(
             {
                 return book.snapshot();
             }
-            if let Err(message) = ready {
-                book.set_nodes_error(Some(message));
-                return book.snapshot();
-            }
             drop(current);
-            match book.prepare_probe_node_test_cancellable(scope, &mut probe, &yaml, Some(&cancel)) {
+            match book.prepare_probe_node_test_cancellable(scope, &mut probe, &yaml, ready, Some(&cancel)) {
                 profile::NodeTestPrep::Plan(plan) => (plan, Some(probe)),
                 profile::NodeTestPrep::Immediate(snapshot) => return snapshot,
             }

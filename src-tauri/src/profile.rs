@@ -12712,7 +12712,8 @@ impl ProfileBook {
         kernel: &mut dyn KernelLaunch,
         probe_yaml: &str,
     ) -> NodeTestPrep {
-        self.prepare_probe_node_test_cancellable(scope, kernel, probe_yaml, None)
+        let catalog = kernel.try_node_catalog();
+        self.prepare_probe_node_test_cancellable(scope, kernel, probe_yaml, catalog, None)
     }
 
     pub(crate) fn prepare_probe_node_test_cancellable(
@@ -12720,13 +12721,27 @@ impl ProfileBook {
         scope: NodeTestScope<'_>,
         kernel: &mut dyn KernelLaunch,
         probe_yaml: &str,
+        catalog: Result<Arc<nodes::RuntimeCatalog>, String>,
         cancel: Option<&AtomicBool>,
     ) -> NodeTestPrep {
+        let catalog = match catalog {
+            Ok(catalog) => catalog,
+            Err(message) => {
+                self.nodes_error = if Self::node_test_cancelled(cancel) {
+                    None
+                } else if message.is_empty() {
+                    Some(KERNEL_DOWN.to_string())
+                } else {
+                    Some(message)
+                };
+                return NodeTestPrep::Immediate(self.snapshot());
+            }
+        };
         if !self.supports_offline_node_test() || !kernel.running() {
             self.nodes_error = Some(KERNEL_DOWN.to_string());
             return NodeTestPrep::Immediate(self.snapshot());
         }
-        self.plan_node_test(scope, kernel, None, Some(probe_yaml), cancel)
+        self.plan_node_test(scope, kernel, None, Some(probe_yaml), catalog, cancel)
     }
 
     /// Phase 1 of a lock-free node latency test: validates runtime state under a
@@ -12743,7 +12758,7 @@ impl ProfileBook {
             self.nodes_error = Some(KERNEL_DOWN.to_string());
             return NodeTestPrep::Immediate(self.snapshot());
         }
-        self.plan_node_test(scope, kernel, session, None, None)
+        self.plan_node_test(scope, kernel, session, None, Arc::clone(&self.runtime_catalog), None)
     }
 
     fn plan_node_test(
@@ -12752,6 +12767,7 @@ impl ProfileBook {
         kernel: &mut dyn KernelLaunch,
         session: Option<KernelSession>,
         probe_yaml: Option<&str>,
+        catalog: Arc<nodes::RuntimeCatalog>,
         cancel: Option<&AtomicBool>,
     ) -> NodeTestPrep {
         let Some(endpoint) = kernel.controller() else {
@@ -12764,27 +12780,6 @@ impl ProfileBook {
         };
         let profile_id = self.target_id(target);
         let inputs = self.node_test_inputs(&profile_id);
-        // Always plan against the controller that actually runs this probe.
-        // The probe launch YAML itself comes from the cached rendered snapshot,
-        // so group identities stay stable while fresh provider membership and
-        // dynamically generated node names are read from the new controller.
-        let catalog = if probe_yaml.is_some() {
-            match kernel.try_node_catalog() {
-                Ok(catalog) => catalog,
-                Err(message) => {
-                    self.nodes_error = if Self::node_test_cancelled(cancel) {
-                        None
-                    } else if message.is_empty() {
-                        Some(KERNEL_DOWN.to_string())
-                    } else {
-                        Some(message)
-                    };
-                    return NodeTestPrep::Immediate(self.snapshot());
-                }
-            }
-        } else {
-            Arc::clone(&self.runtime_catalog)
-        };
         // The controller expanded the groups from this render, not a second
         // invocation of a potentially time-dependent JS override.
         let document = match probe_yaml
@@ -26389,10 +26384,12 @@ rules:
             cancel: Arc::clone(&cancel),
         };
         let yaml = book.probe_kernel_yaml().unwrap();
+        let catalog = kernel.try_node_catalog();
         let NodeTestPrep::Immediate(_) = book.prepare_probe_node_test_cancellable(
             NodeTestScope::Single("Provider-HK-1"),
             &mut kernel,
             &yaml,
+            catalog,
             Some(&cancel),
         ) else {
             panic!("cancelled directory read must return immediately")
@@ -26407,6 +26404,27 @@ rules:
             ["Provider-HK-1"],
             "cancel during directory read must not replace the retained catalog"
         );
+    }
+
+    #[test]
+    fn offline_planning_reuses_prefetch_after_cache_expiry_without_http() {
+        let dir = temp_dir("probe-expired-prefetch");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Android);
+        book.add_local("Provider", "mixed-port: 7890\nproxy-providers:\n  airport: {type: http, url: 'https://example.com/a'}\nproxy-groups:\n  - {name: Main, type: select, use: [airport]}\nrules: [ 'MATCH,DIRECT' ]\n");
+        let yaml = book.probe_kernel_yaml().unwrap();
+        let server = ProbeController::start();
+        let mut runtime = ProcessRuntime::new(&dir.0);
+        let mut catalog = nodes::RuntimeCatalog::default();
+        catalog.members.insert("Main".into(), vec!["Provider-HK-1".into()]);
+        runtime.attach_test_controller(server.endpoint("probe"), catalog, 62);
+        let prefetched = runtime.try_node_catalog().unwrap();
+        runtime.catalog_updated = Some(Instant::now() - Duration::from_secs(6));
+        let NodeTestPrep::Plan(plan) = book.prepare_probe_node_test_cancellable(
+            NodeTestScope::All, &mut runtime, &yaml, Ok(Arc::clone(&prefetched)), None,
+        ) else { panic!("expected plan using the prefetched catalog") };
+        assert!(Arc::ptr_eq(&plan.catalog, &prefetched));
+        assert!(server.finish().is_empty());
     }
 
     #[test]
@@ -26438,10 +26456,12 @@ rules:
         runtime.attach_test_controller(server.endpoint("probe"), nodes::RuntimeCatalog::default(), 62);
         runtime.catalog_updated = None;
         let cancel = AtomicBool::new(false);
+        let catalog = runtime.try_node_catalog();
         let NodeTestPrep::Immediate(_) = book.prepare_probe_node_test_cancellable(
             NodeTestScope::Single("Provider-HK-1"),
             &mut runtime,
             &yaml,
+            catalog,
             Some(&cancel),
         ) else {
             panic!("directory read failure must return immediately")
