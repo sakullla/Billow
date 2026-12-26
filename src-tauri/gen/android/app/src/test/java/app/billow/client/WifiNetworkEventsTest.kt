@@ -6,12 +6,15 @@ import org.junit.Test
 class WifiNetworkEventsTest {
     @Test fun emptyEnumerationDoesNotEraseCallbackIdentity() {
         val networks = WifiNetworkEvents()
+        assertEquals(WifiNetworkEvents.UNKNOWN, networks.current())
         networks.available(7, null)
         assertEquals(7L, networks.current(7))
         assertEquals(7L, networks.current(null))
         networks.available(7, "Home")
         assertEquals("Home", networks.ssid(networks.current(7)))
         assertEquals(0L, networks.lost(7))
+        assertEquals(0L, networks.current(null))
+        networks.clear()
         assertEquals(WifiNetworkEvents.UNKNOWN, networks.current(null))
     }
 

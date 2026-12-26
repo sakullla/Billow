@@ -159,7 +159,7 @@ impl WifiSceneMachine {
             #[cfg(any(target_os = "android", test))]
             event_order: 0,
             #[cfg(any(target_os = "android", test))]
-            wifi_handle: 0,
+            wifi_handle: -1,
         }
     }
 
@@ -357,12 +357,15 @@ impl WifiSceneMachine {
             return WifiSceneEffect::None;
         }
         self.event_order = order;
-        // Android: -1 is unconfirmed, 0 is the loss of the last physical Wi-Fi.
+        // -1 is inconclusive. Only a positive handle (even without an SSID)
+        // contradicts the confirmed loss of the last Wi-Fi (0).
         if network == -1 {
             self.permission = permission;
             self.raw_ssid = None;
-            self.pending_ssid = None;
-            self.pending_since = None;
+            if self.wifi_handle != 0 {
+                self.pending_ssid = None;
+                self.pending_since = None;
+            }
             return WifiSceneEffect::None;
         }
         if self.pending_tile_override != Some(network) {
@@ -1181,6 +1184,44 @@ mod tests {
             WifiSceneEffect::Reconnect { mode: Some(ref m), .. } if m == "global"
         ));
         assert!(!machine.status().active);
+    }
+
+    #[test]
+    fn inconclusive_sample_after_loss_does_not_cancel_reconnect() {
+        let mut machine = WifiSceneMachine::new(settings(true, &["Office"], WifiSceneAction::Disconnect));
+        let t = Instant::now();
+        machine.observe_android(1, 7, Some("Office"), PermissionState::Granted, t, true, "global");
+        assert!(matches!(machine.poll_debounce(t + Duration::from_secs(3), true, "global"),
+            WifiSceneEffect::Disconnect { .. }));
+        let lost = t + Duration::from_secs(4);
+        machine.observe_android(2, 0, None, PermissionState::Granted, lost, false, "global");
+        machine.observe_android(3, -1, None, PermissionState::Granted, lost + Duration::from_secs(2), false, "global");
+        assert!(matches!(machine.poll_debounce(lost + Duration::from_secs(3), false, "global"),
+            WifiSceneEffect::Reconnect { mode: Some(mode), .. } if mode == "global"));
+        assert!(!machine.has_pending_transition());
+    }
+
+    #[test]
+    fn inconclusive_sample_after_loss_preserves_mode_restore_until_wifi_returns() {
+        for returned in [false, true] {
+            let mut machine = WifiSceneMachine::new(settings(true, &["Office"], WifiSceneAction::Direct));
+            let t = Instant::now();
+            machine.observe_android(1, 7, Some("Office"), PermissionState::Granted, t, true, "rule");
+            assert!(matches!(machine.poll_debounce(t + Duration::from_secs(3), true, "rule"),
+                WifiSceneEffect::SwitchMode { mode, .. } if mode == "direct"));
+            let lost = t + Duration::from_secs(4);
+            machine.observe_android(2, 0, None, PermissionState::Granted, lost, true, "direct");
+            machine.observe_android(3, -1, None, PermissionState::Granted, lost + Duration::from_secs(1), true, "direct");
+            if returned {
+                machine.observe_android(4, 8, None, PermissionState::Granted, lost + Duration::from_secs(2), true, "direct");
+            }
+            let effect = machine.poll_debounce(lost + Duration::from_secs(3), true, "direct");
+            if returned {
+                assert_eq!(effect, WifiSceneEffect::None);
+            } else {
+                assert!(matches!(effect, WifiSceneEffect::SwitchMode { mode, .. } if mode == "rule"));
+            }
+        }
     }
 
     #[test]

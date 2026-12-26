@@ -25,18 +25,24 @@ import java.lang.ref.WeakReference
 // Accessed under the monitor lock. Only losing the last network confirms departure.
 internal class WifiNetworkEvents {
     private val active = linkedMapOf<Long, String?>()
+    private var confirmedLoss = false
     private var sequence = 0L
     fun nextOrder() = ++sequence
-    fun clear() = active.clear()
+    fun clear() {
+        active.clear()
+        confirmedLoss = false
+    }
     fun ssid(handle: Long) = active[handle]
     fun available(handle: Long, ssid: String?) {
+        confirmedLoss = false
         active[handle] = ssid
     }
-    fun current(enumerated: Long? = null) = enumerated ?: active.keys.lastOrNull() ?: UNKNOWN
+    fun current(enumerated: Long? = null) = enumerated ?: active.keys.lastOrNull() ?: if (confirmedLoss) 0L else UNKNOWN
     fun lost(handle: Long): Long {
         if (!active.containsKey(handle)) return current()
         active.remove(handle)
-        return active.keys.lastOrNull() ?: 0L
+        confirmedLoss = active.isEmpty()
+        return current()
     }
 
     companion object {
