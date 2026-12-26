@@ -104,7 +104,7 @@ class BillowWidgetProvider : AppWidgetProvider() {
         }
 
         private fun render(context: Context): RemoteViews {
-            val status = BillowStatus.current(context)
+            val status = BillowStatus.reconciled(context)
             val view = BillowStatus.localized(context, status)
             val connected = status.state == BillowStatus.CONNECTED
             val views = RemoteViews(context.packageName, R.layout.billow_widget)

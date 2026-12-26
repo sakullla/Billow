@@ -91,6 +91,24 @@ object BillowStatus {
     }
 
     /**
+     * [current] reconciled with the live tunnel. A tile or widget process started
+     * after the OS killed Billow's VpnService must not show the old "connected"
+     * preference as lit; it has no tunnel in this process, so report disconnected.
+     */
+    @Synchronized
+    fun reconciled(context: Context): Status {
+        val status = current(context)
+        if (status.state != CONNECTED || BillowVpnService.tunnelActive()) return status
+        val live = status.copy(state = DISCONNECTED, reason = "")
+        cached = live
+        context.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit()
+            .putString(KEY_STATE, DISCONNECTED)
+            .putString(KEY_REASON, "")
+            .apply()
+        return live
+    }
+
+    /**
      * The context the surface renders its own text with: the language picked in
      * Billow (T1), not the system one, so a notification, a tile and a widget all
      * follow the app setting (R41, R42).

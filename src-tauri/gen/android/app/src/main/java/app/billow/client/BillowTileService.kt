@@ -42,7 +42,7 @@ class BillowTileService : TileService() {
 
     private fun render() {
         val tile = qsTile ?: return
-        val status = BillowStatus.current(this)
+        val status = BillowStatus.reconciled(this)
         val view = BillowStatus.localized(this, status)
         val state = BillowStatus.stateText(view, status.state)
         tile.label = if (Build.VERSION.SDK_INT >= 29) {

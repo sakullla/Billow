@@ -31,6 +31,7 @@ import android.os.SystemClock
 class BillowVpnService : VpnService() {
     private data class Tunnel(val request: Long, val descriptor: ParcelFileDescriptor)
 
+    @Volatile
     private var tunnel: Tunnel? = null
     private var ownerLookup: ConnectionOwnerLookup? = null
     private val mainHandler = Handler(Looper.getMainLooper())
@@ -167,6 +168,9 @@ class BillowVpnService : VpnService() {
     }
 
     internal fun isBlocking(): Boolean = blocking
+
+    /** True while this process owns a live TUN; false after revoke or process death. */
+    internal fun hasTunnel(): Boolean = tunnel != null
 
     /** Re-render the foreground notification after Rust published a new status. */
     fun render(status: BillowStatus.Status) {
@@ -415,6 +419,14 @@ class BillowVpnService : VpnService() {
         const val EXTRA_CAPTURE_IPV6 = "capture_ipv6"
         const val EXTRA_REQUEST = "tun_request"
         private const val NETWORK_CHANGE_DEBOUNCE_MS = 1200L
+
+        /**
+         * A tile or widget can be started in a fresh process while preferences
+         * still hold the last "connected" state from before the OS killed the
+         * VpnService. Only this process's live service can prove the tunnel is up.
+         */
+        @JvmStatic
+        fun tunnelActive(): Boolean = BillowStatus.service?.hasTunnel() == true
     }
 }
 
