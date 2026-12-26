@@ -189,7 +189,7 @@ fn rule_base(kind: &str, payload: &str, proxy: &str) -> String {
 /// report `IP-CIDR6` as `IPCIDR` and `FINAL` as `Match`, lowercase GeoIP and
 /// GeoSite codes, and print CIDRs in their own form. Those spellings must not
 /// turn a rule from the config into an apparently kernel-injected one.
-fn rule_match_base(kind: &str, payload: &str, proxy: &str) -> String {
+pub(crate) fn rule_match_base(kind: &str, payload: &str, proxy: &str) -> String {
     let kind = match normalize_rule_kind(kind).as_str() {
         "ipcidr6" => "ipcidr".to_string(),
         "srcipcidr6" => "srcipcidr".to_string(),
@@ -4374,7 +4374,9 @@ pub fn kernel_gc(endpoint: Option<&ControllerEndpoint>) -> Result<(), String> {
     }
 }
 
-pub fn fetch_rules(endpoint: &ControllerEndpoint) -> Result<Vec<RuleView>, String> {
+const MAX_RULES_BODY_BYTES: usize = 8_000_000;
+
+fn read_rules_body(endpoint: &ControllerEndpoint) -> Result<String, String> {
     if !loopback(&endpoint.host) || endpoint.port == 0 {
         return Err("内核没有运行".to_string());
     }
@@ -4383,38 +4385,80 @@ pub fn fetch_rules(endpoint: &ControllerEndpoint) -> Result<Vec<RuleView>, Strin
     let response = authorize(agent.get(&url), endpoint)
         .call()
         .map_err(|_| "规则没有读取".to_string())?;
-    let mut body = String::new();
+    let mut bytes = Vec::new();
     response
         .into_reader()
-        .take(8_000_000)
-        .read_to_string(&mut body)
+        .take((MAX_RULES_BODY_BYTES + 1) as u64)
+        .read_to_end(&mut bytes)
         .map_err(|_| "规则没有读取".to_string())?;
+    if bytes.len() > MAX_RULES_BODY_BYTES {
+        return Err("规则没有读取".to_string());
+    }
+    String::from_utf8(bytes).map_err(|_| "规则没有读取".to_string())
+}
+
+pub fn fetch_rules(endpoint: &ControllerEndpoint) -> Result<Vec<RuleView>, String> {
+    let body = read_rules_body(endpoint)?;
     Ok(rules_from_body(&body))
 }
 
+/// Like `fetch_rules`, but distinguishes a valid empty rule list from a
+/// truncated or malformed response so callers can treat it as evidence.
+pub(crate) fn fetch_rules_strict(endpoint: &ControllerEndpoint) -> Result<Vec<RuleView>, String> {
+    let body = read_rules_body(endpoint)?;
+    parse_rules_body_strict(&body).ok_or_else(|| "规则没有读取".to_string())
+}
+
 pub fn rules_from_body(text: &str) -> Vec<RuleView> {
-    let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
-        return Vec::new();
-    };
-    let Some(list) = value.get("rules").and_then(serde_json::Value::as_array) else {
-        return Vec::new();
-    };
-    list.iter()
-        .map(|item| {
-            let (hit_count, last_hit) = rule_hits(item);
-            RuleView {
-                kind: clean_token(item.get("type").and_then(serde_json::Value::as_str).unwrap_or(""), 60),
-                payload: clean_token(
-                    item.get("payload").and_then(serde_json::Value::as_str).unwrap_or(""),
-                    400,
-                ),
-                proxy: clean_token(item.get("proxy").and_then(serde_json::Value::as_str).unwrap_or(""), 200),
-                hit_count,
-                last_hit,
-            }
-        })
-        .filter(|rule| !rule.kind.is_empty())
-        .collect()
+    parse_rules_body(text).unwrap_or_default()
+}
+
+fn parse_rules_body(text: &str) -> Option<Vec<RuleView>> {
+    let value = serde_json::from_str::<serde_json::Value>(text).ok()?;
+    let list = value.get("rules")?.as_array()?;
+    Some(
+        list.iter()
+            .map(|item| {
+                let (hit_count, last_hit) = rule_hits(item);
+                RuleView {
+                    kind: clean_token(item.get("type").and_then(serde_json::Value::as_str).unwrap_or(""), 60),
+                    payload: clean_token(
+                        item.get("payload").and_then(serde_json::Value::as_str).unwrap_or(""),
+                        400,
+                    ),
+                    proxy: clean_token(item.get("proxy").and_then(serde_json::Value::as_str).unwrap_or(""), 200),
+                    hit_count,
+                    last_hit,
+                }
+            })
+            .filter(|rule| !rule.kind.is_empty())
+            .collect(),
+    )
+}
+
+/// Strict counterpart used as reload evidence: every entry must be a valid
+/// rule object with a non-empty type. Otherwise an empty/partial snapshot must
+/// not be mistaken for the target's intentional `rules: []` configuration.
+fn parse_rules_body_strict(text: &str) -> Option<Vec<RuleView>> {
+    let value = serde_json::from_str::<serde_json::Value>(text).ok()?;
+    let list = value.get("rules")?.as_array()?;
+    let mut rules = Vec::with_capacity(list.len());
+    for item in list {
+        let object = item.as_object()?;
+        let kind = clean_token(object.get("type")?.as_str()?, 60);
+        if kind.is_empty() {
+            return None;
+        }
+        let text_field = |key: &str, limit: usize| match object.get(key) {
+            None => Some(String::new()),
+            Some(value) => value.as_str().map(|text| clean_token(text, limit)),
+        };
+        let payload = text_field("payload", 400)?;
+        let proxy = text_field("proxy", 200)?;
+        let (hit_count, last_hit) = rule_hits(item);
+        rules.push(RuleView { kind, payload, proxy, hit_count, last_hit });
+    }
+    Some(rules)
 }
 
 /// Hit statistics live under `extra` and are absent on kernels that do not track them.

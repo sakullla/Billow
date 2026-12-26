@@ -1,12 +1,13 @@
 diff --git a/hub/route/configs.go b/hub/route/configs.go
 --- a/hub/route/configs.go
 +++ b/hub/route/configs.go
-@@ -29,8 +29,22 @@ func configRouter() http.Handler {
+@@ -29,8 +29,23 @@ func configRouter() http.Handler {
  		r.Put("/", updateConfigs)
  		r.Post("/geo", updateGeoDatabases)
  		r.Patch("/", patchConfigs)
 +	} else {
 +		r.Patch("/", patchEmbeddedMode)
++		registerEmbeddedReload(r)
  	}
  	return r
  }
@@ -24,11 +25,63 @@ diff --git a/hub/route/configs.go b/hub/route/configs.go
 +}
 +
  type configSchema struct {
+diff --git a/hub/route/billow_reload.go b/hub/route/billow_reload.go
+new file mode 100644
+--- /dev/null
++++ b/hub/route/billow_reload.go
+@@ -0,0 +1,47 @@
++package route
++
++import (
++	"os"
++
++	"github.com/metacubex/chi"
++	"github.com/metacubex/chi/render"
++	"github.com/metacubex/http"
++	"github.com/metacubex/mihomo/hub/executor"
++	"github.com/metacubex/mihomo/listener"
++)
++
++// The public controller can have an empty secret. Only the launching host
++// may replace the configuration, and never from a controller-supplied path.
++func registerEmbeddedReload(r chi.Router) {
++	token := os.Getenv("BILLOW_RELOAD_TOKEN")
++	if token == "" {
++		return
++	}
++	r.Put("/", func(w http.ResponseWriter, r *http.Request) {
++		if r.Header.Get("X-Billow-Reload") != token {
++			w.WriteHeader(http.StatusForbidden)
++			return
++		}
++		var req struct{ Path, Payload string }
++		if err := render.DecodeJSON(r.Body, &req); err != nil || req.Path != "" || req.Payload == "" {
++			w.WriteHeader(http.StatusBadRequest)
++			return
++		}
++		cfg, err := executor.ParseWithBytes([]byte(req.Payload))
++		if err != nil {
++			render.Status(r, http.StatusBadRequest)
++			render.JSON(w, r, newError(err.Error()))
++			return
++		}
++		// Match ReCreateTun's exact comparison: replacing the TUN closes
++		// the inherited VpnService descriptor.
++		cfg.General.Tun.Sort()
++		if !cfg.General.Tun.Equal(listener.LastTunConf) {
++			render.Status(r, http.StatusConflict)
++			render.JSON(w, r, newError("TUN settings changed; reconnect required"))
++			return
++		}
++		executor.ApplyConfig(cfg, true)
++		render.NoContent(w, r)
++	})
++}
 diff --git a/hub/route/billow_mode_test.go b/hub/route/billow_mode_test.go
 new file mode 100644
 --- /dev/null
 +++ b/hub/route/billow_mode_test.go
-@@ -0,0 +1,37 @@
+@@ -0,0 +1,73 @@
 +package route
 +
 +import (
@@ -36,6 +89,8 @@ new file mode 100644
 +	"testing"
 +
 +	"github.com/metacubex/http/httptest"
++	"github.com/metacubex/mihomo/hub/executor"
++	"github.com/metacubex/mihomo/listener"
 +	"github.com/metacubex/mihomo/tunnel"
 +)
 +
@@ -44,6 +99,7 @@ new file mode 100644
 +	defer SetEmbedMode(previousEmbed)
 +	defer tunnel.SetMode(previousMode)
 +	SetEmbedMode(true)
++	t.Setenv("BILLOW_RELOAD_TOKEN", "")
 +	routes := configRouter()
 +
 +	for _, mode := range []string{"global", "direct", "rule"} {
@@ -64,6 +120,39 @@ new file mode 100644
 +	routes.ServeHTTP(response, httptest.NewRequest("PUT", "/", nil))
 +	if response.Code != 405 {
 +		t.Fatalf("full config update: HTTP %d", response.Code)
++	}
++
++	t.Setenv("BILLOW_RELOAD_TOKEN", "host")
++	routes = configRouter()
++	initial, err := executor.ParseWithBytes([]byte("mode: rule"))
++	if err != nil {
++		t.Fatal(err)
++	}
++	previousTun := listener.LastTunConf
++	defer func() { listener.LastTunConf = previousTun }()
++	listener.LastTunConf = initial.General.Tun
++	listener.LastTunConf.Sort()
++	for _, tc := range []struct {
++		token, body string
++		status      int
++	}{
++		{"", `{}`, 403},
++		{"wrong", `{}`, 403},
++		{"host", `{}`, 400},
++		{"host", `{"path":"file","payload":"mode: rule"}`, 400},
++		{"host", `{"payload":"tun: {enable: true, file-descriptor: 99}"}`, 409},
++		{"host", `{"payload":"mode: direct"}`, 204},
++	} {
++		response := httptest.NewRecorder()
++		req := httptest.NewRequest("PUT", "/", strings.NewReader(tc.body))
++		req.Header.Set("X-Billow-Reload", tc.token)
++		routes.ServeHTTP(response, req)
++		if response.Code != tc.status {
++			t.Fatalf("expected %d, got %d", tc.status, response.Code)
++		}
++	}
++	if tunnel.Mode() != tunnel.Direct {
++		t.Fatal("accepted reload did not update the live config")
 +	}
 +}
 

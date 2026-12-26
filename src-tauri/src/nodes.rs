@@ -2,7 +2,7 @@ use std::collections::BTreeMap;
 use std::io::{BufReader, Read};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use md5::{Digest as _, Md5};
 
@@ -1011,20 +1011,251 @@ pub fn rewrite_controller_endpoint(yaml: &str, endpoint: &ControllerEndpoint) ->
 /// Hot-reloads the controller with a full runtime config (`PUT /configs?force=true`).
 /// Mihomo expects raw YAML text in `payload` (not base64) and `force=true` so
 /// listener, DNS, TUN, and GEO settings take effect without killing the process.
+///
+/// A reload can outlive the normal controller read timeout: Mihomo initialises
+/// rule/proxy providers synchronously, so allow a longer read timeout and let
+/// the HTTP response be the primary completion evidence.
+///
+/// If that response is lost, configs without proxy/rule providers may be
+/// confirmed once `/rules` and the configured plain proxy groups show the NEW
+/// config and demonstrably differ from the snapshot taken before the reload.
+/// Provider initialisation happens after rules/groups become visible, so
+/// configs containing providers stay unconfirmed on timeout instead of risking
+/// an early success while the kernel is still loading.
 pub fn put_config(endpoint: &ControllerEndpoint, config_yaml: &str) -> Result<(), String> {
+    put_config_with_timeouts(
+        endpoint,
+        config_yaml,
+        Duration::from_secs(45),
+        Duration::from_secs(90),
+    )
+}
+
+fn put_config_with_timeouts(
+    endpoint: &ControllerEndpoint,
+    config_yaml: &str,
+    request_timeout: Duration,
+    apply_wait: Duration,
+) -> Result<(), String> {
     let body = serde_json::json!({ "path": "", "payload": config_yaml });
-    request_config(endpoint, "PUT", "/configs?force=true", &body).map_err(ConfigRequestError::into_message)
+    let target = ReloadTarget::from_yaml(config_yaml);
+    let baseline = if !target.has_providers && loopback(&endpoint.host) && endpoint.port != 0 {
+        ReloadSnapshot::capture(endpoint)
+    } else {
+        ReloadSnapshot::default()
+    };
+    match request_config(endpoint, "PUT", "/configs?force=true", &body, request_timeout, None) {
+        Ok(()) => Ok(()),
+        Err(ConfigRequestError::TimedOut(_)) => {
+            wait_for_config_applied(endpoint, &target, &baseline, apply_wait).map_err(ConfigRequestError::into_message)
+        }
+        Err(error) => Err(error.into_message()),
+    }
+}
+
+/// Runtime state readable from the controller that can distinguish a new
+/// config from the previous one: the ordered rule list and the membership of
+/// config groups without providers/filters. `/proxies` entries themselves do
+/// not expose server addresses or parameters, so those changes cannot be
+/// confirmed from here and must stay unconfirmed.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+struct ReloadSnapshot {
+    rules: Option<Vec<String>>,
+    groups: Option<BTreeMap<String, Vec<String>>>,
+}
+
+impl ReloadSnapshot {
+    fn capture(endpoint: &ControllerEndpoint) -> Self {
+        let rules = crate::diagnostics::fetch_rules_strict(endpoint).ok().map(|rules| {
+            rules
+                .iter()
+                .map(|rule| crate::diagnostics::rule_match_base(&rule.kind, &rule.payload, &rule.proxy))
+                .collect()
+        });
+        let groups = fetch_proxy_groups(endpoint).ok();
+        Self { rules, groups }
+    }
+}
+
+#[derive(Debug, Clone, Default)]
+struct ReloadTarget {
+    rules: Option<Vec<String>>,
+    groups: BTreeMap<String, Vec<String>>,
+    has_providers: bool,
+}
+
+impl ReloadTarget {
+    fn from_yaml(config_yaml: &str) -> Self {
+        let Ok(value) = serde_yaml::from_str::<Value>(config_yaml) else {
+            return Self::default();
+        };
+        let has_providers = ["proxy-providers", "rule-providers"].iter().any(|key| {
+            value.get(*key).is_some_and(|node| match node {
+                Value::Null => false,
+                Value::Mapping(map) => !map.is_empty(),
+                Value::Sequence(items) => !items.is_empty(),
+                _ => true,
+            })
+        });
+        let rules = value
+            .get("rules")
+            .and_then(Value::as_sequence)
+            .map(|_| {
+                crate::diagnostics::config_rules(&value)
+                    .iter()
+                    .map(|rule| crate::diagnostics::rule_match_base(&rule.kind, &rule.payload, &rule.proxy))
+                    .collect::<Vec<_>>()
+            });
+        let mut groups = BTreeMap::new();
+        for group in value.get("proxy-groups").and_then(Value::as_sequence).into_iter().flatten() {
+            if let Some((name, members)) = plain_group_members(group) {
+                groups.insert(name, members);
+            }
+        }
+        Self { rules, groups, has_providers }
+    }
+
+    fn matches_live(&self, live: &ReloadSnapshot) -> bool {
+        if let Some(expected) = &self.rules {
+            if live.rules.as_ref() != Some(expected) {
+                return false;
+            }
+        }
+        for (name, expected) in &self.groups {
+            if live.groups.as_ref().and_then(|groups| groups.get(name)) != Some(expected) {
+                return false;
+            }
+        }
+        true
+    }
+
+    /// Requires positive evidence that the new observable state took effect,
+    /// rather than merely matching names that were already live before PUT.
+    fn changed_from(&self, baseline: &ReloadSnapshot, live: &ReloadSnapshot) -> bool {
+        let rules_changed = matches!(
+            (&self.rules, &baseline.rules, &live.rules),
+            (Some(expected), Some(before), Some(after)) if before != expected && after == expected
+        );
+        if rules_changed {
+            return true;
+        }
+        self.groups.iter().any(|(name, expected)| {
+            let before = baseline.groups.as_ref().and_then(|groups| groups.get(name));
+            let after = live.groups.as_ref().and_then(|groups| groups.get(name));
+            after == Some(expected) && before.is_some_and(|before| before != expected)
+        })
+    }
+}
+
+fn plain_group_members(group: &Value) -> Option<(String, Vec<String>)> {
+    let map = group.as_mapping()?;
+    let name = map
+        .get(Value::String("name".to_string()))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|name| !name.is_empty())?
+        .to_string();
+    let has_use = map
+        .get(Value::String("use".to_string()))
+        .and_then(Value::as_sequence)
+        .is_some_and(|items| !items.is_empty());
+    let has_filter = ["filter", "exclude-filter", "exclude-type"].iter().any(|key| {
+        map.get(Value::String((*key).to_string()))
+            .and_then(Value::as_str)
+            .is_some_and(|value| !value.trim().is_empty())
+    });
+    let includes_all = ["include-all", "include-all-proxies", "include-all-providers"].iter().any(|key| {
+        map.get(Value::String((*key).to_string()))
+            .and_then(Value::as_bool)
+            == Some(true)
+    });
+    if has_use || has_filter || includes_all {
+        return None;
+    }
+    let mut members: Vec<String> = map
+        .get(Value::String("proxies".to_string()))?
+        .as_sequence()?
+        .iter()
+        .filter_map(Value::as_str)
+        .map(str::trim)
+        .filter(|member| !member.is_empty())
+        .map(str::to_string)
+        .collect();
+    members.sort();
+    Some((name, members))
+}
+
+fn fetch_proxy_groups(endpoint: &ControllerEndpoint) -> Result<BTreeMap<String, Vec<String>>, String> {
+    if !loopback(&endpoint.host) || endpoint.port == 0 {
+        return Err(KERNEL_DOWN.to_string());
+    }
+    let url = format!("http://{}:{}/proxies", endpoint.host, endpoint.port);
+    let mut request = agent(Duration::from_secs(1)).get(&url).set("User-Agent", "Billow");
+    if !endpoint.secret.is_empty() {
+        request = request.set("Authorization", &format!("Bearer {}", endpoint.secret));
+    }
+    let response = request.call().map_err(|_| KERNEL_DOWN.to_string())?;
+    let value: serde_json::Value = serde_json::from_reader(response.into_reader().take(4_000_000))
+        .map_err(|_| KERNEL_DOWN.to_string())?;
+    let proxies = value
+        .get("proxies")
+        .and_then(serde_json::Value::as_object)
+        .ok_or_else(|| KERNEL_DOWN.to_string())?;
+    let mut groups = BTreeMap::new();
+    for (name, entry) in proxies {
+        let Some(all) = entry.get("all").and_then(serde_json::Value::as_array) else {
+            continue;
+        };
+        let mut members: Vec<String> = all
+            .iter()
+            .filter_map(serde_json::Value::as_str)
+            .map(str::to_string)
+            .collect();
+        members.sort();
+        groups.insert(name.clone(), members);
+    }
+    Ok(groups)
+}
+
+fn wait_for_config_applied(
+    endpoint: &ControllerEndpoint,
+    target: &ReloadTarget,
+    baseline: &ReloadSnapshot,
+    wait: Duration,
+) -> Result<(), ConfigRequestError> {
+    // Mihomo updates rules/plain groups before it initialises providers and
+    // enters the running state. Those observations cannot prove a provider
+    // config finished loading, so never convert a lost response into success.
+    if target.has_providers {
+        return Err(ConfigRequestError::TimedOut("配置没有热重载".to_string()));
+    }
+    let deadline = Instant::now() + wait;
+    loop {
+        let live = ReloadSnapshot::capture(endpoint);
+        if target.matches_live(&live) && target.changed_from(baseline, &live) {
+            return Ok(());
+        }
+        if Instant::now() >= deadline {
+            return Err(ConfigRequestError::TimedOut("配置没有热重载".to_string()));
+        }
+        std::thread::sleep(Duration::from_millis(200));
+    }
 }
 
 pub enum ConfigRequestError {
     Rejected(String),
+    /// The response was lost or the controller returned a server error; the
+    /// reload may or may not have taken effect.
     Unconfirmed(String),
+    /// The request exceeded its read timeout while the controller was still
+    /// applying the config (for example initialising providers).
+    TimedOut(String),
 }
 
 impl ConfigRequestError {
     pub fn into_message(self) -> String {
         match self {
-            Self::Rejected(message) | Self::Unconfirmed(message) => message,
+            Self::Rejected(message) | Self::Unconfirmed(message) | Self::TimedOut(message) => message,
         }
     }
 }
@@ -1033,7 +1264,16 @@ pub fn patch_inbound_config(
     endpoint: &ControllerEndpoint,
     fields: &serde_json::Map<String, serde_json::Value>,
 ) -> Result<(), ConfigRequestError> {
-    request_config(endpoint, "PATCH", "/configs", fields)
+    request_config(endpoint, "PATCH", "/configs", fields, Duration::from_secs(12), None)
+}
+
+// The embedded handler acknowledges only after ApplyConfig returns. Matching
+// rules/groups cannot prove that changed node credentials have been applied.
+#[cfg(any(target_os = "android", test))]
+pub fn put_embedded_config(endpoint: &ControllerEndpoint, yaml: &str, token: &str) -> Result<(), String> {
+    let body = serde_json::json!({ "payload": yaml });
+    request_config(endpoint, "PUT", "/configs?force=true", &body, Duration::from_secs(45), Some(token))
+        .map_err(ConfigRequestError::into_message)
 }
 
 fn request_config(
@@ -1041,12 +1281,14 @@ fn request_config(
     method: &str,
     path: &str,
     body: &impl Serialize,
+    timeout: Duration,
+    reload_token: Option<&str>,
 ) -> Result<(), ConfigRequestError> {
     if !loopback(&endpoint.host) || endpoint.port == 0 {
         return Err(ConfigRequestError::Rejected(KERNEL_DOWN.to_string()));
     }
     let url = format!("http://{}:{}{path}", endpoint.host, endpoint.port);
-    let agent = agent(Duration::from_secs(12));
+    let agent = agent(timeout);
     let request = agent
         .request(method, &url)
         .set("Content-Type", "application/json")
@@ -1056,9 +1298,17 @@ fn request_config(
     } else {
         request.set("Authorization", &format!("Bearer {}", endpoint.secret))
     };
+    // Give large payloads the full request budget, not the 400 ms probe write timeout.
+    let request = match reload_token {
+        Some(token) => request.set("X-Billow-Reload", token).timeout(timeout),
+        None => request,
+    };
     let body = serde_json::to_string(body)
         .map_err(|error| ConfigRequestError::Rejected(error.to_string()))?;
     match request.send_string(&body) {
+        Ok(response) if reload_token.is_some() && response.status() != 204 => {
+            Err(ConfigRequestError::Unconfirmed("配置没有热重载".to_string()))
+        }
         Ok(_) => Ok(()),
         Err(ureq::Error::Status(status, response)) => {
             let detail = response
@@ -1074,8 +1324,27 @@ fn request_config(
                 ConfigRequestError::Rejected(message)
             })
         }
+        Err(ureq::Error::Transport(transport)) if transport_timed_out(&transport) => {
+            Err(ConfigRequestError::TimedOut("配置没有热重载".to_string()))
+        }
         Err(_) => Err(ConfigRequestError::Unconfirmed("配置没有热重载".to_string())),
     }
+}
+
+/// A read timeout surfaces as `WouldBlock` on Unix but `TimedOut` on Windows,
+/// so inspect the io error chain instead of the formatted text.
+fn transport_timed_out(transport: &ureq::Transport) -> bool {
+    let mut source: Option<&(dyn std::error::Error + 'static)> = std::error::Error::source(transport);
+    while let Some(error) = source {
+        if let Some(io) = error.downcast_ref::<std::io::Error>() {
+            if matches!(io.kind(), std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock) {
+                return true;
+            }
+        }
+        source = error.source();
+    }
+    let text = transport.to_string().to_ascii_lowercase();
+    text.contains("timed out") || text.contains("timeout") || text.contains("os error 10060")
 }
 
 /// Rust prepares new sockets before releasing the old generation. Moving a
@@ -2391,6 +2660,7 @@ pub fn resolve_node_detail(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     #[test]
     fn tailscale_login_keeps_credentials_out_of_paths_and_errors() {
@@ -2572,9 +2842,13 @@ proxies:
         let yaml = "allow-lan: true\nbind-address: '*'\nmixed-port: 7890\nsocks-port: 1080\n";
         for fail in [false, true] {
             let mut responses = vec![
+                http_response("200 OK", r#"{"rules":[]}"#),
+                http_response("200 OK", r#"{"proxies":{}}"#),
                 http_response("400 Bad Request", conflict),
                 http_response("200 OK", current),
                 http_response("204 No Content", ""),
+                http_response("200 OK", r#"{"rules":[]}"#),
+                http_response("200 OK", r#"{"proxies":{}}"#),
                 if fail { http_response("400 Bad Request", r#"{"message":"another port is busy"}"#) }
                 else { http_response("204 No Content", "") },
             ];
@@ -2585,12 +2859,13 @@ proxies:
             assert_eq!(result.err().as_deref(), fail.then_some("another port is busy"));
             let requests = server.join().unwrap();
             let patch = |i: usize| {
-                assert!(requests[i].starts_with("PATCH /configs "));
+                assert!(requests[i].starts_with("PATCH /configs "), "{}", requests[i]);
                 serde_json::from_str::<serde_json::Value>(requests[i].split_once("\r\n\r\n").unwrap().1).unwrap()
             };
-            assert_eq!(patch(2), serde_json::json!({"mixed-port": 0, "socks-port": 0}));
-            assert!(requests[3].starts_with("PUT /configs?force=true "));
-            if fail { assert_eq!(patch(4), serde_json::json!({"mixed-port": 7890, "socks-port": 1080})); }
+            assert!(requests[2].starts_with("PUT /configs?force=true "));
+            assert_eq!(patch(4), serde_json::json!({"mixed-port": 0, "socks-port": 0}));
+            assert!(requests[7].starts_with("PUT /configs?force=true "));
+            if fail { assert_eq!(patch(8), serde_json::json!({"mixed-port": 7890, "socks-port": 1080})); }
         }
     }
 
@@ -3175,8 +3450,33 @@ proxy-groups:
     }
 
     #[test]
+    fn embedded_reload_requires_host_authorization_and_explicit_completion() {
+        let (port, handle) = serve(vec![
+            http_response("405 Method Not Allowed", ""),
+            http_response("202 Accepted", ""),
+            http_response("204 No Content", ""),
+        ]);
+        let endpoint = ControllerEndpoint { host: "127.0.0.1".into(), port, secret: "controller".into() };
+        let yaml = "mode: rule\ntun: {enable: true, file-descriptor: 42}\n";
+        for expected in [false, false, true] {
+            assert_eq!(put_embedded_config(&endpoint, yaml, "host").is_ok(), expected);
+        }
+        for request in handle.join().unwrap() {
+            let (headers, body) = request.split_once("\r\n\r\n").unwrap();
+            assert!(headers.starts_with("PUT /configs?force=true "));
+            assert!(headers.contains("X-Billow-Reload: host"));
+            assert!(headers.contains("Authorization: Bearer controller"));
+            assert_eq!(serde_json::from_str::<serde_json::Value>(body).unwrap(), serde_json::json!({"payload": yaml}));
+        }
+    }
+
+    #[test]
     fn put_config_sends_raw_yaml_with_force_reload_and_preserves_controller() {
-        let (port, handle) = serve(vec![http_response("204 No Content", "")]);
+        let (port, handle) = serve(vec![
+            http_response("200 OK", r#"{"rules":[]}"#),
+            http_response("200 OK", r#"{"proxies":{}}"#),
+            http_response("204 No Content", ""),
+        ]);
         let endpoint = ControllerEndpoint {
             host: "127.0.0.1".to_string(),
             port,
@@ -3186,8 +3486,330 @@ proxy-groups:
         assert_eq!(controller_from_yaml(&rewritten).as_ref(), Some(&endpoint));
         put_config(&endpoint, &rewritten).unwrap();
         let seen = handle.join().unwrap();
-        assert!(seen[0].contains("PUT /configs?force=true HTTP/1.1"));
-        assert!(seen[0].contains("mixed-port: 7890"));
+        assert!(seen[0].starts_with("GET /rules "));
+        assert!(seen[1].starts_with("GET /proxies "));
+        assert!(seen[2].contains("PUT /configs?force=true HTTP/1.1"));
+        assert!(seen[2].contains("mixed-port: 7890"));
+    }
+
+    /// A controller whose baseline snapshot is served before PUT and switches to
+    /// the post-reload snapshot once the (deliberately slow) PUT arrives.
+    fn serve_reload_scenario(
+        rules_before: &'static str,
+        groups_before: &'static str,
+        rules_after: String,
+        groups_after: String,
+    ) -> (u16, Arc<AtomicBool>, thread::JoinHandle<Vec<String>>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        listener.set_nonblocking(true).unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_thread = stop.clone();
+        let handle = thread::spawn(move || {
+            let mut seen = Vec::new();
+            let mut after_put = false;
+            let deadline = Instant::now() + Duration::from_secs(6);
+            while !stop_thread.load(Ordering::SeqCst) && Instant::now() < deadline {
+                let (mut stream, _) = match listener.accept() {
+                    Ok(accepted) => accepted,
+                    Err(error) if error.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                        continue;
+                    }
+                    Err(_) => break,
+                };
+                stream.set_nonblocking(false).ok();
+                stream.set_read_timeout(Some(Duration::from_millis(300))).ok();
+                let mut buf = Vec::new();
+                let mut tmp = [0u8; 4096];
+                loop {
+                    match stream.read(&mut tmp) {
+                        Ok(0) => break,
+                        Ok(n) => {
+                            buf.extend_from_slice(&tmp[..n]);
+                            if request_complete(&buf) {
+                                break;
+                            }
+                        }
+                        Err(_) => break,
+                    }
+                }
+                let request = String::from_utf8_lossy(&buf).into_owned();
+                let first = request.lines().next().unwrap_or("").to_string();
+                seen.push(request);
+                if first.starts_with("PUT /configs") {
+                    after_put = true;
+                    // Hold the PUT past the caller's read timeout; the reload is
+                    // still finishing on the controller while Billow polls.
+                    thread::spawn(move || {
+                        thread::sleep(Duration::from_millis(500));
+                        let _ = stream.write_all(b"HTTP/1.1 204 No Content\r\nContent-Length: 0\r\nConnection: close\r\n\r\n");
+                    });
+                } else if first.starts_with("GET /rules ") {
+                    let body = if after_put { rules_after.as_str() } else { rules_before };
+                    let _ = stream.write_all(http_response("200 OK", body).as_bytes());
+                } else if first.starts_with("GET /proxies ") {
+                    let body = if after_put { groups_after.as_str() } else { groups_before };
+                    let _ = stream.write_all(http_response("200 OK", body).as_bytes());
+                } else {
+                    let _ = stream.write_all(http_response("404 Not Found", "{}").as_bytes());
+                }
+            }
+            seen
+        });
+        (port, stop, handle)
+    }
+
+    fn finish_reload_server(stop: Arc<AtomicBool>, handle: thread::JoinHandle<Vec<String>>) -> Vec<String> {
+        stop.store(true, Ordering::SeqCst);
+        handle.join().unwrap()
+    }
+
+    #[test]
+    fn config_reload_timeout_does_not_confirm_provider_configs_from_rules_or_groups() {
+        for (key, provider) in [
+            (
+                "proxy-providers",
+                "  airport:\n    type: http\n    url: https://example.com/sub.yaml\n",
+            ),
+            (
+                "rule-providers",
+                "  ruleset:\n    type: http\n    behavior: domain\n    url: https://example.com/rules.yaml\n",
+            ),
+        ] {
+            let (port, stop, handle) = serve_reload_scenario(
+                r#"{"rules":[{"type":"Domain","payload":"old.example","proxy":"DIRECT"}]}"#,
+                r#"{"proxies":{"Old Node":{"type":"Direct"},"Group":{"all":["Old Node"]}}}"#,
+                r#"{"rules":[{"type":"Domain","payload":"new.example","proxy":"Group"}]}"#.into(),
+                r#"{"proxies":{"New Node":{"type":"Direct"},"Group":{"all":["New Node"]}}}"#.into(),
+            );
+            let endpoint = ControllerEndpoint { host: "127.0.0.1".into(), port, secret: String::new() };
+            let yaml = format!(
+                "{key}:\n{provider}proxies:\n  - name: New Node\n    type: direct\nproxy-groups:\n  - name: Group\n    proxies: [New Node]\nrules:\n  - DOMAIN,new.example,Group\n"
+            );
+            // Even though `/rules` and the plain group would change to the new
+            // values below, providers load after they become visible; a lost
+            // response must therefore stay unconfirmed instead of polling.
+            let err = put_config_with_timeouts(&endpoint, &yaml, Duration::from_millis(120), Duration::from_millis(450))
+                .unwrap_err();
+            assert_eq!(err, "配置没有热重载", "{key}");
+            let seen = finish_reload_server(stop, handle);
+            assert!(seen.iter().any(|request| request.starts_with("PUT /configs")));
+            assert!(
+                !seen.iter().any(|request| request.starts_with("GET /")),
+                "{key} must not be confirmed from rule/group snapshots"
+            );
+        }
+    }
+
+    #[test]
+    fn config_reload_provider_config_succeeds_on_http_response() {
+        let rules = r#"{"rules":[{"type":"Match","payload":"","proxy":"DIRECT"}]}"#;
+        let groups = r#"{"proxies":{"Group":{"all":["DIRECT"]}}}"#;
+        let (port, stop, handle) = serve_reload_scenario(rules, groups, rules.into(), groups.into());
+        let endpoint = ControllerEndpoint { host: "127.0.0.1".into(), port, secret: String::new() };
+        let yaml = "proxy-providers:\n  airport:\n    type: http\n    url: https://example.com/sub.yaml\nrules:\n  - MATCH,DIRECT\n";
+        put_config_with_timeouts(&endpoint, yaml, Duration::from_secs(2), Duration::from_millis(100)).unwrap();
+        let seen = finish_reload_server(stop, handle);
+        assert_eq!(seen.len(), 1);
+        assert!(seen[0].starts_with("PUT /configs?force=true "));
+    }
+
+    #[test]
+    fn config_reload_timeout_does_not_confirm_unparseable_rules_snapshot() {
+        let (port, stop, handle) = serve_reload_scenario(
+            r#"{"rules":[{"type":"Domain","payload":"old.example","proxy":"DIRECT"}]}"#,
+            r#"{"proxies":{"Old Node":{"type":"Direct"},"Group":{"all":["Old Node"]}}}"#,
+            r#"{"rules":[{"type":"Domain","payload":"new.example","proxy":"Group""#.into(),
+            r#"{"proxies":{"New Node":{"type":"Direct"},"Group":{"all":["New Node"]}}}"#.into(),
+        );
+        let endpoint = ControllerEndpoint { host: "127.0.0.1".into(), port, secret: String::new() };
+        let yaml = "proxies:\n  - name: New Node\n    type: direct\nproxy-groups:\n  - name: Group\n    proxies: [New Node]\nrules:\n  - DOMAIN,new.example,Group\n";
+        let err = put_config_with_timeouts(&endpoint, yaml, Duration::from_millis(120), Duration::from_millis(450))
+            .unwrap_err();
+        assert_eq!(err, "配置没有热重载");
+        let seen = finish_reload_server(stop, handle);
+        assert!(
+            seen.iter().filter(|request| request.starts_with("GET /rules ")).count() >= 3,
+            "the poller should keep checking until the wait deadline"
+        );
+    }
+
+    fn empty_rules_target_yaml() -> &'static str {
+        "mode: rule\nrules: []\n"
+    }
+
+    fn run_empty_rules_timeout_scenario(rules_after: String) -> Vec<String> {
+        let groups = r#"{"proxies":{}}"#;
+        let (port, stop, handle) = serve_reload_scenario(
+            r#"{"rules":[{"type":"Domain","payload":"old.example","proxy":"DIRECT"}]}"#,
+            groups,
+            rules_after,
+            groups.into(),
+        );
+        let endpoint = ControllerEndpoint { host: "127.0.0.1".into(), port, secret: String::new() };
+        let err = put_config_with_timeouts(
+            &endpoint,
+            empty_rules_target_yaml(),
+            Duration::from_millis(120),
+            Duration::from_millis(650),
+        )
+        .unwrap_err();
+        assert_eq!(err, "配置没有热重载");
+        finish_reload_server(stop, handle)
+    }
+
+    #[test]
+    fn config_reload_timeout_confirms_empty_rules_only_from_a_valid_empty_array() {
+        let groups = r#"{"proxies":{}}"#;
+        let (port, stop, handle) = serve_reload_scenario(
+            r#"{"rules":[{"type":"Domain","payload":"old.example","proxy":"DIRECT"}]}"#,
+            groups,
+            r#"{"rules":[]}"#.into(),
+            groups.into(),
+        );
+        let endpoint = ControllerEndpoint { host: "127.0.0.1".into(), port, secret: String::new() };
+        put_config_with_timeouts(
+            &endpoint,
+            empty_rules_target_yaml(),
+            Duration::from_millis(120),
+            Duration::from_secs(2),
+        )
+        .expect("a valid empty rule array is positive evidence for a rules: [] target");
+        let seen = finish_reload_server(stop, handle);
+        assert!(seen.iter().filter(|request| request.starts_with("GET /rules ")).count() >= 2);
+    }
+
+    #[test]
+    fn config_reload_timeout_does_not_confirm_truncated_empty_rules_target() {
+        let seen = run_empty_rules_timeout_scenario(
+            r#"{"rules":[{"type":"Domain","payload":"new.example""#.into(),
+        );
+        assert!(seen.iter().filter(|request| request.starts_with("GET /rules ")).count() >= 3);
+    }
+
+    #[test]
+    fn config_reload_timeout_does_not_confirm_oversized_empty_rules_target() {
+        let oversized = format!("{{\"rules\":[]}}{}", " ".repeat(8_000_000));
+        let seen = run_empty_rules_timeout_scenario(oversized);
+        assert!(seen.iter().filter(|request| request.starts_with("GET /rules ")).count() >= 2);
+    }
+
+    #[test]
+    fn config_reload_timeout_does_not_confirm_invalid_empty_rules_target() {
+        let seen = run_empty_rules_timeout_scenario(r#"{"rules":[{}]}"#.into());
+        assert!(seen.iter().filter(|request| request.starts_with("GET /rules ")).count() >= 3);
+    }
+
+    #[test]
+    fn config_reload_timeout_waits_for_new_rules_and_groups_instead_of_rolling_back() {
+        let (port, stop, handle) = serve_reload_scenario(
+            r#"{"rules":[{"type":"Domain","payload":"old.example","proxy":"DIRECT"}]}"#,
+            r#"{"proxies":{"Old Node":{"type":"Direct"},"Group":{"all":["Old Node"]}}}"#,
+            r#"{"rules":[{"type":"Domain","payload":"new.example","proxy":"Group"}]}"#.into(),
+            r#"{"proxies":{"New Node":{"type":"Direct"},"Group":{"all":["New Node"]}}}"#.into(),
+        );
+        let endpoint = ControllerEndpoint { host: "127.0.0.1".into(), port, secret: String::new() };
+        let yaml = "proxies:\n  - name: New Node\n    type: direct\nproxy-groups:\n  - name: Group\n    proxies: [New Node]\nrules:\n  - DOMAIN,new.example,Group\n";
+        put_config_with_timeouts(&endpoint, yaml, Duration::from_millis(120), Duration::from_secs(2)).unwrap();
+        let seen = finish_reload_server(stop, handle);
+        assert!(seen.iter().filter(|request| request.starts_with("GET /rules ")).count() >= 2);
+        assert!(seen.iter().filter(|request| request.starts_with("GET /proxies ")).count() >= 2);
+    }
+
+    #[test]
+    fn config_reload_timeout_does_not_confirm_when_only_server_addresses_change() {
+        // Names, group membership and rules are identical before and after, so
+        // the timeout could not have been confirmed as a successful reload. The
+        // old name-subset check would have reported success here.
+        let rules = r#"{"rules":[{"type":"Domain","payload":"same.example","proxy":"Group"}]}"#;
+        let groups = r#"{"proxies":{"Same Name":{"type":"Shadowsocks"},"Group":{"all":["Same Name"]}}}"#;
+        let (port, stop, handle) =
+            serve_reload_scenario(rules, groups, rules.to_string(), groups.to_string());
+        let endpoint = ControllerEndpoint { host: "127.0.0.1".into(), port, secret: String::new() };
+        let yaml = "proxies:\n  - name: Same Name\n    type: direct\nproxy-groups:\n  - name: Group\n    proxies: [Same Name]\nrules:\n  - DOMAIN,same.example,Group\n";
+        let err = put_config_with_timeouts(&endpoint, yaml, Duration::from_millis(120), Duration::from_millis(450))
+            .unwrap_err();
+        assert_eq!(err, "配置没有热重载");
+        finish_reload_server(stop, handle);
+    }
+
+    #[test]
+    fn config_reload_timeout_confirms_changed_rules_even_when_groups_are_unchanged() {
+        let groups = r#"{"proxies":{"New Node":{"type":"Direct"},"Group":{"all":["New Node"]}}}"#;
+        let (port, stop, handle) = serve_reload_scenario(
+            r#"{"rules":[{"type":"Match","payload":"","proxy":"DIRECT"}]}"#,
+            groups,
+            r#"{"rules":[{"type":"Domain","payload":"new.example","proxy":"Group"}]}"#.into(),
+            groups.to_string(),
+        );
+        let endpoint = ControllerEndpoint { host: "127.0.0.1".into(), port, secret: String::new() };
+        let yaml = "proxies:\n  - name: New Node\n    type: direct\nproxy-groups:\n  - name: Group\n    proxies: [New Node]\nrules:\n  - DOMAIN,new.example,Group\n";
+        put_config_with_timeouts(&endpoint, yaml, Duration::from_millis(120), Duration::from_secs(2)).unwrap();
+        finish_reload_server(stop, handle);
+    }
+
+    #[test]
+    fn config_reload_timeout_requires_exact_group_membership_when_nodes_are_removed() {
+        let rules = r#"{"rules":[{"type":"Domain","payload":"same.example","proxy":"Group"}]}"#;
+        let yaml = "proxies:\n  - name: New Node\n    type: direct\nproxy-groups:\n  - name: Group\n    proxies: [New Node]\nrules:\n  - DOMAIN,same.example,Group\n";
+        // The live group still lists the removed node: merely having the
+        // remaining expected name must not count as applied.
+        let (port, stop, handle) = serve_reload_scenario(
+            rules,
+            r#"{"proxies":{"New Node":{},"Removed":{},"Group":{"all":["New Node","Removed"]}}}"#,
+            rules.into(),
+            r#"{"proxies":{"New Node":{},"Removed":{},"Group":{"all":["New Node","Removed"]}}}"#.into(),
+        );
+        let endpoint = ControllerEndpoint { host: "127.0.0.1".into(), port, secret: String::new() };
+        let err = put_config_with_timeouts(&endpoint, yaml, Duration::from_millis(120), Duration::from_millis(450))
+            .unwrap_err();
+        assert_eq!(err, "配置没有热重载");
+        finish_reload_server(stop, handle);
+
+        // Once the group loses the removed node, that membership change is
+        // positive evidence that the new configuration is live.
+        let (port, stop, handle) = serve_reload_scenario(
+            rules,
+            r#"{"proxies":{"New Node":{},"Removed":{},"Group":{"all":["New Node","Removed"]}}}"#,
+            rules.into(),
+            r#"{"proxies":{"New Node":{},"Group":{"all":["New Node"]}}}"#.into(),
+        );
+        let endpoint = ControllerEndpoint { host: "127.0.0.1".into(), port, secret: String::new() };
+        put_config_with_timeouts(&endpoint, yaml, Duration::from_millis(120), Duration::from_secs(2)).unwrap();
+        finish_reload_server(stop, handle);
+    }
+
+    #[test]
+    fn config_reload_timeout_never_confirms_an_empty_target_config() {
+        let (port, stop, handle) = serve_reload_scenario(
+            r#"{"rules":[{"type":"Match","payload":"","proxy":"DIRECT"}]}"#,
+            r#"{"proxies":{"Old Node":{},"Group":{"all":["Old Node"]}}}"#,
+            r#"{"rules":[{"type":"Match","payload":"","proxy":"DIRECT"}]}"#.into(),
+            r#"{"proxies":{"Old Node":{},"Group":{"all":["Old Node"]}}}"#.into(),
+        );
+        let endpoint = ControllerEndpoint { host: "127.0.0.1".into(), port, secret: String::new() };
+        let err = put_config_with_timeouts(&endpoint, "mode: rule\n", Duration::from_millis(120), Duration::from_millis(450))
+            .unwrap_err();
+        assert_eq!(err, "配置没有热重载");
+        finish_reload_server(stop, handle);
+    }
+
+    #[test]
+    fn config_reload_timeout_reports_failure_when_new_proxies_never_appear() {
+        let old = r#"{"proxies":{"Old Node":{}}}"#;
+        let (port, stop, handle) = serve_reload_scenario(
+            r#"{"rules":[]}"#,
+            old,
+            r#"{"rules":[]}"#.into(),
+            old.to_string(),
+        );
+        let endpoint = ControllerEndpoint { host: "127.0.0.1".into(), port, secret: String::new() };
+        let yaml = "proxies:\n  - name: New Node\n    type: direct\n";
+        let err = put_config_with_timeouts(&endpoint, yaml, Duration::from_millis(120), Duration::from_millis(450))
+            .unwrap_err();
+        assert_eq!(err, "配置没有热重载");
+        finish_reload_server(stop, handle);
     }
 
     #[test]
