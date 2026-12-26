@@ -18,6 +18,7 @@ import android.os.Build
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.util.Log
 import androidx.annotation.Keep
 import androidx.annotation.RequiresApi
 import java.lang.ref.WeakReference
@@ -84,6 +85,7 @@ object WifiSceneMonitor {
     private var networkCallback: ConnectivityManager.NetworkCallback? = null
     private var stateReceiver: BroadcastReceiver? = null
     private val networks = WifiNetworkEvents()
+    private var generation = 0L
 
     private data class Sample(val handle: Long, val ssid: String?, val permission: String)
     private var lastReport: Sample? = null
@@ -127,7 +129,7 @@ object WifiSceneMonitor {
                 reregisterNetworkCallbackLocked(appContext, true)
                 networks.current(probe.handle)
             }
-            prepareReportLocked(probe, force = false)
+            prepareReportLocked("resume", probe, force = false)
         }
         report?.let(::dispatchNative)
     }
@@ -145,7 +147,7 @@ object WifiSceneMonitor {
             if (started && nowGranted) {
                 reregisterNetworkCallbackLocked(appContext, true)
             }
-            prepareReportLocked(sampleLocked(appContext, permission), force = true)
+            prepareReportLocked("permission", sampleLocked(appContext, permission), force = true)
         }
         report?.let(::dispatchNative)
     }
@@ -167,7 +169,7 @@ object WifiSceneMonitor {
             } else {
                 started = registerMonitorsLocked(appContext, permission == PERMISSION_GRANTED)
             }
-            started to prepareReportLocked(sampleLocked(appContext, permission), force = true)
+            started to prepareReportLocked("start", sampleLocked(appContext, permission), force = true)
         }
         report?.let(::dispatchNative)
         return active
@@ -251,7 +253,7 @@ object WifiSceneMonitor {
                 if (started && permission == PERMISSION_GRANTED && !registeredWithPermission) {
                     reregisterNetworkCallbackLocked(appContext, true)
                 }
-                prepareReportLocked(sampleLocked(appContext, permission), force = true)
+                prepareReportLocked("request", sampleLocked(appContext, permission), force = true)
             }
             report?.let(::dispatchNative)
             return permission == PERMISSION_GRANTED
@@ -336,6 +338,7 @@ object WifiSceneMonitor {
                 cm.registerNetworkCallback(request, callback)
             }
             networkCallback = callback
+            generation++
             registeredWithPermission = withPermission
             true
         } catch (_: Throwable) {
@@ -405,7 +408,7 @@ object WifiSceneMonitor {
             } else if (!nowGranted) {
                 registeredWithPermission = false
             }
-            prepareReportLocked(sampleLocked(appContext, permission), force = false)
+            prepareReportLocked("broadcast", sampleLocked(appContext, permission), force = false)
         }
         report?.let(::dispatchNative)
     }
@@ -433,7 +436,12 @@ object WifiSceneMonitor {
                 networks.lost(networkHandle)
             }
             val sample = sampleLocked(appContext, permission, lost = if (present) null else networkHandle)
-            prepareReportLocked(sample, force = false)
+            val source = when {
+                !present -> "lost"
+                preserveExistingOnNull -> "available"
+                else -> "capabilities"
+            }
+            prepareReportLocked(source, sample, force = false, callbackHandle = networkHandle)
         }
         report?.let(::dispatchNative)
     }
@@ -445,7 +453,11 @@ object WifiSceneMonitor {
         val handle = sampleLocked(context, PERMISSION_UNKNOWN).handle
         // An already queued report can now be obsolete, even for the same handle.
         lastReport = null
-        longArrayOf(networks.nextOrder(), handle)
+        val order = networks.nextOrder()
+        if (Log.isLoggable("BillowWifi", Log.DEBUG)) {
+            Log.d("BillowWifi", "tile generation=$generation order=$order handle=$handle identityOnly=true")
+        }
+        longArrayOf(order, handle)
     }
 
     private fun sampleLocked(appContext: Context, permission: String, lost: Long? = null): Sample {
@@ -554,10 +566,17 @@ object WifiSceneMonitor {
         return unquoted
     }
 
-    private fun prepareReportLocked(sample: Sample, force: Boolean): Pair<Long, Sample>? {
-        if (!force && sample == lastReport) return null
+    private fun prepareReportLocked(
+        source: String, sample: Sample, force: Boolean, callbackHandle: Long? = null,
+    ): Pair<Long, Sample>? {
+        val order = if (force || sample != lastReport) networks.nextOrder() else null
+        if (Log.isLoggable("BillowWifi", Log.DEBUG)) {
+            Log.d("BillowWifi", "$source generation=$generation order=${order ?: "duplicate"} callback=$callbackHandle " +
+                "handle=${sample.handle} resolved=${sample.ssid != null} permission=${sample.permission}")
+        }
+        if (order == null) return null
         lastReport = sample
-        return networks.nextOrder() to sample
+        return order to sample
     }
 
     private fun dispatchNative(report: Pair<Long, Sample>) {

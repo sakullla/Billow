@@ -23,6 +23,22 @@ use crate::shell::{WifiSceneAction, WifiSceneSettings};
 
 pub const DEFAULT_DEBOUNCE: Duration = Duration::from_secs(3);
 
+#[cfg(target_os = "android")]
+pub(crate) fn trace(message: std::fmt::Arguments<'_>) {
+    use std::ffi::{CString, c_char};
+    #[link(name = "log")]
+    unsafe extern "C" {
+        fn __android_log_write(priority: i32, tag: *const c_char, text: *const c_char) -> i32;
+    }
+    // __android_log_is_loggable is not available on all supported Android APIs.
+    let mut value = [0; libc::PROP_VALUE_MAX as usize];
+    unsafe { libc::__system_property_get(c"log.tag.BillowWifi".as_ptr(), value.as_mut_ptr()) };
+    if value[0] == b'D' as c_char {
+        let text = CString::new(message.to_string()).unwrap();
+        unsafe { __android_log_write(3, c"BillowWifi".as_ptr(), text.as_ptr()) };
+    }
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "lowercase")]
 pub enum PermissionState {
@@ -135,6 +151,19 @@ pub struct WifiSceneMachine {
 }
 
 impl WifiSceneMachine {
+    #[cfg(target_os = "android")]
+    pub fn trace_transition(&self, stage: &str, effect: &WifiSceneEffect) {
+        let action = match effect {
+            WifiSceneEffect::None => "None",
+            WifiSceneEffect::Disconnect { .. } => "Disconnect",
+            WifiSceneEffect::Reconnect { .. } => "Reconnect",
+            WifiSceneEffect::SwitchMode { .. } => "SwitchMode",
+        };
+        wifi_trace!("{stage} order={} handle={} override={:?} manual={} debounce={} effect={action}",
+            self.event_order, self.wifi_handle, self.pending_tile_override,
+            self.manually_overridden_for_ssid.is_some(), self.has_pending_transition());
+    }
+
     pub fn new(settings: WifiSceneSettings) -> Self {
         Self::with_debounce(settings, DEFAULT_DEBOUNCE)
     }
