@@ -67,9 +67,6 @@ class MainActivity : TauriActivity() {
         backgroundTap = takeBackgroundTap(intent) ||
             savedInstanceState?.getBoolean(KEY_BACKGROUND_TAP) == true
         movedToBack = backgroundTap && savedInstanceState?.getBoolean(KEY_MOVED_TO_BACK) == true
-        earlyBackMove = backgroundTap &&
-            !movedToBack &&
-            savedInstanceState?.getBoolean(KEY_EARLY_BACK_MOVE) == true
         if (!backgroundTap) BillowTileService.cancelPendingQuickSettingsReopen()
         tapAttempts = if (pendingTap) savedInstanceState?.getInt(KEY_TAP_ATTEMPTS) ?: 0 else 0
         enableEdgeToEdge()
@@ -79,23 +76,11 @@ class MainActivity : TauriActivity() {
             window.isNavigationBarContrastEnforced = false
             window.isStatusBarContrastEnforced = false
         }
-        // Hide before super.onCreate(): Tauri's native setup blocks the main thread,
-        // and the window must stay invisible during that whole first frame.
+        // Move before Tauri blocks the main thread. An early move only applies
+        // to this instance: if recreated before first resume, try it again.
         if (backgroundTap) {
             hideWindow()
-            if (!movedToBack) {
-                // Move the task back before Tauri initializes so SystemUI cancels
-                // the tile launch transition early and the hidden activity stays
-                // behind the launcher instead of covering Quick Settings.
-                if (!earlyBackMove) {
-                    earlyBackMove = moveTaskToBack(true)
-                    if (earlyBackMove) {
-                        @Suppress("DEPRECATION")
-                        overridePendingTransition(0, 0)
-                    }
-                }
-                if (earlyBackMove) BillowTileService.notifyBackgroundMoveDone(reopenGeneration)
-            }
+            if (!movedToBack) earlyBackMove = moveHiddenTaskToBack()
         }
         super.onCreate(savedInstanceState)
         if (backgroundTap) hideWindow()
@@ -108,15 +93,14 @@ class MainActivity : TauriActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        movedToBack = false
+        earlyBackMove = false
         if (takeBackgroundTap(intent) && (backgroundTap || !started)) {
             // A later tile tap reused the hidden (stopped) activity: stay hidden.
             backgroundTap = true
-            movedToBack = false
             hideWindow()
         } else {
             backgroundTap = false
-            movedToBack = false
-            earlyBackMove = false
             BillowTileService.cancelPendingQuickSettingsReopen()
             restoreWindow()
         }
@@ -133,7 +117,6 @@ class MainActivity : TauriActivity() {
         val tapInFlight = tapping && pendingTap
         outState.putBoolean(KEY_BACKGROUND_TAP, backgroundTap)
         outState.putBoolean(KEY_MOVED_TO_BACK, movedToBack)
-        outState.putBoolean(KEY_EARLY_BACK_MOVE, earlyBackMove)
         // A tap already handed to Rust is not replayed after recreation: toggling
         // is not idempotent, so replaying it could connect and immediately disconnect.
         outState.putBoolean(KEY_PENDING_TAP, pendingTap && !tapInFlight)
@@ -172,36 +155,19 @@ class MainActivity : TauriActivity() {
     override fun onResume() {
         super.onResume()
         if (backgroundTap) {
-            if (earlyBackMove) {
-                earlyBackMove = false
+            if (!movedToBack && (earlyBackMove || moveHiddenTaskToBack())) {
                 movedToBack = true
                 hideWindow()
-            } else if (!movedToBack) {
-                hideWindow()
-                if (moveTaskToBack(true)) {
-                    movedToBack = true
-                    @Suppress("DEPRECATION")
-                    overridePendingTransition(0, 0)
-                    BillowTileService.notifyBackgroundMoveDone(reopenGeneration)
-                } else {
-                    // Never leave an invisible foreground activity behind if the
-                    // platform refused to move the task back.
-                    backgroundTap = false
-                    BillowTileService.cancelPendingQuickSettingsReopen(reopenGeneration)
-                    restoreWindow()
-                    BillowWidgetProvider.reportPresence(this)
-                    BillowVpnBridge.reportActivityVisible(true)
-                }
             } else {
-                // The user chose the hidden task in Recents: show the app normally.
+                // Recents or a refused move must not leave a transparent foreground task.
+                BillowTileService.cancelPendingQuickSettingsReopen(if (movedToBack) null else reopenGeneration)
                 backgroundTap = false
                 movedToBack = false
-                earlyBackMove = false
-                BillowTileService.cancelPendingQuickSettingsReopen()
                 restoreWindow()
                 BillowWidgetProvider.reportPresence(this)
                 BillowVpnBridge.reportActivityVisible(true)
             }
+            earlyBackMove = false
         } else {
             restoreWindow()
         }
@@ -210,6 +176,14 @@ class MainActivity : TauriActivity() {
         if (!backgroundTap) BillowVpnBridge.checkHealthOnResume()
         WifiSceneMonitor.onActivityResume(this)
         if (!backgroundTap) pushSystemDark()
+    }
+
+    private fun moveHiddenTaskToBack(): Boolean {
+        if (!moveTaskToBack(true)) return false
+        @Suppress("DEPRECATION")
+        overridePendingTransition(0, 0)
+        BillowTileService.notifyBackgroundMoveDone(reopenGeneration)
+        return true
     }
 
     private fun hideWindow() {
@@ -514,7 +488,6 @@ class MainActivity : TauriActivity() {
         const val REQUEST_QR_SCAN = 46
         const val KEY_BACKGROUND_TAP = "billow.backgroundTap"
         const val KEY_MOVED_TO_BACK = "billow.movedToBack"
-        const val KEY_EARLY_BACK_MOVE = "billow.earlyBackMove"
         const val KEY_PENDING_TAP = "billow.pendingTap"
         const val KEY_TAP_IN_FLIGHT = "billow.tapInFlight"
         const val KEY_TAP_ATTEMPTS = "billow.tapAttempts"
