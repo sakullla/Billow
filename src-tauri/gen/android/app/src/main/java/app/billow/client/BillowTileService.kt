@@ -15,19 +15,9 @@ import android.util.Log
  * Quick Settings tile: connected, disconnected or connecting, and a tap that
  * runs the same connection toggle as the tray (R41).
  *
- * The tile renders the status Rust published, so it keeps showing the truth
- * after the process was restarted for the tap. In a warm process a tap only
- * toggles the connection and never leaves Quick Settings. Android has no way
- * to run Tauri without an Activity, so on a cold process the tile asks the
- * system to start the zero-window TileLaunchActivity and collapse Quick
- * Settings once it starts (API 34+ uses the PendingIntent overload, API 24–33
- * the legacy Intent overload). TileLaunchActivity forwards the tap to
- * MainActivity after the process is already running, which hides its window,
- * moves its task back early to cancel the tile launch transition and finishes
- * the same tap once the runtime is ready. SystemUI still hides the panel for
- * that transition, so the tile asks for Quick Settings to be expanded again
- * once the hidden activity is in place, keeping the user on the tile while the
- * connection starts.
+ * A warm tap only toggles the connection. A cold tap starts Tauri via a
+ * translucent activity. SystemUI can collapse the panel during that launch;
+ * reopening it after the task moves back is best effort.
  */
 class BillowTileService : TileService() {
     private val main = Handler(Looper.getMainLooper())
@@ -58,12 +48,12 @@ class BillowTileService : TileService() {
     override fun onStartListening() {
         super.onStartListening()
         listening = this
-        onQsPanelListening()
+        reopen.listening()
         render()
     }
 
     override fun onStopListening() {
-        onQsPanelStoppedListening()
+        reopen.stoppedListening()
         // Stop UI polling only: an in-flight cold tap must still reach the runtime.
         stopPolling()
         if (listening === this) listening = null
@@ -123,8 +113,10 @@ class BillowTileService : TileService() {
      * the original `Intent` overload, so each range needs its own call.
      */
     private fun startBackgroundTap() {
+        val generation = reopen.start()
         try {
             val intent = BillowShortcuts.backgroundTapIntent(this)
+                .putExtra(BillowShortcuts.EXTRA_REOPEN_GENERATION, generation)
             if (Build.VERSION.SDK_INT >= 34) {
                 val pending = PendingIntent.getActivity(
                     this,
@@ -133,98 +125,36 @@ class BillowTileService : TileService() {
                     PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE,
                 )
                 startActivityAndCollapse(pending)
-                reopenQuickSettings()
             } else {
                 @Suppress("DEPRECATION")
                 startActivityAndCollapse(intent)
-                reopenQuickSettings()
             }
         } catch (e: RuntimeException) {
+            cancelPendingQuickSettingsReopen(generation)
             Log.w("BillowTile", "background tap start failed", e)
+            return
         }
+        reopenQuickSettings(generation)
     }
 
-    /**
-     * SystemUI hides Quick Settings for the tile launch transition. MainActivity
-     * hides its window and moves its task back as soon as it starts; once that
-     * move has been issued, try a bounded number of expand requests from a
-     * worker thread (the main thread is busy starting Tauri). Wait for that
-     * signal instead of counting from the tap so slow cold starts do not spend
-     * their retry budget while the hidden activity is still launching. The loop
-     * stops as soon as the panel reports it is listening again, a deterministic
-     * platform failure is seen, or the user starts another action (tap, long
-     * press, normal launch).
-     */
-    private fun reopenQuickSettings() {
-        val generation: Int
-        synchronized(qsReopenLock) {
-            generation = ++qsReopenGeneration
-            qsReopenActive = true
-            qsReopenMoveDone = false
-            qsReopenSawStop = false
-            qsReopenAttempted = false
-        }
+    // Tauri initialization can block the main thread during the transition.
+    private fun reopenQuickSettings(generation: Long) {
         val appContext = applicationContext
         Thread {
-            var attempts = 0
             try {
-                if (!awaitBackgroundMove(generation)) return@Thread
+                if (reopen.awaitMove(generation, QS_REOPEN_MOVE_TIMEOUT_MS) != QuickSettingsReopen.Move.MOVED) return@Thread
                 SystemClock.sleep(QS_REOPEN_FIRST_DELAY_MS)
-                while (attempts < QS_REOPEN_ATTEMPTS) {
-                    if (!isQuickSettingsReopenActive(generation)) return@Thread
-                    synchronized(qsReopenLock) {
-                        qsReopenAttempted = true
-                    }
-                    val ok = QsPanel.expandQuickSettings(appContext)
-                    if (!ok) {
-                        finishQuickSettingsReopen(generation)
-                        return@Thread
-                    }
-                    attempts++
-                    SystemClock.sleep(QS_REOPEN_INTERVAL_MS)
+                repeat(QS_REOPEN_ATTEMPTS) { attempt ->
+                    if (attempt > 0) SystemClock.sleep(QS_REOPEN_INTERVAL_MS)
+                    val sent = QsPanel.expandQuickSettings(appContext) { reopen.commitAttempt(generation) }
+                    if (!sent) return@Thread
                 }
+            } catch (_: InterruptedException) {
+                Thread.currentThread().interrupt()
             } finally {
-                finishQuickSettingsReopen(generation)
+                reopen.cancel(generation)
             }
         }.start()
-    }
-
-    private fun awaitBackgroundMove(generation: Int): Boolean {
-        val deadline = SystemClock.uptimeMillis() + QS_REOPEN_MOVE_TIMEOUT_MS
-        synchronized(qsReopenLock) {
-            while (qsReopenActive && qsReopenGeneration == generation && !qsReopenMoveDone) {
-                val remaining = deadline - SystemClock.uptimeMillis()
-                if (remaining <= 0) break
-                try {
-                    qsReopenLock.wait(remaining)
-                } catch (_: InterruptedException) {
-                    return false
-                }
-            }
-            return qsReopenActive && qsReopenGeneration == generation
-        }
-    }
-
-    private fun onQsPanelListening() {
-        synchronized(qsReopenLock) {
-            // Ignore a transient listening callback until at least one expand
-            // attempt has been issued; otherwise a rebind during the launch
-            // transition can cancel recovery before it ever runs.
-            if (!qsReopenActive || !qsReopenSawStop || !qsReopenAttempted) return
-            qsReopenGeneration++
-            qsReopenActive = false
-            qsReopenLock.notifyAll()
-        }
-    }
-
-    private fun onQsPanelStoppedListening() {
-        synchronized(qsReopenLock) {
-            if (!qsReopenActive) return
-            // The first stop is normally SystemUI collapsing the panel for the
-            // tile launch transition. Keep recovering until the panel reports
-            // listening again (or the bounded retry budget runs out).
-            qsReopenSawStop = true
-        }
     }
 
     private fun render(
@@ -265,46 +195,12 @@ class BillowTileService : TileService() {
         private const val QS_REOPEN_FIRST_DELAY_MS = 200L
         private const val QS_REOPEN_INTERVAL_MS = 100L
         private const val QS_REOPEN_ATTEMPTS = 8
-        private val qsReopenLock = java.lang.Object()
-        private var qsReopenGeneration = 0
-        private var qsReopenActive = false
-        private var qsReopenMoveDone = false
-        private var qsReopenSawStop = false
-        private var qsReopenAttempted = false
-
-        private fun isQuickSettingsReopenActive(generation: Int): Boolean =
-            synchronized(qsReopenLock) {
-                qsReopenActive && qsReopenGeneration == generation
-            }
-
-        private fun finishQuickSettingsReopen(generation: Int) {
-            synchronized(qsReopenLock) {
-                if (qsReopenGeneration == generation) qsReopenActive = false
-            }
-        }
+        private val reopen = QuickSettingsReopen()
 
         /** Stops any pending Quick Settings recovery before a new user action. */
-        fun cancelPendingQuickSettingsReopen() {
-            synchronized(qsReopenLock) {
-                if (!qsReopenActive) return
-                qsReopenGeneration++
-                qsReopenActive = false
-                qsReopenLock.notifyAll()
-            }
-        }
+        fun cancelPendingQuickSettingsReopen(generation: Long? = null) = reopen.cancel(generation)
 
-        /**
-         * MainActivity has issued its early moveTaskToBack(); start the bounded
-         * Quick Settings reopen attempts from that point, tied to the transition
-         * cancellation.
-         */
-        fun notifyBackgroundMoveDone() {
-            synchronized(qsReopenLock) {
-                if (!qsReopenActive) return
-                qsReopenMoveDone = true
-                qsReopenLock.notifyAll()
-            }
-        }
+        fun notifyBackgroundMoveDone(generation: Long) = reopen.moved(generation)
 
         /** The instance the panel is listening to, so a published change is drawn at once. */
         @Volatile

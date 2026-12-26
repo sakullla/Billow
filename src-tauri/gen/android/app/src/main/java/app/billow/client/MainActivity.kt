@@ -29,6 +29,8 @@ class MainActivity : TauriActivity() {
     private var backgroundTap = false
     private var movedToBack = false
     private var earlyBackMove = false
+    private val reopenGeneration: Long
+        get() = intent.getLongExtra(BillowShortcuts.EXTRA_REOPEN_GENERATION, 0L)
     private var started = false
     private var tapAttempts = 0
     private var tapping = false
@@ -92,7 +94,7 @@ class MainActivity : TauriActivity() {
                         overridePendingTransition(0, 0)
                     }
                 }
-                if (earlyBackMove) BillowTileService.notifyBackgroundMoveDone()
+                if (earlyBackMove) BillowTileService.notifyBackgroundMoveDone(reopenGeneration)
             }
         }
         super.onCreate(savedInstanceState)
@@ -180,12 +182,12 @@ class MainActivity : TauriActivity() {
                     movedToBack = true
                     @Suppress("DEPRECATION")
                     overridePendingTransition(0, 0)
-                    BillowTileService.notifyBackgroundMoveDone()
+                    BillowTileService.notifyBackgroundMoveDone(reopenGeneration)
                 } else {
                     // Never leave an invisible foreground activity behind if the
                     // platform refused to move the task back.
                     backgroundTap = false
-                    BillowTileService.cancelPendingQuickSettingsReopen()
+                    BillowTileService.cancelPendingQuickSettingsReopen(reopenGeneration)
                     restoreWindow()
                     BillowWidgetProvider.reportPresence(this)
                     BillowVpnBridge.reportActivityVisible(true)

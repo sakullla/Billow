@@ -4,29 +4,21 @@ import android.app.StatusBarManager
 import android.content.Context
 import android.util.Log
 
-/**
- * SystemUI collapses Quick Settings for every tile launch
- * ([android.service.quicksettings.TileService.startActivityAndCollapse]).
- * After the hidden MainActivity moves its task back and cancels that launch
- * transition, ask the status bar to show the Quick Settings panel again so the
- * tile stays in place while the connection starts in the background.
- */
+/** Best effort: a successful call does not confirm that SystemUI expanded. */
 internal object QsPanel {
     private const val TAG = "BillowTile"
-    @Volatile private var unavailableLogged = false
+    private var unavailableLogged = false
 
-    /**
-     * Returns false when the platform does not expose a usable
-     * expandSettingsPanel(); callers should then stop retrying this launch.
-     */
-    fun expandQuickSettings(context: Context): Boolean {
-        val manager = context.getSystemService(Context.STATUS_BAR_SERVICE) as? StatusBarManager
-        if (manager == null) {
-            logUnavailable("status bar service unavailable")
-            return false
-        }
+    fun expandQuickSettings(context: Context, commit: () -> Boolean): Boolean {
         return try {
-            manager.javaClass.getMethod("expandSettingsPanel").invoke(manager)
+            val manager = context.getSystemService(Context.STATUS_BAR_SERVICE) as? StatusBarManager
+            if (manager == null) {
+                logUnavailable("status bar service unavailable")
+                return false
+            }
+            val expand = manager.javaClass.getMethod("expandSettingsPanel")
+            if (!commit()) return false
+            expand.invoke(manager)
             true
         } catch (e: ReflectiveOperationException) {
             val cause = e.cause ?: e
@@ -38,7 +30,7 @@ internal object QsPanel {
         }
     }
 
-    private fun logUnavailable(message: String) {
+    @Synchronized private fun logUnavailable(message: String) {
         if (unavailableLogged) return
         unavailableLogged = true
         Log.w(TAG, message)

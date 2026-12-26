@@ -20,6 +20,7 @@ object BillowShortcuts {
 
     /** A tile tap on a cold process: start Tauri behind the current task and connect. */
     const val EXTRA_BACKGROUND_TAP = "app.billow.client.extra.BACKGROUND_TAP"
+    const val EXTRA_REOPEN_GENERATION = "app.billow.client.extra.REOPEN_GENERATION"
 
     /** Rust answers a tap with: handled, the app has to show a page, or not ready yet. */
     const val HANDLED = 0
