@@ -1,39 +1,39 @@
 {
-  "version": "0.1.61",
-  "notes": "### 新功能\n\n- 全新视觉与交互重做：升级桌面端与手机端的深浅色阶与卡片层级（精致描边、柔和顶光与立体分段滑块），同步优化侧边栏激活指示、实时状态卡片与手机毛玻璃底栏胶囊高亮。\n- 首页重构为现代驾驶舱与 Bento 指标网格：主控台新增状态环境微光、呼吸状态点、胶囊电源按钮、独立当前节点卡片与双通道渐变流量曲线；订阅余量（内置进度条）、今日用量与出口 IP 改为 Bento 指标卡，手机端完整展示出口地区与运营商，首屏即可直达常用代理组。\n- 代理页重做节点展示与交互：恢复为依次展开的代理组布局并升级吸顶毛玻璃工具栏与分组快跳胶囊，新增高辨识度语义延迟胶囊与协议标签，优化节点选中态高亮并规整订阅流量信息卡。\n\n### 问题修复\n\n- 修复 macOS 与 iOS 日志视图仅显示一小块区域的问题。\n- 修复手机端代理节点名称在无分组图标时左侧出现多余缩进错位的问题。\n\n### 优化与调整\n\n- 优化手机端单列代理行高与间距，单屏可同时浏览更多节点。\n- 手机端设置页顶部快捷入口（活动、规则、诊断）改为三张独立 Bento 快捷卡片，整体观感更清爽利落。\n\nWindows x64: NSIS · macOS Apple Silicon: DMG · Linux x64: deb/AppImage · Android ARM64: APK。\niOS ARM64 提供本地自签的 IPA，下载后可自行重新签名安装。VPN 所用的签名描述文件需包含 Network Extensions 和 App Groups。\n\nmacOS 使用 ad-hoc 签名，未经过 Apple 公证。\n\n**完整变更**: https://github.com/sakullla/Billow/compare/rust-v0.1.60...rust-v0.1.61",
-  "pub_date": "2026-12-30T13:59:58.891Z",
+  "version": "0.1.62",
+  "notes": "### 新功能\n\n- Billow Rust 内核与客户端同步对齐 Mihomo **`v1.19.35`–`v1.19.36`**：\n  - 原生实现 **Naive (`naive`)** 出站协议（支持 `https` HTTP/2 & HTTP/1.1、`quic` HTTP/3 与 `http` 传输、NaiveProxy 8 帧随机填充、自定义根证书 `ca`、ECH、附加请求头与 UoT v1/v2 UDP 转发），并支持客户端表单编辑、YAML 补全及 `naive+https://` / `naive+quic://` / `naive+http://` 分享链接导入导出。\n  - 原生支持 Tailscale `advertise-tags`、Snell v6 `userkey`（ClientID）、GOST relay WebSocket（`ws` / `ws-opts` 与延迟响应头读取）、XHTTP HTTP/2 单流接收窗口 `max-receive-buffer-per-stream`、DNS `fake-ip-disable-mapping`、Sudoku `padding-rate` 与 RESTful API 代理组测速 `keep-fixed=true`。\n- Apple 极简风格视觉与首页 Bento 驾驶舱重做（参考 macOS Tahoe / Sequoia 与 iOS 26 设计语言）：\n  - 升级全端 Apple 系统色板（浅色 `#f5f5f7` / `#ffffff` / `#0071e3`，深色 `#0b0b0d` / `#1c1c1e` / `#58a6ff`）、Liquid Glass 导航/工具栏/底栏/弹窗材质，大幅精简冗余边框、角标与套娃卡片，收紧全站字号层级；窄屏底栏回归纯粹 4 栏 iOS 导航。\n  - 连接主控与实时速率拆分为两张独立浮动 Bento 卡片，配备胶囊电源按钮、胶囊分段模式选择器、无边框系统代理 / TUN 开关（窄屏自动等宽双列排布）与双通道渐变波形图。\n  - 订阅余量、今日用量、出口 IP 与 Tailscale 卡片精简图标底框与角标，补充纤细进度条与今日代理占比条。\n  - 桌面端常用代理组升级为 2/3 列 Bento 卡片网格，代理页分组快跳与节点协议信息全面去框精简，一屏直览更清爽。\n\n### 问题修复\n\n- 修正默认 `fake-ip-filter` 中的 `msftncsi` 域名拼写（`dns.msftncsi.com` / `www.msftncsi.com`）。\n- 修复 IPv6 Hysteria2 端口跳跃分享链接解析，补充 Legacy SS 填充 Base64 与 Trojan WS `host` 回归覆盖。\n\n### 优化与调整\n\n- 精简桌面端侧边栏底部状态卡片，不再重复显示截断的节点名称，仅保留连接状态、出站模式/接管状态与实时速率。\n- 默认 User-Agent 对齐 `clash.meta/v1.19.36`。\n\nWindows x64: NSIS · macOS Apple Silicon: DMG · Linux x64: deb/AppImage · Android ARM64: APK。\niOS ARM64 提供本地自签的 IPA，下载后可自行重新签名安装。VPN 所用的签名描述文件需包含 Network Extensions 和 App Groups。\n\nmacOS 使用 ad-hoc 签名，未经过 Apple 公证。\n\n**完整变更**: https://github.com/sakullla/Billow/compare/rust-v0.1.61...rust-v0.1.62",
+  "pub_date": "2026-12-30T16:18:14.452Z",
   "platforms": {
     "windows-x86_64": {
-      "url": "https://github.com/sakullla/Billow/releases/download/rust-v0.1.61/Billow-Rust_0.1.61_x64-setup.exe",
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTdHlMblFWL1UwbzhCSHZLa0xjaDFkR01EcW9jR3FtbnA1VUNUa0huWHFFOHVueEZZYjR3Ni9BVUJCVUVJVyttQjc1R2FqbWQ1VjdXL3FJWHFHSXdpQ3o3QXlCaUpwR1FzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NjM1Mzk2CWZpbGU6QmlsbG93LVJ1c3RfMC4xLjYxX3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjEuNjEKdzZLLzNHUlBSV0Z0WHJqWHBublZhSjYrQXh3dkwwTkNDYWExdzlVRjJCSlNpS2wya3M0NWl5N3J2WmRYOHUvenduNmViWGtNZ2VIUFNyU1hlOEtlQWc9PQo="
+      "url": "https://github.com/sakullla/Billow/releases/download/rust-v0.1.62/Billow-Rust_0.1.62_x64-setup.exe",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTdHlMblFWL1Uwb3lSSThBUUplYUVLQnM2cW03azgxS2h4WFNxdTB3SVI0YXVTcWRta3dkZ2tpM2NSL21lYmtKL0tTVE94SVljR2Z0SFhsODUzMHNmTkZnY0U4TEFhM0FJPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NjQ3MDgwCWZpbGU6QmlsbG93LVJ1c3RfMC4xLjYyX3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjEuNjIKbDhuMzVOMC9ENHZTMDV5Yk4wTFhuV25EZHl1VXdCaEtIemxVYVFqTmpzbDhocE5IamI5NGMwUnFZbmFNQmtWTm1UVkxtRDJyd0VaaU9KRTVYTkRZRHc9PQo="
     },
     "windows-x86_64-nsis": {
-      "url": "https://github.com/sakullla/Billow/releases/download/rust-v0.1.61/Billow-Rust_0.1.61_x64-setup.exe",
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTdHlMblFWL1UwbzhCSHZLa0xjaDFkR01EcW9jR3FtbnA1VUNUa0huWHFFOHVueEZZYjR3Ni9BVUJCVUVJVyttQjc1R2FqbWQ1VjdXL3FJWHFHSXdpQ3o3QXlCaUpwR1FzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NjM1Mzk2CWZpbGU6QmlsbG93LVJ1c3RfMC4xLjYxX3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjEuNjEKdzZLLzNHUlBSV0Z0WHJqWHBublZhSjYrQXh3dkwwTkNDYWExdzlVRjJCSlNpS2wya3M0NWl5N3J2WmRYOHUvenduNmViWGtNZ2VIUFNyU1hlOEtlQWc9PQo="
+      "url": "https://github.com/sakullla/Billow/releases/download/rust-v0.1.62/Billow-Rust_0.1.62_x64-setup.exe",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTdHlMblFWL1Uwb3lSSThBUUplYUVLQnM2cW03azgxS2h4WFNxdTB3SVI0YXVTcWRta3dkZ2tpM2NSL21lYmtKL0tTVE94SVljR2Z0SFhsODUzMHNmTkZnY0U4TEFhM0FJPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NjQ3MDgwCWZpbGU6QmlsbG93LVJ1c3RfMC4xLjYyX3g2NC1zZXR1cC5leGUJdmVyc2lvbjowLjEuNjIKbDhuMzVOMC9ENHZTMDV5Yk4wTFhuV25EZHl1VXdCaEtIemxVYVFqTmpzbDhocE5IamI5NGMwUnFZbmFNQmtWTm1UVkxtRDJyd0VaaU9KRTVYTkRZRHc9PQo="
     },
     "linux-x86_64": {
-      "url": "https://github.com/sakullla/Billow/releases/download/rust-v0.1.61/Billow-Rust_0.1.61_amd64.AppImage",
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTdHlMblFWL1UwbzlIdXhnWGdQaVBJam5JcG1CSjAzeUd2akt2VG9Zd0NXSlZIQTBDMVNIWU1PRTRSQ2Y1VnhxVVcxN1U4RHFJY1BRbDRkTmNobDBzcE0vR3V6ZGk2aUE4PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NjM0OTYyCWZpbGU6QmlsbG93LVJ1c3RfMC4xLjYxX2FtZDY0LkFwcEltYWdlCXZlcnNpb246MC4xLjYxCkQrNGsxdmsxY0ZxVG9IVGxaci9OaVFUMVM1VDIwSkM0QWM5MlBWOUJVM2EzRVE0TUlwQzQ0R0NUeVdOeDJzVkhCRlNnZ0t6VUwvYXJJNVJKOC9uTkJ3PT0K"
+      "url": "https://github.com/sakullla/Billow/releases/download/rust-v0.1.62/Billow-Rust_0.1.62_amd64.AppImage",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTdHlMblFWL1UwbzcxaDl1ODVLSTVrdTFjRTRDbklxRU16Tkc4aXNUQjFJT05INmhReTNyMnZZWkFMSzZBb2JrZE1HQjJDT2ppWjVMMGwxcDhhb2hzN0hCdlpiZ0ZLa1FzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NjQ2ODczCWZpbGU6QmlsbG93LVJ1c3RfMC4xLjYyX2FtZDY0LkFwcEltYWdlCXZlcnNpb246MC4xLjYyCk1weTErVC81UEdxUEh6YjFndGk0NUVPdjlqMjA1bFBpaXB0SnZMUlZTSE1TS0tTS1ZaaTdCSmZOS1dUVnFUZHpRWFVXelVSVVEzOHBvN0FTRkRodUNBPT0K"
     },
     "linux-x86_64-appimage": {
-      "url": "https://github.com/sakullla/Billow/releases/download/rust-v0.1.61/Billow-Rust_0.1.61_amd64.AppImage",
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTdHlMblFWL1UwbzlIdXhnWGdQaVBJam5JcG1CSjAzeUd2akt2VG9Zd0NXSlZIQTBDMVNIWU1PRTRSQ2Y1VnhxVVcxN1U4RHFJY1BRbDRkTmNobDBzcE0vR3V6ZGk2aUE4PQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NjM0OTYyCWZpbGU6QmlsbG93LVJ1c3RfMC4xLjYxX2FtZDY0LkFwcEltYWdlCXZlcnNpb246MC4xLjYxCkQrNGsxdmsxY0ZxVG9IVGxaci9OaVFUMVM1VDIwSkM0QWM5MlBWOUJVM2EzRVE0TUlwQzQ0R0NUeVdOeDJzVkhCRlNnZ0t6VUwvYXJJNVJKOC9uTkJ3PT0K"
+      "url": "https://github.com/sakullla/Billow/releases/download/rust-v0.1.62/Billow-Rust_0.1.62_amd64.AppImage",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTdHlMblFWL1UwbzcxaDl1ODVLSTVrdTFjRTRDbklxRU16Tkc4aXNUQjFJT05INmhReTNyMnZZWkFMSzZBb2JrZE1HQjJDT2ppWjVMMGwxcDhhb2hzN0hCdlpiZ0ZLa1FzPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NjQ2ODczCWZpbGU6QmlsbG93LVJ1c3RfMC4xLjYyX2FtZDY0LkFwcEltYWdlCXZlcnNpb246MC4xLjYyCk1weTErVC81UEdxUEh6YjFndGk0NUVPdjlqMjA1bFBpaXB0SnZMUlZTSE1TS0tTS1ZaaTdCSmZOS1dUVnFUZHpRWFVXelVSVVEzOHBvN0FTRkRodUNBPT0K"
     },
     "linux-x86_64-deb": {
-      "url": "https://github.com/sakullla/Billow/releases/download/rust-v0.1.61/Billow-Rust_0.1.61_amd64.deb",
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTdHlMblFWL1Uwby9XQ2dUbitBODdSSWIyUmY4eWM4SkVISy9ubkZRbFhQNDlFMG5JTHhaL0VXT3FoaTFUWjZydVpkYjdKbDJjSmlTYytSMkMyWFZKNkRFS1p4d1FaNmdFPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NjM0OTYyCWZpbGU6QmlsbG93LVJ1c3RfMC4xLjYxX2FtZDY0LmRlYgl2ZXJzaW9uOjAuMS42MQpZY1lsSkxqQ3FIRXMzZTAvUE5GL01vTzBWRmx2TXZFallab2pJbnh4ZkZJS1lLZXNtTjBwNWJ2RXNHUFNSTC82RlF5dTlwM3VFVEsraENJTEZwZVZCZz09Cg=="
+      "url": "https://github.com/sakullla/Billow/releases/download/rust-v0.1.62/Billow-Rust_0.1.62_amd64.deb",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTdHlMblFWL1UwbysxOFhWOUh2cVo3Z3ZmVXB5WXNoWXVrUmVlSzdycEZVTFo5aDNmNFFHdUFPRzU2Z2RweWZzaWlsRVR6VXZkYjhWdEVyVHduUVpBREZOdEVQRjJlQVFjPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NjQ2ODczCWZpbGU6QmlsbG93LVJ1c3RfMC4xLjYyX2FtZDY0LmRlYgl2ZXJzaW9uOjAuMS42MgpobGFrM3JIekh1NFJ2OXhzQ0dQUEZ0L25GYm5BYndSVU9WRHdOaHhFSWhyVHRaK2hWaGpLbUYwQk5rT1N4WmZEQ0FYbUdhdW9TRXpvcnpTc2c5N3NEQT09Cg=="
     },
     "darwin-aarch64": {
-      "url": "https://github.com/sakullla/Billow/releases/download/rust-v0.1.61/Billow-Rust_0.1.61_aarch64.app.tar.gz",
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTdHlMblFWL1Uwb3lUNitvcmZCSjRLWW5LWDYvN1lVY3lqT1ZHVFM2elFIUHJnVkJFWGxRSWl5ckdRMjJRR2doUGJ4UTZsWlV0QUg4S2oycGZsZmxoOUJ0VWgxSWJHUGdBPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NjM1ODE5CWZpbGU6QmlsbG93LVJ1c3QuYXBwLnRhci5negl2ZXJzaW9uOjAuMS42MQp6dkRiTjNFOUFVd0FGMGFqdkdZclRPb0NPWnl4cmlGTGlZN0YwdG9lbHZRelRpdGMyR0FaWVFFTmNxMTJPUlg3VTRaekFldFJ1V2o2eElTWWJoc0pDUT09Cg=="
+      "url": "https://github.com/sakullla/Billow/releases/download/rust-v0.1.62/Billow-Rust_0.1.62_aarch64.app.tar.gz",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTdHlMblFWL1UwbzllQmhvSnNwL3VLNHhzS3o3S1RBN0w4RDFSVDE5blhTL3ZMak1WZStWZml4ZnhLdXRLSnhIWm5VSWhlWko2eHdGMTBEYzhMY1FvcEVqWmJDQWJtNXdnPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NjQ3MzQ2CWZpbGU6QmlsbG93LVJ1c3QuYXBwLnRhci5negl2ZXJzaW9uOjAuMS42MgpJR011cnI4M3kxSW14VERtbGF4eWpwTDhpczY0clVBdk5NZ2pkaFlQbU1QRU0vb1I1K1BHdUcrclpWeUFJZTN3QjJVTkdza1U2REg2dWRIWHFEK0dDZz09Cg=="
     },
     "darwin-aarch64-app": {
-      "url": "https://github.com/sakullla/Billow/releases/download/rust-v0.1.61/Billow-Rust_0.1.61_aarch64.app.tar.gz",
-      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTdHlMblFWL1Uwb3lUNitvcmZCSjRLWW5LWDYvN1lVY3lqT1ZHVFM2elFIUHJnVkJFWGxRSWl5ckdRMjJRR2doUGJ4UTZsWlV0QUg4S2oycGZsZmxoOUJ0VWgxSWJHUGdBPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NjM1ODE5CWZpbGU6QmlsbG93LVJ1c3QuYXBwLnRhci5negl2ZXJzaW9uOjAuMS42MQp6dkRiTjNFOUFVd0FGMGFqdkdZclRPb0NPWnl4cmlGTGlZN0YwdG9lbHZRelRpdGMyR0FaWVFFTmNxMTJPUlg3VTRaekFldFJ1V2o2eElTWWJoc0pDUT09Cg=="
+      "url": "https://github.com/sakullla/Billow/releases/download/rust-v0.1.62/Billow-Rust_0.1.62_aarch64.app.tar.gz",
+      "signature": "dW50cnVzdGVkIGNvbW1lbnQ6IHNpZ25hdHVyZSBmcm9tIHRhdXJpIHNlY3JldCBrZXkKUlVTdHlMblFWL1UwbzllQmhvSnNwL3VLNHhzS3o3S1RBN0w4RDFSVDE5blhTL3ZMak1WZStWZml4ZnhLdXRLSnhIWm5VSWhlWko2eHdGMTBEYzhMY1FvcEVqWmJDQWJtNXdnPQp0cnVzdGVkIGNvbW1lbnQ6IHRpbWVzdGFtcDoxNzk4NjQ3MzQ2CWZpbGU6QmlsbG93LVJ1c3QuYXBwLnRhci5negl2ZXJzaW9uOjAuMS42MgpJR011cnI4M3kxSW14VERtbGF4eWpwTDhpczY0clVBdk5NZ2pkaFlQbU1QRU0vb1I1K1BHdUcrclpWeUFJZTN3QjJVTkdza1U2REg2dWRIWHFEK0dDZz09Cg=="
     }
   },
   "mobile": {
-    "android": "https://github.com/sakullla/Billow/releases/download/rust-v0.1.61/Billow-Rust_0.1.61_arm64.apk",
-    "ios": "https://github.com/sakullla/Billow/releases/download/rust-v0.1.61/Billow-Rust_0.1.61_arm64.ipa"
+    "android": "https://github.com/sakullla/Billow/releases/download/rust-v0.1.62/Billow-Rust_0.1.62_arm64.apk",
+    "ios": "https://github.com/sakullla/Billow/releases/download/rust-v0.1.62/Billow-Rust_0.1.62_arm64.ipa"
   }
 }
