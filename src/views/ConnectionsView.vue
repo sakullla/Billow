@@ -132,7 +132,7 @@ import EmptyState from '../components/EmptyState.vue'
 import HighlightText from '../components/HighlightText.vue'
 import HostMark from '../components/HostMark.vue'
 import Icon from '../components/Icon.vue'
-import Menu, { type MenuInfo, type MenuItem } from '../components/Menu.vue'
+import { type MenuInfo, type MenuItem } from '../components/Menu.vue'
 import Modal from '../components/Modal.vue'
 import PageToolbar from '../components/PageToolbar.vue'
 import Segmented from '../components/Segmented.vue'
@@ -504,7 +504,6 @@ const processTreeLoading = ref(false)
 const processTreeData = shallowRef<ProcessTreeSnapshotView | null>(null)
 const collapsedTreeKeys = ref<Set<string>>(new Set())
 const expandedTreeMetaKeys = ref<Set<string>>(new Set())
-const openPtMenuKey = ref<string | null>(null)
 const diagData = shallowRef<ConnectionDiagnosticsSnapshotView | null>(null)
 const diagLoading = ref(false)
 const diagFixing = ref(false)
@@ -597,8 +596,23 @@ function processInitial(name: string): string {
   return stem.slice(0, 1).toUpperCase() || '?'
 }
 
-function togglePtMenu(key: string) {
-  openPtMenuKey.value = openPtMenuKey.value === key ? null : key
+function openPtMenu(item: FlatProcessTreeRow, event: MouseEvent) {
+  if (ctxMenu.value?.ptRow?.key === item.key) {
+    closeContextMenu(true)
+    return
+  }
+  const trigger = event.currentTarget as HTMLElement | null
+  const rect = trigger?.getBoundingClientRect()
+  const x = rect && (rect.width || rect.height) ? rect.right : event.clientX
+  const y = rect && (rect.width || rect.height) ? rect.bottom + 4 : event.clientY
+  ctxMenu.value = {
+    x,
+    y,
+    items: ptMenuItems(item),
+    ptRow: item,
+    label: item.node.name,
+    trigger,
+  }
 }
 
 function ptMenuItems(item: FlatProcessTreeRow): MenuItem[] {
@@ -622,7 +636,6 @@ function ptMenuItems(item: FlatProcessTreeRow): MenuItem[] {
 }
 
 function onPtMenuSelect(item: FlatProcessTreeRow, menuItem: MenuItem) {
-  openPtMenuKey.value = null
   if (menuItem.id === 'create-rule') createAppRuleFromTree(item.node)
   else if (menuItem.id === 'split-lane') addSplitLaneFromTree(item.node, item.parentRuleId)
 }
@@ -2391,10 +2404,18 @@ const ctxMenu = ref<{
   items: MenuItem[]
   row?: ConnectionRow & { closed_at_ms?: number }
   agg?: AggregatedConnectionRow
+  ptRow?: FlatProcessTreeRow
+  label?: string
   trigger?: HTMLElement | null
   /** Opened from the detail panel, which the way back has to restore. */
   fromDetail?: boolean
 } | null>(null)
+
+watch(viewMode, (mode) => {
+  if (mode !== 'process-tree' && ctxMenu.value?.ptRow) {
+    ctxMenu.value = null
+  }
+})
 
 // A dropped session or a restarted kernel invalidates the frozen rows and the open detail (R31).
 watch(
@@ -3309,6 +3330,7 @@ function closeContextMenu(restoreFocus = true) {
 function onContextSelect(item: MenuItem) {
   const row = ctxMenu.value?.row
   const agg = ctxMenu.value?.agg
+  const ptRow = ctxMenu.value?.ptRow
   const fromDetail = Boolean(ctxMenu.value?.fromDetail)
   ctxMenu.value = null
   if (item.id === 'reset-cols') {
@@ -3317,6 +3339,10 @@ function onContextSelect(item: MenuItem) {
   }
   if (item.id === 'traffic-stats') {
     store.openTrafficStats()
+    return
+  }
+  if (ptRow) {
+    onPtMenuSelect(ptRow, item)
     return
   }
   if (agg) {
@@ -4367,27 +4393,19 @@ function onMore(item: MenuItem) {
             >
               {{ tr('筛选连接') }}
             </button>
-            <div class="menu-anchor">
-              <button
-                type="button"
-                class="icon-btn sm"
-                :title="tr('更多操作')"
-                :aria-label="tr('更多操作')"
-                aria-haspopup="menu"
-                :aria-expanded="openPtMenuKey === item.key"
-                :data-testid="`pt-more-${item.node.pid}`"
-                @click="togglePtMenu(item.key)"
-              >
-                <Icon name="more" :size="15" />
-              </button>
-              <Menu
-                :open="openPtMenuKey === item.key"
-                :items="ptMenuItems(item)"
-                :label="item.node.name"
-                @select="(menuItem) => onPtMenuSelect(item, menuItem)"
-                @close="openPtMenuKey = null"
-              />
-            </div>
+            <button
+              type="button"
+              class="icon-btn sm"
+              :title="tr('更多操作')"
+              :aria-label="tr('更多操作')"
+              aria-haspopup="menu"
+              :aria-expanded="ctxMenu?.ptRow?.key === item.key"
+              :data-testid="`pt-more-${item.node.pid}`"
+              @mousedown.stop
+              @click="openPtMenu(item, $event)"
+            >
+              <Icon name="more" :size="15" />
+            </button>
           </div>
         </div>
       </div>
@@ -5388,7 +5406,7 @@ function onMore(item: MenuItem) {
       :x="ctxMenu?.x ?? 0"
       :y="ctxMenu?.y ?? 0"
       :items="ctxMenu?.items ?? []"
-      :label="tr('连接操作')"
+      :label="ctxMenu?.label ?? tr('连接操作')"
       @select="onContextSelect"
       @close="closeContextMenu()"
     />

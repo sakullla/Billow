@@ -954,6 +954,13 @@ const exitGuardAlerts = computed(() =>
   desktop.value && !serverMode.value ? store.exitGuard.value.status.bannerAlerts : [],
 )
 const topExitGuardAlert = computed(() => exitGuardAlerts.value[0] ?? null)
+const topExitGuardPrimaryAdopt = computed(() => {
+  const alert = topExitGuardAlert.value
+  if (!alert || !alert.canAdoptBaseline || !alert.violations.length) return false
+  return alert.violations.every(
+    (v) => v.kind === 'drift_country_changed' || v.kind === 'drift_ip_changed',
+  )
+})
 
 type NoticeId = 'kill-switch' | 'exit-guard' | 'failure' | 'profile' | 'override' | 'sync'
 const notices = computed<NoticeId[]>(() => {
@@ -1282,7 +1289,7 @@ function refreshExitIp() {
         </div>
         <div class="home-notice-actions">
           <button
-            v-if="topExitGuardAlert.canAdoptBaseline"
+            v-if="topExitGuardPrimaryAdopt"
             type="button"
             class="btn sm"
             :disabled="Boolean(store.busy.exitGuard)"

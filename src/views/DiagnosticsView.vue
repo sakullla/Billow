@@ -54,4 +54,12 @@ const showExitGuard = computed(
   width: 100%;
   max-width: 1020px;
 }
+/* Let an open row menu inside a GroupedList extend past the rounded card body. */
+.diagnostics > .grouped-list:has(.menu) {
+  position: relative;
+  z-index: 30;
+}
+.diagnostics :deep(.grouped-list-body:has(.menu)) {
+  overflow: visible;
+}
 </style>

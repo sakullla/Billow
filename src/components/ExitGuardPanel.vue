@@ -1,6 +1,6 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref } from 'vue'
-import { tr } from '../lib/i18n'
+import { locale, tr } from '../lib/i18n'
 import { useStore } from '../lib/store'
 import {
   defaultExitGuardRule,
@@ -284,6 +284,10 @@ const editingId = ref<string | null>(null)
 const editorError = ref<string | null>(null)
 const selectedPreset = ref<RulePresetId>('custom')
 
+function hintText(zh: string, en: string): string {
+  return locale.value === 'en' ? en : zh
+}
+
 const form = reactive({
   id: '',
   name: '',
@@ -292,6 +296,7 @@ const form = reactive({
   scopeGroup: '',
   scopeRuleId: '',
   scopeInboundName: '',
+  appRuleInboundName: '',
   selectedCountries: [] as string[],
   extraCountriesText: '',
   aiChatgpt: false,
@@ -388,15 +393,21 @@ const driftLockOptions = computed<SelectOption[]>(() => [
 ])
 
 function onScopeKindChange(next: 'group' | 'app_rule' | 'inbound') {
+  const prev = form.scopeKind
   form.scopeKind = next
   if (next === 'group') {
+    form.scopeInboundName = ''
+    form.appRuleInboundName = ''
     if (!form.scopeGroup.trim()) form.scopeGroup = groupNames.value[0] ?? ''
   } else if (next === 'app_rule') {
+    form.scopeInboundName = ''
+    if (prev !== 'app_rule') form.appRuleInboundName = ''
     if (!form.scopeRuleId && appRuleOptions.value.length) {
       form.scopeRuleId = appRuleOptions.value[0]!.id
     }
     form.scopeGroup = inferGroupForAppRule(form.scopeRuleId)
   } else {
+    form.appRuleInboundName = ''
     if (!form.scopeInboundName && inboundNames.value.length) {
       form.scopeInboundName = inboundNames.value[0]!
     }
@@ -405,7 +416,11 @@ function onScopeKindChange(next: 'group' | 'app_rule' | 'inbound') {
 }
 
 function onScopeRuleChange(val: string | number) {
-  form.scopeRuleId = String(val)
+  const nextId = String(val)
+  if (nextId !== form.scopeRuleId) {
+    form.appRuleInboundName = ''
+  }
+  form.scopeRuleId = nextId
   form.scopeGroup = inferGroupForAppRule(form.scopeRuleId)
 }
 
@@ -510,12 +525,9 @@ function loadForm(rule: ExitGuardRule) {
       ? rule.scope.group
       : (rule.scope.group ?? '')
   form.scopeRuleId = rule.scope.kind === 'app_rule' ? rule.scope.rule_id : ''
-  form.scopeInboundName =
-    rule.scope.kind === 'inbound'
-      ? rule.scope.inbound_name
-      : rule.scope.kind === 'app_rule'
-        ? (rule.scope.inbound_name ?? '')
-        : ''
+  form.scopeInboundName = rule.scope.kind === 'inbound' ? rule.scope.inbound_name : ''
+  form.appRuleInboundName =
+    rule.scope.kind === 'app_rule' ? (rule.scope.inbound_name ?? '') : ''
   const quick: string[] = []
   const extra: string[] = []
   for (const raw of rule.allowedCountries) {
@@ -559,7 +571,7 @@ async function saveRule() {
           kind: 'app_rule' as const,
           rule_id: form.scopeRuleId.trim(),
           group: form.scopeGroup.trim() || null,
-          inbound_name: form.scopeInboundName.trim() || null,
+          inbound_name: form.appRuleInboundName.trim() || null,
         }
       : form.scopeKind === 'inbound'
         ? {
@@ -1024,6 +1036,7 @@ async function saveRule() {
             <label class="eg-field">
               <span>{{ tr('巡检周期（秒）') }}</span>
               <input v-model.number="form.intervalSecs" class="input" type="number" min="30" max="3600" />
+              <span class="eg-field-hint">{{ hintText('定期自动复查当前出口状态，最短 30 秒', 'Automatically re-check the active exit on this interval (min 30s)') }}</span>
             </label>
             <div class="eg-field">
               <span>{{ tr('最大 IP 风险阈值') }}</span>
@@ -1035,6 +1048,7 @@ async function saveRule() {
                 data-testid="exit-guard-max-risk"
                 @update:model-value="(val) => { form.maxRisk = String(val) as '' | IpRiskLevel }"
               />
+              <span class="eg-field-hint">{{ hintText('超过所选风险等级时触发违规处置', 'Trigger the violation action when IP risk exceeds this level') }}</span>
             </div>
             <div class="eg-field">
               <span>{{ tr('出口漂移锁定') }}</span>
@@ -1046,12 +1060,16 @@ async function saveRule() {
                 data-testid="exit-guard-drift-lock"
                 @update:model-value="(val) => { form.driftLock = String(val) as DriftLockMode }"
               />
+              <span class="eg-field-hint">{{ hintText('出口国家或 IP 偏离已采纳基线时告警或阻断', 'Alert or block if the exit country or IP drifts from the adopted baseline') }}</span>
             </div>
           </div>
 
           <div class="eg-toggle-list">
             <div class="eg-toggle-row">
-              <span class="eg-toggle-label">{{ tr('拒绝机房 IP') }}</span>
+              <div class="eg-toggle-copy">
+                <span class="eg-toggle-label">{{ tr('拒绝机房 IP') }}</span>
+                <span class="eg-toggle-desc">{{ hintText('检测到数据中心或云主机出口 IP 时判为不合规', 'Flag datacenter or cloud-hosted exit IPs as non-compliant') }}</span>
+              </div>
               <Toggle
                 :model-value="form.rejectDatacenter"
                 :label="tr('拒绝机房 IP')"
@@ -1060,7 +1078,10 @@ async function saveRule() {
               />
             </div>
             <div class="eg-toggle-row">
-              <span class="eg-toggle-label">{{ tr('启动或切换节点前验放行') }}</span>
+              <div class="eg-toggle-copy">
+                <span class="eg-toggle-label">{{ tr('启动或切换节点前验放行') }}</span>
+                <span class="eg-toggle-desc">{{ hintText('首次连接或切节点通过校验前先阻断受保护流量', 'Block protected traffic until startup or node-switch verification passes') }}</span>
+              </div>
               <Toggle
                 :model-value="form.preCheckGate"
                 :label="tr('启动或切换节点前验放行')"
@@ -1069,7 +1090,10 @@ async function saveRule() {
               />
             </div>
             <div class="eg-toggle-row">
-              <span class="eg-toggle-label">{{ tr('切换节点后自动复检') }}</span>
+              <div class="eg-toggle-copy">
+                <span class="eg-toggle-label">{{ tr('切换节点后自动复检') }}</span>
+                <span class="eg-toggle-desc">{{ hintText('目标策略组手动或自动切节点后立即执行一次巡检', 'Run a check immediately after the target group switches nodes') }}</span>
+              </div>
               <Toggle
                 :model-value="form.checkOnNodeChange"
                 :label="tr('切换节点后自动复检')"
@@ -1078,7 +1102,10 @@ async function saveRule() {
               />
             </div>
             <div v-if="form.action === 'auto_failover'" class="eg-toggle-row">
-              <span class="eg-toggle-label">{{ tr('无合规备选节点时自动熔断') }}</span>
+              <div class="eg-toggle-copy">
+                <span class="eg-toggle-label">{{ tr('无合规备选节点时自动熔断') }}</span>
+                <span class="eg-toggle-desc">{{ hintText('所有备用节点均不合规时自动触发熔断以防泄漏', 'Trip the circuit breaker if no fallback node passes checks') }}</span>
+              </div>
               <Toggle
                 :model-value="form.circuitBreakOnFailoverExhausted"
                 :label="tr('无合规备选节点时自动熔断')"
@@ -1125,6 +1152,7 @@ async function saveRule() {
 }
 
 .eg-rule-row {
+  position: relative;
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -1132,6 +1160,10 @@ async function saveRule() {
   padding: 12px 16px;
   border-top: 1px solid var(--separator);
   min-width: 0;
+}
+
+.eg-rule-row:has(.menu) {
+  z-index: 20;
 }
 
 .eg-panel.compact .eg-rule-row {
@@ -1177,7 +1209,7 @@ async function saveRule() {
   color: var(--text);
 }
 
-.eg-rule-row.disabled {
+.eg-rule-row.disabled .eg-rule-main {
   opacity: 0.56;
 }
 
@@ -1241,6 +1273,12 @@ async function saveRule() {
   flex-direction: column;
   gap: 6px;
   font-size: 12.5px;
+  color: var(--text-2);
+}
+
+.eg-field-hint {
+  font-size: 11.5px;
+  line-height: 1.45;
   color: var(--text-2);
 }
 
@@ -1310,9 +1348,22 @@ async function saveRule() {
   border-top: 0;
 }
 
+.eg-toggle-copy {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  min-width: 0;
+}
+
 .eg-toggle-label {
   font-size: 13px;
   color: var(--text);
+}
+
+.eg-toggle-desc {
+  font-size: 12px;
+  line-height: 1.45;
+  color: var(--text-2);
 }
 
 .eg-disclosure {
