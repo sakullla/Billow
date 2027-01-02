@@ -14,8 +14,31 @@ import {
 } from '../lib/types'
 import Icon from './Icon.vue'
 import ListRow from './ListRow.vue'
+import Menu, { type MenuItem } from './Menu.vue'
 import Modal from './Modal.vue'
+import Segmented from './Segmented.vue'
+import SelectField, { type SelectOption } from './SelectField.vue'
 import Toggle from './Toggle.vue'
+
+type RulePresetId = 'ai_guard' | 'pinned_region' | 'custom'
+
+const QUICK_COUNTRIES = [
+  { code: 'JP', name: () => tr('日本') },
+  { code: 'US', name: () => tr('美国') },
+  { code: 'SG', name: () => tr('新加坡') },
+  { code: 'TW', name: () => tr('台湾') },
+  { code: 'HK', name: () => tr('香港') },
+  { code: 'KR', name: () => tr('韩国') },
+  { code: 'GB', name: () => tr('英国') },
+  { code: 'DE', name: () => tr('德国') },
+] as const
+const QUICK_COUNTRY_CODES = new Set<string>(QUICK_COUNTRIES.map((item) => item.code))
+
+const AI_SERVICE_LABELS: Record<AiServiceId, string> = {
+  chatgpt: 'ChatGPT',
+  claude: 'Claude',
+  gemini: 'Gemini',
+}
 
 const props = withDefaults(defineProps<{ compact?: boolean }>(), { compact: false })
 const store = useStore()
@@ -48,6 +71,8 @@ const runtimeByRule = computed(() => {
 const globalPaused = computed(() =>
   Boolean(status.value.globalPausedUntilMs && status.value.globalPausedUntilMs > Date.now()),
 )
+
+const openRuleMenuId = ref<string | null>(null)
 
 onMounted(() => {
   void store.refreshExitGuard()
@@ -84,6 +109,81 @@ async function deleteRule(ruleId: string) {
   const draft = cloneConfig()
   draft.rules = draft.rules.filter((r) => r.id !== ruleId)
   await store.setExitGuardConfig(draft)
+}
+
+function toggleRuleMenu(ruleId: string) {
+  openRuleMenuId.value = openRuleMenuId.value === ruleId ? null : ruleId
+}
+
+function ruleMenuItems(rule: ExitGuardRule): MenuItem[] {
+  const runtime = runtimeByRule.value.get(rule.id)
+  const items: MenuItem[] = []
+  if (config.value.enabled && rule.enabled) {
+    items.push({
+      id: 'check',
+      label: tr('立即巡检'),
+      icon: 'refresh',
+      disabled: busy.value,
+      testId: `exit-guard-rule-check-${rule.id}`,
+    })
+    if (runtime?.lastObservation?.ip) {
+      items.push({
+        id: 'adopt',
+        label: tr('采纳基线'),
+        icon: 'check',
+        disabled: busy.value,
+        testId: `exit-guard-rule-adopt-${rule.id}`,
+      })
+    }
+    const paused = runtime?.phase === 'paused'
+    items.push({
+      id: 'pause',
+      label: paused ? tr('恢复') : tr('暂停 30 分钟'),
+      icon: paused ? 'play' : 'pause',
+      disabled: busy.value,
+      testId: `exit-guard-rule-pause-${rule.id}`,
+    })
+  }
+  items.push({
+    id: 'edit',
+    label: tr('编辑'),
+    icon: 'edit',
+    divider: items.length > 0,
+    disabled: busy.value,
+    testId: `exit-guard-rule-edit-${rule.id}`,
+  })
+  items.push({
+    id: 'delete',
+    label: tr('删除'),
+    icon: 'trash',
+    danger: true,
+    disabled: busy.value,
+    testId: `exit-guard-rule-delete-${rule.id}`,
+  })
+  return items
+}
+
+function onRuleMenuSelect(rule: ExitGuardRule, item: MenuItem) {
+  openRuleMenuId.value = null
+  const runtime = runtimeByRule.value.get(rule.id)
+  switch (item.id) {
+    case 'check':
+      void store.exitGuardCheckNow(rule.id)
+      break
+    case 'adopt':
+      void store.exitGuardAdoptBaseline(rule.id)
+      break
+    case 'pause':
+      if (runtime?.phase === 'paused') void store.exitGuardResume(rule.id)
+      else void store.exitGuardPause(rule.id)
+      break
+    case 'edit':
+      openEdit(rule)
+      break
+    case 'delete':
+      void deleteRule(rule.id)
+      break
+  }
 }
 
 function phaseLabel(phase?: RuleGuardPhase): string {
@@ -134,6 +234,10 @@ function driftLabel(mode: DriftLockMode): string {
   return tr('关闭')
 }
 
+function formatAiServices(list: readonly AiServiceId[]): string {
+  return list.map((id) => AI_SERVICE_LABELS[id] ?? id).join(', ')
+}
+
 function scopeSummary(rule: ExitGuardRule): string {
   if (rule.scope.kind === 'app_rule') {
     const ruleId = rule.scope.rule_id
@@ -173,29 +277,13 @@ function inferGroupForInbound(inboundName: string): string {
   return ''
 }
 
-function onScopeKindChange() {
-  if (form.scopeKind === 'group') {
-    if (!form.scopeGroup.trim()) form.scopeGroup = groupNames.value[0] ?? ''
-  } else if (form.scopeKind === 'app_rule') {
-    form.scopeGroup = inferGroupForAppRule(form.scopeRuleId)
-  } else {
-    form.scopeGroup = inferGroupForInbound(form.scopeInboundName)
-  }
-}
-
-function onScopeRuleChange() {
-  form.scopeGroup = inferGroupForAppRule(form.scopeRuleId)
-}
-
-function onScopeInboundChange() {
-  form.scopeGroup = inferGroupForInbound(form.scopeInboundName)
-}
-
 // ── Rule editor modal ──
 const editorOpen = ref(false)
 const editorAdvancedOpen = ref(false)
 const editingId = ref<string | null>(null)
 const editorError = ref<string | null>(null)
+const selectedPreset = ref<RulePresetId>('custom')
+
 const form = reactive({
   id: '',
   name: '',
@@ -204,7 +292,8 @@ const form = reactive({
   scopeGroup: '',
   scopeRuleId: '',
   scopeInboundName: '',
-  countriesText: '',
+  selectedCountries: [] as string[],
+  extraCountriesText: '',
   aiChatgpt: false,
   aiClaude: false,
   aiGemini: false,
@@ -220,9 +309,182 @@ const form = reactive({
   checkOnNodeChange: true,
 })
 
+const presetOptions = computed(() => [
+  { id: 'ai_guard' as const, label: tr('AI 账号稳定守护') },
+  { id: 'pinned_region' as const, label: tr('固定地区出口') },
+  { id: 'custom' as const, label: tr('自定义规则') },
+])
+
+const actionOptions = computed(() => [
+  { id: 'alert_only' as const, label: tr('仅告警') },
+  { id: 'auto_failover' as const, label: tr('自动切备') },
+  { id: 'circuit_break' as const, label: tr('熔断阻断') },
+])
+
+const scopeKindOptions = computed(() => [
+  { id: 'group' as const, label: tr('策略组') },
+  { id: 'app_rule' as const, label: tr('应用规则') },
+  { id: 'inbound' as const, label: tr('自定义入口') },
+])
+
+const groupSelectOptions = computed<SelectOption[]>(() => {
+  const list: SelectOption[] = groupNames.value.map((g) => ({ value: g, label: g }))
+  const current = form.scopeGroup.trim()
+  if (current && !groupNames.value.includes(current)) {
+    list.unshift({ value: current, label: current })
+  }
+  return list
+})
+
+const linkedGroupSelectOptions = computed<SelectOption[]>(() => [
+  { value: '', label: tr('未选择') },
+  ...groupSelectOptions.value,
+])
+
+const appRuleSelectOptions = computed<SelectOption[]>(() => {
+  const list: SelectOption[] = [
+    { value: '', label: tr('请选择应用规则') },
+    ...appRuleOptions.value.map((item) => ({ value: item.id, label: item.name })),
+  ]
+  const current = form.scopeRuleId.trim()
+  if (current && !appRuleOptions.value.some((item) => item.id === current)) {
+    list.push({ value: current, label: current })
+  }
+  return list
+})
+
+const inboundSelectOptions = computed<SelectOption[]>(() => {
+  const list: SelectOption[] = inboundNames.value.map((name) => ({ value: name, label: name }))
+  const current = form.scopeInboundName.trim()
+  if (current && !inboundNames.value.includes(current)) {
+    list.unshift({ value: current, label: current })
+  }
+  return list
+})
+
+const fallbackGroupSelectOptions = computed<SelectOption[]>(() => {
+  const list: SelectOption[] = [
+    { value: '', label: tr('留空则使用当前组候选') },
+    ...groupNames.value.map((g) => ({ value: g, label: g })),
+  ]
+  const current = form.fallbackGroup.trim()
+  if (current && !groupNames.value.includes(current)) {
+    list.push({ value: current, label: current })
+  }
+  return list
+})
+
+const maxRiskOptions = computed<SelectOption[]>(() => [
+  { value: '', label: tr('不限制') },
+  { value: 'low', label: tr('低风险') },
+  { value: 'medium', label: tr('中风险') },
+  { value: 'high', label: tr('高风险') },
+])
+
+const driftLockOptions = computed<SelectOption[]>(() => [
+  { value: 'off', label: tr('关闭') },
+  { value: 'country', label: tr('锁定国家') },
+  { value: 'exact_ip', label: tr('锁定精确 IP') },
+])
+
+function onScopeKindChange(next: 'group' | 'app_rule' | 'inbound') {
+  form.scopeKind = next
+  if (next === 'group') {
+    if (!form.scopeGroup.trim()) form.scopeGroup = groupNames.value[0] ?? ''
+  } else if (next === 'app_rule') {
+    if (!form.scopeRuleId && appRuleOptions.value.length) {
+      form.scopeRuleId = appRuleOptions.value[0]!.id
+    }
+    form.scopeGroup = inferGroupForAppRule(form.scopeRuleId)
+  } else {
+    if (!form.scopeInboundName && inboundNames.value.length) {
+      form.scopeInboundName = inboundNames.value[0]!
+    }
+    form.scopeGroup = inferGroupForInbound(form.scopeInboundName)
+  }
+}
+
+function onScopeRuleChange(val: string | number) {
+  form.scopeRuleId = String(val)
+  form.scopeGroup = inferGroupForAppRule(form.scopeRuleId)
+}
+
+function onScopeInboundChange(val: string | number) {
+  form.scopeInboundName = String(val)
+  form.scopeGroup = inferGroupForInbound(form.scopeInboundName)
+}
+
+function toggleQuickCountry(code: string) {
+  const idx = form.selectedCountries.indexOf(code)
+  if (idx >= 0) {
+    form.selectedCountries.splice(idx, 1)
+  } else {
+    form.selectedCountries.push(code)
+  }
+}
+
+function applyPreset(preset: RulePresetId) {
+  selectedPreset.value = preset
+  const presetNames = new Set([
+    '',
+    tr('AI 账号稳定守护'),
+    tr('固定地区出口'),
+    tr('自定义规则'),
+  ])
+  const shouldOverwriteName = presetNames.has(form.name.trim())
+
+  if (preset === 'ai_guard') {
+    if (shouldOverwriteName) form.name = tr('AI 账号稳定守护')
+    form.action = 'auto_failover'
+    form.selectedCountries = ['JP', 'US', 'SG']
+    form.extraCountriesText = ''
+    form.aiChatgpt = true
+    form.aiClaude = true
+    form.aiGemini = false
+    form.maxRisk = 'medium'
+    form.rejectDatacenter = true
+    form.driftLock = 'country'
+    form.preCheckGate = false
+    form.checkOnNodeChange = true
+    form.circuitBreakOnFailoverExhausted = true
+    editorAdvancedOpen.value = false
+  } else if (preset === 'pinned_region') {
+    if (shouldOverwriteName) form.name = tr('固定地区出口')
+    form.action = 'alert_only'
+    form.selectedCountries = ['JP']
+    form.extraCountriesText = ''
+    form.aiChatgpt = false
+    form.aiClaude = false
+    form.aiGemini = false
+    form.maxRisk = ''
+    form.rejectDatacenter = false
+    form.driftLock = 'country'
+    form.preCheckGate = false
+    form.checkOnNodeChange = true
+    form.circuitBreakOnFailoverExhausted = true
+    editorAdvancedOpen.value = false
+  } else {
+    if (shouldOverwriteName) form.name = ''
+    form.action = 'alert_only'
+    form.selectedCountries = []
+    form.extraCountriesText = ''
+    form.aiChatgpt = false
+    form.aiClaude = false
+    form.aiGemini = false
+    form.maxRisk = ''
+    form.rejectDatacenter = false
+    form.driftLock = 'off'
+    form.preCheckGate = false
+    form.checkOnNodeChange = true
+    form.circuitBreakOnFailoverExhausted = true
+    editorAdvancedOpen.value = false
+  }
+}
+
 function openCreate() {
   editingId.value = null
   editorError.value = null
+  selectedPreset.value = 'custom'
   const fresh = defaultExitGuardRule({
     scope: { kind: 'group', group: groupNames.value[0] ?? '' },
   })
@@ -233,6 +495,7 @@ function openCreate() {
 function openEdit(rule: ExitGuardRule) {
   editingId.value = rule.id
   editorError.value = null
+  selectedPreset.value = 'custom'
   loadForm(rule)
   editorOpen.value = true
 }
@@ -253,7 +516,19 @@ function loadForm(rule: ExitGuardRule) {
       : rule.scope.kind === 'app_rule'
         ? (rule.scope.inbound_name ?? '')
         : ''
-  form.countriesText = rule.allowedCountries.join(', ')
+  const quick: string[] = []
+  const extra: string[] = []
+  for (const raw of rule.allowedCountries) {
+    const code = raw.trim().toUpperCase()
+    if (!code) continue
+    if (QUICK_COUNTRY_CODES.has(code)) {
+      if (!quick.includes(code)) quick.push(code)
+    } else if (!extra.includes(code)) {
+      extra.push(code)
+    }
+  }
+  form.selectedCountries = quick
+  form.extraCountriesText = extra.join(', ')
   form.aiChatgpt = rule.requiredAiServices.includes('chatgpt')
   form.aiClaude = rule.requiredAiServices.includes('claude')
   form.aiGemini = rule.requiredAiServices.includes('gemini')
@@ -315,10 +590,11 @@ async function saveRule() {
   if (form.aiClaude) requiredAiServices.push('claude')
   if (form.aiGemini) requiredAiServices.push('gemini')
 
-  const allowedCountries = form.countriesText
+  const extraCountries = form.extraCountriesText
     .split(/[\s,，;；]+/)
     .map((s) => s.trim().toUpperCase())
     .filter((s) => /^[A-Z]{2}$/.test(s))
+  const allowedCountries = Array.from(new Set([...form.selectedCountries, ...extraCountries]))
 
   const fallbackNodes = form.fallbackNodesText
     .split(/[\n,，;；]+/)
@@ -393,7 +669,7 @@ async function saveRule() {
           <div class="eg-inline-actions">
             <button
               type="button"
-              class="btn ghost small"
+              class="btn ghost sm"
               :disabled="busy"
               data-testid="exit-guard-test-notif"
               @click="store.testDesktopNotification()"
@@ -422,7 +698,7 @@ async function saveRule() {
             <button
               v-if="config.enabled && config.rules.length"
               type="button"
-              class="btn ghost small"
+              class="btn ghost sm"
               :disabled="busy"
               data-testid="exit-guard-check-now"
               @click="store.exitGuardCheckNow()"
@@ -432,7 +708,7 @@ async function saveRule() {
             <button
               v-if="config.enabled && config.rules.length"
               type="button"
-              class="btn ghost small"
+              class="btn ghost sm"
               :disabled="busy"
               data-testid="exit-guard-pause-all"
               @click="globalPaused ? store.exitGuardResume() : store.exitGuardPause()"
@@ -441,7 +717,7 @@ async function saveRule() {
             </button>
             <button
               type="button"
-              class="btn small"
+              class="btn sm"
               :disabled="busy"
               data-testid="exit-guard-add-rule"
               @click="openCreate"
@@ -457,20 +733,31 @@ async function saveRule() {
         <span>{{ tr('当前为 Mihomo 内核：熔断阻断仅 Billow Rust 版支持，将降级为告警或自动切备。') }}</span>
       </div>
 
-      <div v-for="rule in config.rules" :key="rule.id" class="eg-rule-row" :class="{ disabled: !rule.enabled }" :data-testid="`exit-guard-rule-${rule.id}`">
+      <div
+        v-for="rule in config.rules"
+        :key="rule.id"
+        class="eg-rule-row"
+        :class="{ disabled: !rule.enabled }"
+        :data-testid="`exit-guard-rule-${rule.id}`"
+      >
         <div class="eg-rule-main min0">
           <div class="eg-rule-head">
+            <span
+              class="eg-status-dot"
+              :class="phaseTone(runtimeByRule.get(rule.id)?.phase)"
+              aria-hidden="true"
+            />
             <span class="eg-rule-name">{{ rule.name || rule.id }}</span>
             <span class="eg-status" :class="phaseTone(runtimeByRule.get(rule.id)?.phase)">
               {{ phaseLabel(runtimeByRule.get(rule.id)?.phase) }}
             </span>
-            <span class="eg-rule-action-label">{{ actionLabel(rule.action) }}</span>
+            <span class="eg-rule-action-label">· {{ actionLabel(rule.action) }}</span>
             <span v-if="rule.driftLock !== 'off'" class="eg-rule-action-label">· {{ driftLabel(rule.driftLock) }}</span>
           </div>
           <div class="eg-rule-meta">
             <span>{{ scopeSummary(rule) }}</span>
             <span v-if="rule.allowedCountries.length"> · {{ rule.allowedCountries.join('/') }}</span>
-            <span v-if="rule.requiredAiServices.length"> · {{ rule.requiredAiServices.join(', ') }}</span>
+            <span v-if="rule.requiredAiServices.length"> · {{ formatAiServices(rule.requiredAiServices) }}</span>
             <span v-if="rule.baseline?.ip" class="mono"> · {{ rule.baseline.countryCode ? `${rule.baseline.countryCode} ${rule.baseline.ip}` : rule.baseline.ip }}</span>
           </div>
           <div v-if="runtimeByRule.get(rule.id)?.lastObservation?.ip" class="eg-rule-obs mono">
@@ -483,52 +770,35 @@ async function saveRule() {
         </div>
 
         <div class="eg-rule-actions">
-          <button
-            v-if="config.enabled && rule.enabled && runtimeByRule.get(rule.id)?.lastObservation?.ip"
-            type="button"
-            class="btn ghost small"
-            :disabled="busy"
-            @click="store.exitGuardAdoptBaseline(rule.id)"
-          >
-            {{ tr('采纳基线') }}
-          </button>
-          <button
-            v-if="config.enabled && rule.enabled"
-            type="button"
-            class="btn ghost small"
-            :disabled="busy"
-            @click="runtimeByRule.get(rule.id)?.phase === 'paused'
-              ? store.exitGuardResume(rule.id)
-              : store.exitGuardPause(rule.id)"
-          >
-            {{ runtimeByRule.get(rule.id)?.phase === 'paused' ? tr('恢复') : tr('暂停') }}
-          </button>
-          <button
-            type="button"
-            class="icon-btn sm"
-            :disabled="busy"
-            :title="tr('编辑')"
-            :aria-label="tr('编辑')"
-            @click="openEdit(rule)"
-          >
-            <Icon name="edit" :size="14" />
-          </button>
-          <button
-            type="button"
-            class="icon-btn sm danger-text"
-            :disabled="busy"
-            :title="tr('删除')"
-            :aria-label="tr('删除')"
-            @click="deleteRule(rule.id)"
-          >
-            <Icon name="trash" :size="14" />
-          </button>
           <Toggle
             :model-value="rule.enabled"
             :disabled="busy"
             :label="rule.name || rule.id"
+            :data-testid="`exit-guard-rule-toggle-${rule.id}`"
             @update:model-value="(val) => toggleRuleEnabled(rule.id, val)"
           />
+          <div class="menu-anchor">
+            <button
+              type="button"
+              class="icon-btn sm"
+              :disabled="busy"
+              :title="tr('更多操作')"
+              :aria-label="tr('更多操作')"
+              aria-haspopup="menu"
+              :aria-expanded="openRuleMenuId === rule.id"
+              :data-testid="`exit-guard-rule-more-${rule.id}`"
+              @click="toggleRuleMenu(rule.id)"
+            >
+              <Icon name="more" :size="15" />
+            </button>
+            <Menu
+              :open="openRuleMenuId === rule.id"
+              :items="ruleMenuItems(rule)"
+              :label="rule.name || rule.id"
+              @select="(item) => onRuleMenuSelect(rule, item)"
+              @close="openRuleMenuId = null"
+            />
+          </div>
         </div>
       </div>
     </template>
@@ -545,92 +815,193 @@ async function saveRule() {
       <div class="eg-form">
         <p v-if="editorError" class="eg-error" role="alert">{{ editorError }}</p>
 
+        <div v-if="!editingId" class="eg-preset-bar">
+          <Segmented
+            :model-value="selectedPreset"
+            :options="presetOptions"
+            :label="tr('新增出口风控规则')"
+            block
+            data-testid="exit-guard-preset"
+            @update:model-value="applyPreset"
+          />
+        </div>
+
         <div class="eg-field-grid">
           <label class="eg-field">
             <span>{{ tr('规则名称') }}</span>
             <input v-model="form.name" class="input" type="text" :placeholder="tr('例如：AI 开发出口守护')" />
           </label>
-          <label class="eg-field">
+          <div class="eg-field">
             <span>{{ tr('违规处置动作') }}</span>
-            <select v-model="form.action" class="input">
-              <option value="alert_only">{{ tr('仅告警') }}</option>
-              <option value="circuit_break">{{ tr('熔断阻断') }}</option>
-              <option value="auto_failover">{{ tr('自动切备') }}</option>
-            </select>
-          </label>
+            <Segmented
+              v-model="form.action"
+              :options="actionOptions"
+              :label="tr('违规处置动作')"
+              block
+              data-testid="exit-guard-action"
+            />
+          </div>
         </div>
-
-        <datalist id="eg-group-list">
-          <option v-for="g in groupNames" :key="g" :value="g" />
-        </datalist>
 
         <div class="eg-field-grid">
-          <label class="eg-field">
+          <div class="eg-field">
             <span>{{ tr('保护对象') }}</span>
-            <select v-model="form.scopeKind" class="input" data-testid="exit-guard-scope-kind" @change="onScopeKindChange">
-              <option value="group">{{ tr('策略组') }}</option>
-              <option value="app_rule">{{ tr('应用规则') }}</option>
-              <option value="inbound">{{ tr('自定义入口') }}</option>
-            </select>
-          </label>
-          <label v-if="form.scopeKind === 'group'" class="eg-field">
+            <Segmented
+              :model-value="form.scopeKind"
+              :options="scopeKindOptions"
+              :label="tr('保护对象')"
+              block
+              data-testid="exit-guard-scope-kind"
+              @update:model-value="onScopeKindChange"
+            />
+          </div>
+
+          <div v-if="form.scopeKind === 'group'" class="eg-field">
             <span>{{ tr('目标策略组') }}</span>
-            <input v-model="form.scopeGroup" class="input" list="eg-group-list" :placeholder="tr('输入或选择策略组')" />
-          </label>
-          <label v-else-if="form.scopeKind === 'app_rule'" class="eg-field">
-            <span>{{ tr('目标应用规则') }}</span>
-            <select v-model="form.scopeRuleId" class="input" data-testid="exit-guard-scope-rule" @change="onScopeRuleChange">
-              <option value="">{{ tr('请选择应用规则') }}</option>
-              <option v-for="item in appRuleOptions" :key="item.id" :value="item.id">{{ item.name }}</option>
-            </select>
-          </label>
-          <label v-else class="eg-field">
-            <span>{{ tr('目标本地入口') }}</span>
+            <SelectField
+              v-if="groupSelectOptions.length"
+              :model-value="form.scopeGroup"
+              :options="groupSelectOptions"
+              :label="tr('目标策略组')"
+              :sheet="props.compact"
+              data-testid="exit-guard-scope-group"
+              @update:model-value="(val) => { form.scopeGroup = String(val) }"
+            />
             <input
+              v-else
+              v-model="form.scopeGroup"
+              class="input"
+              :placeholder="tr('输入或选择策略组')"
+              data-testid="exit-guard-scope-group"
+            />
+          </div>
+
+          <div v-else-if="form.scopeKind === 'app_rule'" class="eg-field">
+            <span>{{ tr('目标应用规则') }}</span>
+            <SelectField
+              :model-value="form.scopeRuleId"
+              :options="appRuleSelectOptions"
+              :label="tr('目标应用规则')"
+              :sheet="props.compact"
+              data-testid="exit-guard-scope-rule"
+              @update:model-value="onScopeRuleChange"
+            />
+          </div>
+
+          <div v-else class="eg-field">
+            <span>{{ tr('目标本地入口') }}</span>
+            <SelectField
+              v-if="inboundSelectOptions.length"
+              :model-value="form.scopeInboundName"
+              :options="inboundSelectOptions"
+              :label="tr('目标本地入口')"
+              :sheet="props.compact"
+              data-testid="exit-guard-scope-inbound"
+              @update:model-value="onScopeInboundChange"
+            />
+            <input
+              v-else
               v-model="form.scopeInboundName"
               class="input"
-              list="eg-inbound-list"
               data-testid="exit-guard-scope-inbound"
               :placeholder="tr('输入或选择入口名称')"
-              @change="onScopeInboundChange"
+              @change="onScopeInboundChange(form.scopeInboundName)"
             />
-            <datalist id="eg-inbound-list">
-              <option v-for="name in inboundNames" :key="name" :value="name" />
-            </datalist>
-          </label>
+          </div>
         </div>
 
-        <label v-if="form.scopeKind !== 'group'" class="eg-field" data-testid="exit-guard-scope-group-field">
+        <div v-if="form.scopeKind !== 'group'" class="eg-field" data-testid="exit-guard-scope-group-field">
           <span>{{ tr('关联策略组') }}</span>
+          <SelectField
+            v-if="linkedGroupSelectOptions.length > 1"
+            :model-value="form.scopeGroup"
+            :options="linkedGroupSelectOptions"
+            :label="tr('关联策略组')"
+            :sheet="props.compact"
+            data-testid="exit-guard-scope-group-input"
+            @update:model-value="(val) => { form.scopeGroup = String(val) }"
+          />
           <input
+            v-else
             v-model="form.scopeGroup"
             class="input"
-            list="eg-group-list"
             data-testid="exit-guard-scope-group-input"
             :placeholder="tr('自动匹配所选规则/入口绑定的策略组，也可手动指定')"
           />
-        </label>
+        </div>
 
-        <div class="eg-field-grid">
-          <label class="eg-field">
-            <span>{{ tr('允许国家/地区（ISO 代码）') }}</span>
-            <input v-model="form.countriesText" class="input" type="text" placeholder="JP, US, SG" />
-          </label>
-          <div class="eg-field">
-            <span>{{ tr('必需可用的 AI 服务') }}</span>
-            <div class="eg-checks">
-              <label class="eg-check"><input v-model="form.aiChatgpt" type="checkbox" /> ChatGPT</label>
-              <label class="eg-check"><input v-model="form.aiClaude" type="checkbox" /> Claude</label>
-              <label class="eg-check"><input v-model="form.aiGemini" type="checkbox" /> Gemini</label>
+        <div class="eg-field">
+          <span>{{ tr('常用地区快捷选择') }}</span>
+          <div class="eg-country-grid" role="group" :aria-label="tr('常用地区快捷选择')">
+            <button
+              v-for="item in QUICK_COUNTRIES"
+              :key="item.code"
+              type="button"
+              class="eg-country-btn"
+              :class="{ active: form.selectedCountries.includes(item.code) }"
+              :aria-pressed="form.selectedCountries.includes(item.code)"
+              :data-testid="`exit-guard-country-${item.code}`"
+              @click="toggleQuickCountry(item.code)"
+            >
+              <span>{{ item.name() }}</span>
+              <span class="eg-country-code mono">{{ item.code }}</span>
+            </button>
+          </div>
+          <input
+            v-model="form.extraCountriesText"
+            class="input"
+            type="text"
+            :placeholder="tr('自由补充其他地区代码')"
+            :aria-label="tr('自由补充其他地区代码')"
+            data-testid="exit-guard-countries-extra"
+          />
+        </div>
+
+        <div class="eg-field">
+          <span>{{ tr('必需可用的 AI 服务') }}</span>
+          <div class="eg-toggle-list">
+            <div class="eg-toggle-row">
+              <span class="eg-toggle-label">ChatGPT</span>
+              <Toggle
+                :model-value="form.aiChatgpt"
+                label="ChatGPT"
+                data-testid="exit-guard-ai-chatgpt"
+                @update:model-value="(val) => { form.aiChatgpt = val }"
+              />
+            </div>
+            <div class="eg-toggle-row">
+              <span class="eg-toggle-label">Claude</span>
+              <Toggle
+                :model-value="form.aiClaude"
+                label="Claude"
+                data-testid="exit-guard-ai-claude"
+                @update:model-value="(val) => { form.aiClaude = val }"
+              />
+            </div>
+            <div class="eg-toggle-row">
+              <span class="eg-toggle-label">Gemini</span>
+              <Toggle
+                :model-value="form.aiGemini"
+                label="Gemini"
+                data-testid="exit-guard-ai-gemini"
+                @update:model-value="(val) => { form.aiGemini = val }"
+              />
             </div>
           </div>
         </div>
 
         <div v-if="form.action === 'auto_failover'" class="eg-field-grid">
-          <label class="eg-field">
+          <div class="eg-field">
             <span>{{ tr('备用策略组（可选）') }}</span>
-            <input v-model="form.fallbackGroup" class="input" list="eg-group-list" :placeholder="tr('留空则使用当前组候选')" />
-          </label>
+            <SelectField
+              :model-value="form.fallbackGroup"
+              :options="fallbackGroupSelectOptions"
+              :label="tr('备用策略组（可选）')"
+              :sheet="props.compact"
+              data-testid="exit-guard-fallback-group"
+              @update:model-value="(val) => { form.fallbackGroup = String(val) }"
+            />
+          </div>
           <label class="eg-field">
             <span>{{ tr('备用节点（逗号分隔）') }}</span>
             <input v-model="form.fallbackNodesText" class="input" :placeholder="tr('节点 A, 节点 B')" />
@@ -641,6 +1012,7 @@ async function saveRule() {
           type="button"
           class="eg-disclosure"
           :aria-expanded="editorAdvancedOpen"
+          data-testid="exit-guard-advanced-toggle"
           @click="editorAdvancedOpen = !editorAdvancedOpen"
         >
           <span>{{ tr('高级检测项（周期、风险阈值、漂移锁定）') }}</span>
@@ -653,33 +1025,67 @@ async function saveRule() {
               <span>{{ tr('巡检周期（秒）') }}</span>
               <input v-model.number="form.intervalSecs" class="input" type="number" min="30" max="3600" />
             </label>
-            <label class="eg-field">
+            <div class="eg-field">
               <span>{{ tr('最大 IP 风险阈值') }}</span>
-              <select v-model="form.maxRisk" class="input">
-                <option value="">{{ tr('不限制') }}</option>
-                <option value="low">{{ tr('低风险') }}</option>
-                <option value="medium">{{ tr('中风险') }}</option>
-                <option value="high">{{ tr('高风险') }}</option>
-              </select>
-            </label>
-            <label class="eg-field">
+              <SelectField
+                :model-value="form.maxRisk"
+                :options="maxRiskOptions"
+                :label="tr('最大 IP 风险阈值')"
+                :sheet="props.compact"
+                data-testid="exit-guard-max-risk"
+                @update:model-value="(val) => { form.maxRisk = String(val) as '' | IpRiskLevel }"
+              />
+            </div>
+            <div class="eg-field">
               <span>{{ tr('出口漂移锁定') }}</span>
-              <select v-model="form.driftLock" class="input">
-                <option value="off">{{ tr('关闭') }}</option>
-                <option value="country">{{ tr('锁定国家') }}</option>
-                <option value="exact_ip">{{ tr('锁定精确 IP') }}</option>
-              </select>
-            </label>
+              <SelectField
+                :model-value="form.driftLock"
+                :options="driftLockOptions"
+                :label="tr('出口漂移锁定')"
+                :sheet="props.compact"
+                data-testid="exit-guard-drift-lock"
+                @update:model-value="(val) => { form.driftLock = String(val) as DriftLockMode }"
+              />
+            </div>
           </div>
 
-          <div class="eg-toggles">
-            <label class="eg-check"><input v-model="form.rejectDatacenter" type="checkbox" /> {{ tr('拒绝机房 IP') }}</label>
-            <label class="eg-check"><input v-model="form.preCheckGate" type="checkbox" /> {{ tr('启动或切换节点前验放行') }}</label>
-            <label class="eg-check"><input v-model="form.checkOnNodeChange" type="checkbox" /> {{ tr('切换节点后自动复检') }}</label>
-            <label v-if="form.action === 'auto_failover'" class="eg-check">
-              <input v-model="form.circuitBreakOnFailoverExhausted" type="checkbox" />
-              {{ tr('无合规备选节点时自动熔断') }}
-            </label>
+          <div class="eg-toggle-list">
+            <div class="eg-toggle-row">
+              <span class="eg-toggle-label">{{ tr('拒绝机房 IP') }}</span>
+              <Toggle
+                :model-value="form.rejectDatacenter"
+                :label="tr('拒绝机房 IP')"
+                data-testid="exit-guard-reject-dc"
+                @update:model-value="(val) => { form.rejectDatacenter = val }"
+              />
+            </div>
+            <div class="eg-toggle-row">
+              <span class="eg-toggle-label">{{ tr('启动或切换节点前验放行') }}</span>
+              <Toggle
+                :model-value="form.preCheckGate"
+                :label="tr('启动或切换节点前验放行')"
+                data-testid="exit-guard-precheck"
+                @update:model-value="(val) => { form.preCheckGate = val }"
+              />
+            </div>
+            <div class="eg-toggle-row">
+              <span class="eg-toggle-label">{{ tr('切换节点后自动复检') }}</span>
+              <Toggle
+                :model-value="form.checkOnNodeChange"
+                :label="tr('切换节点后自动复检')"
+                data-testid="exit-guard-recheck"
+                @update:model-value="(val) => { form.checkOnNodeChange = val }"
+              />
+            </div>
+            <div v-if="form.action === 'auto_failover'" class="eg-toggle-row">
+              <span class="eg-toggle-label">{{ tr('无合规备选节点时自动熔断') }}</span>
+              <Toggle
+                :model-value="form.circuitBreakOnFailoverExhausted"
+                :label="tr('无合规备选节点时自动熔断')"
+                data-testid="exit-guard-cb-exhausted"
+                @update:model-value="(val) => { form.circuitBreakOnFailoverExhausted = val }"
+              />
+            </div>
           </div>
         </template>
       </div>
@@ -729,8 +1135,7 @@ async function saveRule() {
 }
 
 .eg-panel.compact .eg-rule-row {
-  flex-direction: column;
-  align-items: stretch;
+  align-items: flex-start;
 }
 
 .eg-rule-main {
@@ -744,6 +1149,26 @@ async function saveRule() {
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
+}
+
+.eg-status-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--text-3);
+}
+
+.eg-status-dot.ok {
+  background: var(--good);
+}
+
+.eg-status-dot.warn {
+  background: var(--fair);
+}
+
+.eg-status-dot.bad {
+  background: var(--poor);
 }
 
 .eg-rule-name {
@@ -779,6 +1204,117 @@ async function saveRule() {
   color: var(--text-2);
 }
 
+.eg-rule-meta,
+.eg-rule-obs {
+  font-size: 12px;
+  color: var(--text-2);
+  word-break: break-word;
+}
+
+.eg-rule-actions {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 8px;
+  flex: none;
+}
+
+.eg-form {
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+
+.eg-preset-bar {
+  display: flex;
+  flex-direction: column;
+}
+
+.eg-field-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 12px;
+}
+
+.eg-field {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+
+.eg-country-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(104px, 1fr));
+  gap: 6px;
+}
+
+.eg-country-btn {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  min-height: 34px;
+  padding: 5px 10px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-xs);
+  background: var(--surface-2);
+  color: var(--text);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: border-color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease), color var(--dur-fast) var(--ease);
+}
+
+.eg-country-btn:hover {
+  border-color: var(--border-strong);
+  background: var(--hover);
+}
+
+.eg-country-btn.active {
+  border-color: var(--accent);
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+
+.eg-country-code {
+  font-size: 11px;
+  color: var(--text-3);
+}
+
+.eg-country-btn.active .eg-country-code {
+  color: var(--accent-ink);
+}
+
+.eg-toggle-list {
+  display: flex;
+  flex-direction: column;
+  border: 1px solid var(--separator);
+  border-radius: var(--radius-xs);
+  background: var(--surface-2);
+  overflow: hidden;
+}
+
+.eg-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  min-height: 40px;
+  padding: 7px 12px;
+  border-top: 1px solid var(--separator);
+}
+
+.eg-toggle-row:first-child {
+  border-top: 0;
+}
+
+.eg-toggle-label {
+  font-size: 13px;
+  color: var(--text);
+}
+
 .eg-disclosure {
   display: flex;
   align-items: center;
@@ -804,82 +1340,6 @@ async function saveRule() {
 
 .eg-chevron.open {
   transform: rotate(90deg);
-}
-
-.eg-badge,
-.eg-chip {
-  font-size: 11px;
-  line-height: 1.4;
-  padding: 1px 7px;
-  border-radius: 999px;
-  background: var(--surface-2);
-  color: var(--text-2);
-}
-
-.eg-badge.ok {
-  background: var(--good-soft);
-  color: var(--good-ink);
-}
-
-.eg-badge.warn {
-  background: var(--fair-soft);
-  color: var(--fair-ink);
-}
-
-.eg-badge.bad {
-  background: var(--poor-soft);
-  color: var(--poor-ink);
-}
-
-.eg-rule-meta,
-.eg-rule-obs {
-  font-size: 12px;
-  color: var(--text-2);
-  word-break: break-word;
-}
-
-.eg-rule-actions {
-  display: flex;
-  align-items: center;
-  flex-wrap: wrap;
-  gap: 6px;
-  flex: none;
-}
-
-.eg-form {
-  display: flex;
-  flex-direction: column;
-  gap: 14px;
-}
-
-.eg-field-grid {
-  display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
-  gap: 12px;
-}
-
-.eg-field {
-  display: flex;
-  flex-direction: column;
-  gap: 5px;
-  font-size: 12.5px;
-  color: var(--text-2);
-}
-
-.eg-checks,
-.eg-toggles {
-  display: flex;
-  flex-wrap: wrap;
-  gap: 10px 18px;
-}
-
-.eg-check {
-  display: inline-flex;
-  align-items: center;
-  gap: 6px;
-  font-size: 13px;
-  color: var(--text);
-  cursor: pointer;
 }
 
 .eg-error {

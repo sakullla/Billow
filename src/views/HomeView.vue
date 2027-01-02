@@ -1290,6 +1290,7 @@ function refreshExitIp() {
             @click="store.exitGuardAdoptBaseline(topExitGuardAlert.ruleId)"
           >{{ tr('采纳基线') }}</button>
           <button
+            v-else
             type="button"
             class="btn sm"
             :disabled="Boolean(store.busy.exitGuard)"
@@ -1301,7 +1302,7 @@ function refreshExitIp() {
             class="btn ghost sm"
             data-testid="exit-guard-open"
             @click="store.go({ page: 'diagnostics' })"
-          >{{ tr('查看规则') }}</button>
+          >{{ tr('查看详情') }}</button>
         </div>
       </div>
 

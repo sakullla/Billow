@@ -132,10 +132,11 @@ import EmptyState from '../components/EmptyState.vue'
 import HighlightText from '../components/HighlightText.vue'
 import HostMark from '../components/HostMark.vue'
 import Icon from '../components/Icon.vue'
-import type { MenuInfo, MenuItem } from '../components/Menu.vue'
+import Menu, { type MenuInfo, type MenuItem } from '../components/Menu.vue'
 import Modal from '../components/Modal.vue'
 import PageToolbar from '../components/PageToolbar.vue'
 import Segmented from '../components/Segmented.vue'
+import Toggle from '../components/Toggle.vue'
 import {
   compareText,
   connectionRules,
@@ -493,34 +494,76 @@ const groupedByLabel = computed<Record<Exclude<ViewMode, 'details'>, string>>(()
 // ── R10: Process Tree & Connection Diagnostics Attribution ──
 type ProcessTreeFilterMode = 'all' | 'controlled' | 'cli'
 const processTreeFilter = ref<ProcessTreeFilterMode>('all')
+const processTreeFilterOptions = computed<{ id: ProcessTreeFilterMode; label: string }[]>(() => [
+  { id: 'controlled', label: tr('受控进程') },
+  { id: 'cli', label: tr('CLI 与托管') },
+  { id: 'all', label: tr('全部活跃') },
+])
 const processTreeOnlyWithConns = ref(false)
 const processTreeLoading = ref(false)
 const processTreeData = shallowRef<ProcessTreeSnapshotView | null>(null)
+const collapsedTreeKeys = ref<Set<string>>(new Set())
+const expandedTreeMetaKeys = ref<Set<string>>(new Set())
+const openPtMenuKey = ref<string | null>(null)
 const diagData = shallowRef<ConnectionDiagnosticsSnapshotView | null>(null)
 const diagLoading = ref(false)
 const diagFixing = ref(false)
 const diagCodeFilter = ref<string | null>(null)
 const diagExpanded = ref(false)
-const diagCollapsed = ref(false)
+const diagPanelOpen = ref(false)
 let diagPollTimer: ReturnType<typeof setInterval> | null = null
 
 interface FlatProcessTreeRow {
+  key: string
   node: ProcessTreeNodeView
   depth: number
   parentRuleId: string | null
+  hasChildren: boolean
+  collapsed: boolean
+  childCount: number
+  isLast: boolean
+  ancestorRails: boolean[]
+}
+
+function ptNodeKey(node: ProcessTreeNodeView): string {
+  return `${node.pid}-${node.creation_time}`
+}
+
+function countDescendants(node: ProcessTreeNodeView): number {
+  let total = node.children.length
+  for (const child of node.children) total += countDescendants(child)
+  return total
 }
 
 function flattenProcessTree(
   nodes: ProcessTreeNodeView[],
   depth = 0,
   inheritedRuleId: string | null = null,
+  ancestorRails: boolean[] = [],
 ): FlatProcessTreeRow[] {
   const out: FlatProcessTreeRow[] = []
-  for (const node of nodes) {
+  const collapsedSet = collapsedTreeKeys.value
+  for (let i = 0; i < nodes.length; i += 1) {
+    const node = nodes[i]!
+    const isLast = i === nodes.length - 1
+    const key = ptNodeKey(node)
+    const hasChildren = node.children.length > 0
+    const collapsed = hasChildren && collapsedSet.has(key)
     const parentRuleId = inheritedRuleId ?? node.rule_id
-    out.push({ node, depth, parentRuleId })
-    if (node.children.length) {
-      out.push(...flattenProcessTree(node.children, depth + 1, node.rule_id ?? inheritedRuleId))
+    out.push({
+      key,
+      node,
+      depth,
+      parentRuleId,
+      hasChildren,
+      collapsed,
+      childCount: hasChildren ? countDescendants(node) : 0,
+      isLast,
+      ancestorRails,
+    })
+    if (hasChildren && !collapsed) {
+      const nextRails = depth === 0 ? [] : [...ancestorRails, !isLast]
+      out.push(...flattenProcessTree(node.children, depth + 1, node.rule_id ?? inheritedRuleId, nextRails))
     }
   }
   return out
@@ -528,10 +571,85 @@ function flattenProcessTree(
 
 const flatProcessTreeRows = computed(() => flattenProcessTree(processTreeData.value?.trees ?? []))
 
+function toggleTreeNode(key: string) {
+  const next = new Set(collapsedTreeKeys.value)
+  if (next.has(key)) next.delete(key)
+  else next.add(key)
+  collapsedTreeKeys.value = next
+}
+
+function toggleTreeMeta(key: string) {
+  const next = new Set(expandedTreeMetaKeys.value)
+  if (next.has(key)) next.delete(key)
+  else next.add(key)
+  expandedTreeMetaKeys.value = next
+}
+
+function processTreeIcon(node: ProcessTreeNodeView): string | null {
+  return store.resolveDesktopAppIcon({
+    processName: node.name,
+    processPath: node.image_path,
+  })
+}
+
+function processInitial(name: string): string {
+  const stem = name.trim().replace(/\.(exe|app)$/i, '')
+  return stem.slice(0, 1).toUpperCase() || '?'
+}
+
+function togglePtMenu(key: string) {
+  openPtMenuKey.value = openPtMenuKey.value === key ? null : key
+}
+
+function ptMenuItems(item: FlatProcessTreeRow): MenuItem[] {
+  const items: MenuItem[] = [
+    {
+      id: 'create-rule',
+      label: tr('新建应用规则'),
+      icon: 'plus',
+      testId: `pt-create-rule-${item.node.pid}`,
+    },
+  ]
+  if (item.parentRuleId) {
+    items.push({
+      id: 'split-lane',
+      label: tr('加入副通道'),
+      icon: 'route',
+      testId: `pt-split-lane-${item.node.pid}`,
+    })
+  }
+  return items
+}
+
+function onPtMenuSelect(item: FlatProcessTreeRow, menuItem: MenuItem) {
+  openPtMenuKey.value = null
+  if (menuItem.id === 'create-rule') createAppRuleFromTree(item.node)
+  else if (menuItem.id === 'split-lane') addSplitLaneFromTree(item.node, item.parentRuleId)
+}
+
+function primaryFixIndex(actions: readonly DiagnosticFixAction[]): number {
+  const explicit = actions.findIndex((item) => item.primary)
+  return explicit >= 0 ? explicit : 0
+}
+
 const diagReadOnly = computed(() => tab.value === 'closed')
 const diagEvents = computed(() =>
   (diagData.value?.events ?? []).filter((ev) => Boolean(ev.diagnosticCode)),
 )
+const diagIssueEvents = computed(() =>
+  diagEvents.value.filter((ev) => ev.diagnosticCode !== 'quic_fallback'),
+)
+const diagQuicCount = computed(() =>
+  diagEvents.value.filter((ev) => ev.diagnosticCode === 'quic_fallback').length,
+)
+const diagErrorCount = computed(() =>
+  diagIssueEvents.value.filter((ev) => ev.attribution.severity === 'error').length,
+)
+const diagBarTone = computed<'error' | 'warning' | 'calm'>(() => {
+  if (diagErrorCount.value > 0) return 'error'
+  if (diagIssueEvents.value.length > 0) return 'warning'
+  return 'calm'
+})
 const diagCodeSummary = computed(() => {
   const map = new Map<string, { code: string; title: string; severity: string; count: number }>()
   for (const ev of diagEvents.value) {
@@ -594,9 +712,11 @@ watch(
   [viewMode, processTreeFilter, processTreeOnlyWithConns, () => snap.value.kernel_running],
   ([mode]) => {
     if (mode === 'process-tree') {
+      void store.ensureDesktopAppIcons()
       void refreshProcessTree()
     }
   },
+  { immediate: true },
 )
 
 watch(
@@ -632,11 +752,11 @@ function matchOriginLabel(origin: string | null | undefined): string {
     case 'direct':
       return tr('直接命中')
     case 'parent':
-      return tr('父链继承')
+      return tr('父进程继承')
     case 'tombstone':
-      return tr('墓碑桥接')
+      return tr('父进程已退出 · 规则延续')
     case 'job':
-      return tr('Job 继承')
+      return tr('父进程继承')
     case 'cli':
       return tr('CLI 会话')
     case 'shim':
@@ -862,11 +982,11 @@ async function runDiagnosticFix(action: DiagnosticFixAction, readOnly = false) {
         if (params.ruleId) {
           store.openAppRuleAction({ mode: 'edit', ruleId: params.ruleId })
         } else if (params.inboundName) {
-          store.openSettings('network')
+          store.openSettings('developer', 'custom-inbounds')
         } else if (params.group) {
           store.go('proxies', params.group)
         } else {
-          store.openSettings('network')
+          store.openSettings('developer', 'custom-inbounds')
         }
         break
       }
@@ -3970,18 +4090,56 @@ function onMore(item: MenuItem) {
     <section
       v-if="viewMode !== 'process-tree' && snap.kernel_running && diagEvents.length"
       class="conn-diag-feed"
+      :class="[diagBarTone, { open: diagPanelOpen }]"
       role="region"
       :aria-label="tr('连接异常诊断')"
       data-testid="conn-diagnostics-panel"
     >
-      <header class="conn-diag-feed-head">
-        <div class="conn-diag-feed-title">
-          <Icon name="alert" :size="14" />
-          <strong>{{ tr('连接异常诊断') }}</strong>
-          <span class="plain-tag tabular">{{ diagEvents.length }}</span>
-          <span v-if="diagReadOnly" class="plain-tag">{{ tr('历史只读') }}</span>
+      <header class="conn-diag-bar">
+        <div class="conn-diag-bar-summary min0">
+          <Icon
+            :name="diagIssueEvents.length ? 'alert' : 'info'"
+            :size="14"
+            class="conn-diag-bar-icon"
+            :class="diagBarTone"
+          />
+          <template v-if="diagIssueEvents.length">
+            <strong class="conn-diag-bar-lead">{{ tr('发现 {0} 条连接异常', { 0: diagIssueEvents.length }) }}</strong>
+            <span v-if="diagQuicCount" class="conn-diag-bar-sub">
+              · {{ tr('含 {0} 条 QUIC 自动回退', { 0: diagQuicCount }) }}
+            </span>
+          </template>
+          <span v-else class="conn-diag-bar-calm">
+            {{ tr('{0} 条常规 QUIC 自动回退', { 0: diagQuicCount }) }}
+          </span>
+          <span v-if="diagReadOnly" class="conn-diag-bar-sub">· {{ tr('历史只读') }}</span>
         </div>
-        <div class="conn-diag-feed-chips" role="group" :aria-label="tr('按异常原因筛选')">
+        <div class="conn-diag-bar-actions">
+          <button
+            v-if="diagPanelOpen"
+            type="button"
+            class="btn ghost sm"
+            :disabled="diagLoading"
+            data-testid="conn-diag-refresh"
+            @click="refreshConnectionDiagnostics(diagReadOnly)"
+          >
+            {{ diagLoading ? tr('刷新中…') : tr('刷新') }}
+          </button>
+          <button
+            type="button"
+            class="btn ghost sm conn-diag-toggle-btn"
+            :aria-expanded="diagPanelOpen"
+            data-testid="conn-diag-toggle"
+            @click="diagPanelOpen = !diagPanelOpen"
+          >
+            <span>{{ diagPanelOpen ? tr('收起详情') : tr('查看详情') }}</span>
+            <Icon name="chevron-right" :size="13" class="conn-diag-chevron" :class="{ open: diagPanelOpen }" />
+          </button>
+        </div>
+      </header>
+
+      <div v-if="diagPanelOpen" class="conn-diag-drawer" data-testid="conn-diag-drawer">
+        <div v-if="diagCodeSummary.length > 1" class="conn-diag-feed-chips" role="group" :aria-label="tr('按异常原因筛选')">
           <button
             v-for="item in diagCodeSummary"
             :key="item.code"
@@ -3996,72 +4154,57 @@ function onMore(item: MenuItem) {
             <span class="proxy-quick-count tabular">{{ item.count }}</span>
           </button>
         </div>
-        <div class="conn-diag-feed-controls">
-          <button
-            type="button"
-            class="btn ghost sm"
-            :disabled="diagLoading"
-            data-testid="conn-diag-refresh"
-            @click="refreshConnectionDiagnostics(diagReadOnly)"
-          >
-            {{ diagLoading ? tr('刷新中…') : tr('刷新') }}
-          </button>
-          <button
-            type="button"
-            class="btn ghost sm"
-            data-testid="conn-diag-toggle"
-            @click="diagCollapsed = !diagCollapsed"
-          >
-            {{ diagCollapsed ? tr('展开') : tr('收起') }}
-          </button>
-        </div>
-      </header>
 
-      <div v-if="!diagCollapsed" class="conn-diag-feed-list">
-        <div
-          v-for="ev in visibleDiagEvents"
-          :key="`${ev.id}-${ev.timestampMs}`"
-          class="conn-diag-feed-row"
-          :class="ev.attribution.severity"
-          :data-testid="`conn-diag-event-${ev.id}`"
-        >
-          <div class="conn-diag-feed-main min0">
-            <div class="conn-diag-feed-meta">
-              <strong class="conn-diag-feed-label">{{ diagText(ev.attribution.titleKey) || ev.diagnosticCode }}</strong>
-              <span v-if="diagEventTarget(ev)" class="mono conn-diag-feed-target">{{ diagEventTarget(ev) }}</span>
-              <span v-if="ev.network" class="plain-tag mono">{{ ev.network.toUpperCase() }}</span>
-              <span v-if="ev.processName" class="plain-tag">{{ processBasename(ev.processName) }}</span>
-              <span v-if="ev.inboundName" class="plain-tag">{{ ev.inboundName }}</span>
-            </div>
-            <p class="conn-diag-desc">{{ ev.detail || diagText(ev.attribution.descriptionKey) }}</p>
-          </div>
+        <div class="conn-diag-feed-list">
           <div
-            v-if="!diagReadOnly && !ev.attribution.readOnly && ev.attribution.fixActions.length"
-            class="conn-diag-feed-actions"
+            v-for="ev in visibleDiagEvents"
+            :key="`${ev.id}-${ev.timestampMs}`"
+            class="conn-diag-feed-row"
+            :class="ev.attribution.severity"
+            :data-testid="`conn-diag-event-${ev.id}`"
           >
-            <button
-              v-for="fix in ev.attribution.fixActions"
-              :key="fix.action"
-              type="button"
-              class="btn sm"
-              :class="{ primary: fix.primary }"
-              :disabled="diagFixing"
-              :data-testid="`conn-diag-fix-${ev.id}-${fix.action}`"
-              @click="runDiagnosticFix(fix, diagReadOnly)"
+            <div class="conn-diag-feed-main min0">
+              <div class="conn-diag-feed-meta">
+                <span class="conn-diag-dot" :class="ev.attribution.severity" aria-hidden="true" />
+                <strong class="conn-diag-feed-label">{{ diagText(ev.attribution.titleKey) || ev.diagnosticCode }}</strong>
+                <span v-if="diagEventTarget(ev)" class="mono conn-diag-feed-target">{{ diagEventTarget(ev) }}</span>
+                <span
+                  v-if="ev.network || ev.processName || ev.inboundName"
+                  class="conn-diag-feed-extra"
+                >
+                  {{ [ev.network?.toUpperCase(), ev.processName ? processBasename(ev.processName) : '', ev.inboundName].filter(Boolean).join(' · ') }}
+                </span>
+              </div>
+              <p class="conn-diag-desc">{{ ev.detail || diagText(ev.attribution.descriptionKey) }}</p>
+            </div>
+            <div
+              v-if="!diagReadOnly && !ev.attribution.readOnly && ev.attribution.fixActions.length"
+              class="conn-diag-feed-actions"
             >
-              {{ diagText(fix.labelKey) || fix.action }}
+              <button
+                v-for="(fix, fixIdx) in ev.attribution.fixActions"
+                :key="fix.action"
+                type="button"
+                class="btn sm"
+                :class="fixIdx === primaryFixIndex(ev.attribution.fixActions) ? 'primary' : 'ghost'"
+                :disabled="diagFixing"
+                :data-testid="`conn-diag-fix-${ev.id}-${fix.action}`"
+                @click="runDiagnosticFix(fix, diagReadOnly)"
+              >
+                {{ diagText(fix.labelKey) || fix.action }}
+              </button>
+            </div>
+          </div>
+          <div v-if="filteredDiagEvents.length > 3" class="conn-diag-feed-more">
+            <button
+              type="button"
+              class="link-btn"
+              data-testid="conn-diag-show-more"
+              @click="diagExpanded = !diagExpanded"
+            >
+              {{ diagExpanded ? tr('收起部分') : tr('展开全部 ({0})', { 0: filteredDiagEvents.length }) }}
             </button>
           </div>
-        </div>
-        <div v-if="filteredDiagEvents.length > 3" class="conn-diag-feed-more">
-          <button
-            type="button"
-            class="link-btn"
-            data-testid="conn-diag-show-more"
-            @click="diagExpanded = !diagExpanded"
-          >
-            {{ diagExpanded ? tr('收起部分') : tr('展开全部 ({0})', { 0: filteredDiagEvents.length }) }}
-          </button>
         </div>
       </div>
     </section>
@@ -4074,34 +4217,30 @@ function onMore(item: MenuItem) {
       data-testid="connection-process-tree"
     >
       <header class="pt-toolbar">
-        <div class="pt-filters" role="group" :aria-label="tr('进程树筛选')">
-          <button
-            type="button"
-            class="pt-seg"
-            :class="{ active: processTreeFilter === 'controlled' }"
-            data-testid="pt-filter-controlled"
-            @click="processTreeFilter = 'controlled'"
-          >{{ tr('受控进程') }}</button>
-          <button
-            type="button"
-            class="pt-seg"
-            :class="{ active: processTreeFilter === 'cli' }"
-            data-testid="pt-filter-cli"
-            @click="processTreeFilter = 'cli'"
-          >{{ tr('CLI 与托管') }}</button>
-          <button
-            type="button"
-            class="pt-seg"
-            :class="{ active: processTreeFilter === 'all' }"
-            data-testid="pt-filter-all"
-            @click="processTreeFilter = 'all'"
-          >{{ tr('全部活跃') }}</button>
-          <label class="pt-check">
-            <input v-model="processTreeOnlyWithConns" type="checkbox" data-testid="pt-only-conns" />
-            <span>{{ tr('仅看有连接') }}</span>
-          </label>
+        <div class="pt-filters">
+          <Segmented
+            v-model="processTreeFilter"
+            :options="processTreeFilterOptions"
+            :label="tr('进程树筛选')"
+            size="sm"
+            data-testid="pt-filter-segmented"
+          />
+          <div class="pt-toggle-wrap">
+            <Toggle
+              v-model="processTreeOnlyWithConns"
+              :label="tr('仅看有连接')"
+              data-testid="pt-only-conns"
+            />
+            <span class="pt-toggle-label">{{ tr('仅看有连接') }}</span>
+          </div>
         </div>
-        <button type="button" class="btn ghost sm" :disabled="processTreeLoading" @click="refreshProcessTree">
+        <button
+          type="button"
+          class="btn ghost sm"
+          :disabled="processTreeLoading"
+          data-testid="pt-refresh"
+          @click="refreshProcessTree"
+        >
           {{ processTreeLoading ? tr('刷新中…') : tr('刷新') }}
         </button>
       </header>
@@ -4118,58 +4257,137 @@ function onMore(item: MenuItem) {
         variant="unavailable"
         icon="info"
         :title="tr('当前内核不支持进程树')"
-        :description="tr('进程血缘树与墓碑继承仅 Billow Rust 版原生支持，Mihomo 版已优雅降级。')"
+        :description="tr('开启 Billow Rust 内核后可实时追踪父子进程继承与高频域名。')"
       />
       <EmptyState
         v-else-if="!flatProcessTreeRows.length"
         variant="no-data"
         icon="activity"
         :title="tr('暂无进程血缘记录')"
-        :description="tr('活跃进程或近期已退出墓碑桥接进程将显示在此处。')"
+        :description="tr('应用发起连接后会出现在这里。')"
       />
-      <div v-else class="pt-list">
+      <div v-else class="pt-list" role="tree" :aria-label="tr('进程树')">
         <div
           v-for="item in flatProcessTreeRows"
-          :key="`${item.node.pid}-${item.node.creation_time}`"
+          :key="item.key"
           class="pt-row"
-          :style="{ paddingLeft: `${16 + item.depth * 20}px` }"
+          :class="{ 'is-child': item.depth > 0, 'is-exited': item.node.tombstone }"
+          role="treeitem"
+          :aria-level="item.depth + 1"
+          :aria-expanded="item.hasChildren ? !item.collapsed : undefined"
+          :data-depth="item.depth"
           :data-testid="`pt-node-${item.node.pid}`"
         >
+          <div v-if="item.depth > 0" class="pt-guides" aria-hidden="true">
+            <span
+              v-for="(drawRail, railIdx) in item.ancestorRails"
+              :key="railIdx"
+              class="pt-guide-col"
+              :class="{ 'has-rail': drawRail }"
+            />
+            <span class="pt-guide-col pt-elbow" :class="{ 'is-last': item.isLast }" />
+          </div>
+
+          <div class="pt-lead">
+            <button
+              v-if="item.hasChildren"
+              type="button"
+              class="pt-twist"
+              :aria-expanded="!item.collapsed"
+              :aria-label="item.collapsed ? tr('展开子进程') : tr('折叠子进程')"
+              :title="item.collapsed ? tr('展开子进程') : tr('折叠子进程')"
+              :data-testid="`pt-toggle-${item.node.pid}`"
+              @click="toggleTreeNode(item.key)"
+            >
+              <Icon name="chevron-right" :size="13" class="pt-twist-icon" :class="{ open: !item.collapsed }" />
+            </button>
+            <span v-else class="pt-twist-spacer" aria-hidden="true" />
+
+            <span class="pt-avatar" aria-hidden="true">
+              <img
+                v-if="processTreeIcon(item.node)"
+                :src="processTreeIcon(item.node)!"
+                alt=""
+                class="pt-avatar-img"
+                loading="lazy"
+              />
+              <span v-else class="pt-avatar-fallback">{{ processInitial(item.node.name) }}</span>
+            </span>
+          </div>
+
           <div class="pt-main min0">
             <div class="pt-head">
               <span class="pt-name">{{ item.node.name }}</span>
               <span class="pt-pid mono">#{{ item.node.pid }}</span>
+              <span v-if="item.collapsed" class="pt-folded-count tabular">+{{ item.childCount }}</span>
               <span class="pt-summary">
                 {{ [matchOriginLabel(item.node.origin), item.node.target].filter(Boolean).join(' · ') }}
               </span>
-              <span v-if="item.node.active_connections > 0" class="pt-stat ok">
+              <span v-if="item.node.active_connections > 0" class="pt-stat ok tabular">
                 {{ tr('{0} 连接', { 0: item.node.active_connections }) }}
               </span>
-              <span v-if="item.node.tombstone" class="pt-stat warn">{{ tr('已退出桥接') }}</span>
+              <span
+                v-if="item.node.tombstone && (item.node.origin ?? '').toLowerCase() !== 'tombstone'"
+                class="pt-stat warn"
+              >
+                {{ tr('父进程已退出 · 规则延续') }}
+              </span>
             </div>
-            <div v-if="item.node.redacted_cmdline" class="pt-meta mono">{{ item.node.redacted_cmdline }}</div>
-            <div v-if="item.node.cwd" class="pt-meta mono">CWD: {{ item.node.cwd }}</div>
+            <div
+              v-if="item.node.redacted_cmdline"
+              class="pt-meta mono"
+              :class="{ expanded: expandedTreeMetaKeys.has(item.key) }"
+              :title="item.node.redacted_cmdline"
+              @click="toggleTreeMeta(item.key)"
+            >
+              {{ item.node.redacted_cmdline }}
+            </div>
+            <div
+              v-if="item.node.cwd"
+              class="pt-meta mono"
+              :class="{ expanded: expandedTreeMetaKeys.has(item.key) }"
+              :title="item.node.cwd"
+              @click="toggleTreeMeta(item.key)"
+            >
+              {{ tr('目录') }}: {{ item.node.cwd }}
+            </div>
             <div v-if="item.node.top_domains.length" class="pt-domains">
-              <span v-for="[domain, count] in item.node.top_domains.slice(0, 5)" :key="domain" class="pt-domain mono">
+              <span v-for="[domain, count] in item.node.top_domains.slice(0, 5)" :key="domain" class="pt-domain mono tabular">
                 {{ domain }} ({{ count }})
               </span>
             </div>
           </div>
+
           <div class="pt-actions">
-            <button type="button" class="btn ghost sm" @click="filterProcessFromTree(item.node.name)">
+            <button
+              type="button"
+              class="btn ghost sm pt-filter-btn"
+              :data-testid="`pt-filter-conn-${item.node.pid}`"
+              @click="filterProcessFromTree(item.node.name)"
+            >
               {{ tr('筛选连接') }}
             </button>
-            <button type="button" class="btn ghost sm" @click="createAppRuleFromTree(item.node)">
-              {{ tr('新建规则') }}
-            </button>
-            <button
-              v-if="item.parentRuleId"
-              type="button"
-              class="btn ghost sm"
-              @click="addSplitLaneFromTree(item.node, item.parentRuleId)"
-            >
-              {{ tr('加入副通道') }}
-            </button>
+            <div class="menu-anchor">
+              <button
+                type="button"
+                class="icon-btn sm"
+                :title="tr('更多操作')"
+                :aria-label="tr('更多操作')"
+                aria-haspopup="menu"
+                :aria-expanded="openPtMenuKey === item.key"
+                :data-testid="`pt-more-${item.node.pid}`"
+                @click="togglePtMenu(item.key)"
+              >
+                <Icon name="more" :size="15" />
+              </button>
+              <Menu
+                :open="openPtMenuKey === item.key"
+                :items="ptMenuItems(item)"
+                :label="item.node.name"
+                @select="(menuItem) => onPtMenuSelect(item, menuItem)"
+                @close="openPtMenuKey = null"
+              />
+            </div>
           </div>
         </div>
       </div>
@@ -4760,34 +4978,40 @@ function onMore(item: MenuItem) {
           >{{ detailDisconnectedText }}</p>
 
           <template v-if="detailSource">
-            <div
-              v-if="detailAttribution"
-              class="detail-step conn-diag-box"
-              :class="detailAttribution.severity"
-              data-testid="detail-diagnostic-attribution"
-            >
-              <div class="detail-step-label">{{ tr('连接异常诊断') }}</div>
-              <div class="conn-diag-title">
-                <strong>{{ diagText(detailAttribution.titleKey) || detailAttribution.code }}</strong>
-                <span v-if="detailFromClosed || detailAttribution.readOnly" class="plain-tag">{{ tr('历史只读') }}</span>
-              </div>
-              <p class="conn-diag-desc">{{ diagText(detailAttribution.descriptionKey) }}</p>
+            <div v-if="detailAttribution" class="detail-step conn-diag-step">
               <div
-                v-if="!detailFromClosed && !detailAttribution.readOnly && detailAttribution.fixActions.length"
-                class="conn-diag-actions"
+                class="conn-diag-box"
+                :class="detailAttribution.severity"
+                data-testid="detail-diagnostic-attribution"
               >
-                <button
-                  v-for="fix in detailAttribution.fixActions"
-                  :key="fix.action"
-                  type="button"
-                  class="btn sm"
-                  :class="{ primary: fix.primary }"
-                  :disabled="diagFixing"
-                  :data-testid="`detail-fix-${fix.action}`"
-                  @click="runDiagnosticFix(fix, detailFromClosed)"
+                <div class="conn-diag-head">
+                  <span class="conn-diag-dot" :class="detailAttribution.severity" aria-hidden="true" />
+                  <span class="detail-step-label">{{ tr('连接异常诊断') }}</span>
+                  <span v-if="detailFromClosed || detailAttribution.readOnly" class="conn-diag-readonly">
+                    {{ tr('历史只读') }}
+                  </span>
+                </div>
+                <div class="conn-diag-title">
+                  <strong>{{ diagText(detailAttribution.titleKey) || detailAttribution.code }}</strong>
+                </div>
+                <p class="conn-diag-desc">{{ diagText(detailAttribution.descriptionKey) }}</p>
+                <div
+                  v-if="!detailFromClosed && !detailAttribution.readOnly && detailAttribution.fixActions.length"
+                  class="conn-diag-actions"
                 >
-                  {{ diagText(fix.labelKey) || fix.action }}
-                </button>
+                  <button
+                    v-for="(fix, fixIdx) in detailAttribution.fixActions"
+                    :key="fix.action"
+                    type="button"
+                    class="btn sm"
+                    :class="fixIdx === primaryFixIndex(detailAttribution.fixActions) ? 'primary' : 'ghost'"
+                    :disabled="diagFixing"
+                    :data-testid="`detail-fix-${fix.action}`"
+                    @click="runDiagnosticFix(fix, detailFromClosed)"
+                  >
+                    {{ diagText(fix.labelKey) || fix.action }}
+                  </button>
+                </div>
               </div>
             </div>
 
@@ -4795,16 +5019,16 @@ function onMore(item: MenuItem) {
               <div class="detail-step-label">{{ tr('谁在访问') }}</div>
               <div v-if="detailSource.process" class="detail-step-value conn-who-line" :title="detailSource.process">
                 <span>{{ processBasename(detailSource.process) }}</span>
-                <span v-if="detailSource.matchOrigin" class="plain-tag" data-testid="detail-match-origin">
+                <span v-if="detailSource.matchOrigin" class="conn-meta-tag" data-testid="detail-match-origin">
                   {{ matchOriginLabel(detailSource.matchOrigin) }}
                 </span>
-                <span v-if="detailSource.inboundName" class="plain-tag" data-testid="detail-inbound-name">
+                <span v-if="detailSource.inboundName" class="conn-meta-tag" data-testid="detail-inbound-name">
                   {{ detailSource.inboundName }}
                 </span>
               </div>
               <div v-else class="muted">
                 <span>{{ tr('内核没有提供应用信息') }}</span>
-                <span v-if="detailSource.inboundName" class="plain-tag" data-testid="detail-inbound-name">
+                <span v-if="detailSource.inboundName" class="conn-meta-tag" data-testid="detail-inbound-name">
                   {{ detailSource.inboundName }}
                 </span>
               </div>
@@ -4817,7 +5041,7 @@ function onMore(item: MenuItem) {
                   <span v-if="idx > 0" class="muted" aria-hidden="true">›</span>
                   <span>{{ node.name }}</span>
                   <span class="muted">#{{ node.pid }}</span>
-                  <span v-if="node.tombstone" class="plain-tag">{{ tr('墓碑') }}</span>
+                  <span v-if="node.tombstone" class="conn-lineage-exited">{{ tr('父进程已退出 · 规则延续') }}</span>
                 </span>
               </div>
             </div>
@@ -5381,7 +5605,7 @@ function onMore(item: MenuItem) {
   align-items: center;
   justify-content: space-between;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 10px 14px;
   padding: 10px 14px;
   border-bottom: 1px solid var(--separator);
 }
@@ -5390,40 +5614,20 @@ function onMore(item: MenuItem) {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 4px;
+  gap: 10px 14px;
+  min-width: 0;
 }
 
-.pt-seg {
-  padding: 4px 10px;
-  border: 0;
-  border-radius: 6px;
-  background: transparent;
-  color: var(--text-2);
-  font-size: 12.5px;
-  font-weight: 500;
-  cursor: pointer;
-  transition: background 0.12s ease, color 0.12s ease;
-}
-
-.pt-seg:hover {
-  background: var(--surface-2);
-  color: var(--text);
-}
-
-.pt-seg.active {
-  background: var(--surface-2);
-  color: var(--text);
-  font-weight: 600;
-}
-
-.pt-check {
+.pt-toggle-wrap {
   display: inline-flex;
   align-items: center;
-  gap: 5px;
+  gap: 8px;
+}
+
+.pt-toggle-label {
   font-size: 12.5px;
   color: var(--text-2);
-  margin-left: 8px;
-  cursor: pointer;
+  white-space: nowrap;
 }
 
 .pt-list {
@@ -5434,25 +5638,149 @@ function onMore(item: MenuItem) {
 
 .pt-row {
   display: flex;
-  align-items: flex-start;
-  justify-content: space-between;
-  gap: 12px;
-  padding: 11px 14px;
+  align-items: stretch;
+  gap: 10px;
+  padding: 0 14px;
   border-bottom: 1px solid var(--separator);
   min-width: 0;
+}
+
+.pt-row:last-child {
+  border-bottom: 0;
+}
+
+.pt-row.is-exited .pt-name {
+  color: var(--text-2);
+}
+
+.pt-guides {
+  display: flex;
+  align-items: stretch;
+  flex: none;
+}
+
+.pt-guide-col {
+  position: relative;
+  width: 22px;
+  flex: none;
+}
+
+.pt-guide-col.has-rail::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 10px;
+  width: 1px;
+  background: var(--border-strong);
+}
+
+.pt-elbow::before {
+  content: '';
+  position: absolute;
+  top: 0;
+  bottom: 0;
+  left: 10px;
+  width: 1px;
+  background: var(--border-strong);
+}
+
+.pt-elbow.is-last::before {
+  bottom: auto;
+  height: 23px;
+}
+
+.pt-elbow::after {
+  content: '';
+  position: absolute;
+  top: 23px;
+  left: 10px;
+  right: 2px;
+  height: 1px;
+  background: var(--border-strong);
+}
+
+.pt-lead {
+  display: flex;
+  align-items: flex-start;
+  gap: 6px;
+  padding: 11px 0;
+  flex: none;
+}
+
+.pt-twist {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 22px;
+  height: 24px;
+  padding: 0;
+  border: 0;
+  border-radius: var(--radius-xs);
+  background: transparent;
+  color: var(--text-3);
+  cursor: pointer;
+  flex: none;
+}
+
+.pt-twist:hover {
+  background: var(--hover);
+  color: var(--text);
+}
+
+.pt-twist-spacer {
+  width: 22px;
+  height: 24px;
+  flex: none;
+}
+
+.pt-twist-icon {
+  transition: transform var(--dur-fast) var(--ease);
+}
+
+.pt-twist-icon.open {
+  transform: rotate(90deg);
+}
+
+.pt-avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 26px;
+  height: 26px;
+  border-radius: 7px;
+  background: var(--surface-2);
+  border: 1px solid var(--separator);
+  overflow: hidden;
+  flex: none;
+}
+
+.pt-avatar-img {
+  width: 20px;
+  height: 20px;
+  object-fit: contain;
+}
+
+.pt-avatar-fallback {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--text-2);
+  line-height: 1;
 }
 
 .pt-main {
   display: flex;
   flex-direction: column;
   gap: 3px;
+  flex: 1 1 0;
+  padding: 10px 0;
 }
 
 .pt-head {
   display: flex;
   align-items: baseline;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 4px 8px;
 }
 
 .pt-name {
@@ -5465,6 +5793,12 @@ function onMore(item: MenuItem) {
 .pt-summary {
   font-size: 12px;
   color: var(--text-2);
+}
+
+.pt-folded-count {
+  font-size: 11.5px;
+  font-weight: 600;
+  color: var(--accent-ink);
 }
 
 .pt-stat {
@@ -5483,26 +5817,56 @@ function onMore(item: MenuItem) {
 .pt-meta {
   font-size: 11.5px;
   color: var(--text-2);
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  cursor: pointer;
+}
+
+.pt-meta.expanded {
+  white-space: normal;
   word-break: break-all;
 }
 
 .pt-domains {
   display: flex;
   flex-wrap: wrap;
-  gap: 4px 8px;
+  gap: 4px 6px;
+  margin-top: 2px;
 }
 
 .pt-domain {
   font-size: 11.5px;
-  color: var(--text-3);
+  color: var(--text-2);
+  padding: 1px 6px;
+  border-radius: 5px;
+  background: var(--surface-2);
+  border: 1px solid var(--separator);
 }
 
 .pt-actions {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 4px;
+  padding: 10px 0;
   flex: none;
+  align-self: flex-start;
+}
+
+.pt-filter-btn {
+  white-space: nowrap;
+}
+
+@media (max-width: 640px) {
+  .pt-row {
+    flex-wrap: wrap;
+  }
+  .pt-actions {
+    width: 100%;
+    padding-top: 0;
+    justify-content: flex-end;
+  }
 }
 
 .conn-who-line {
@@ -5510,6 +5874,12 @@ function onMore(item: MenuItem) {
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
+}
+
+.conn-meta-tag {
+  font-size: 11.5px;
+  font-weight: 500;
+  color: var(--text-2);
 }
 
 .conn-lineage {
@@ -5528,18 +5898,61 @@ function onMore(item: MenuItem) {
   gap: 3px;
 }
 
+.conn-lineage-exited {
+  color: var(--fair-ink);
+  font-family: var(--font);
+  font-size: 11.5px;
+}
+
+.conn-diag-step {
+  border-top: 0;
+  padding-top: 10px;
+  padding-bottom: 10px;
+}
+
 .conn-diag-box {
-  padding: 10px 12px;
-  border-radius: 8px;
+  padding: 12px 14px;
+  border-radius: 10px;
+  border: 1px solid var(--separator);
   background: var(--surface-2);
 }
 
 .conn-diag-box.warning {
   background: var(--fair-soft);
+  border-color: color-mix(in srgb, var(--fair) 30%, var(--separator));
 }
 
 .conn-diag-box.error {
   background: var(--poor-soft);
+  border-color: color-mix(in srgb, var(--poor) 30%, var(--separator));
+}
+
+.conn-diag-head {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.conn-diag-readonly {
+  margin-left: auto;
+  font-size: 11.5px;
+  color: var(--text-3);
+}
+
+.conn-diag-dot {
+  width: 7px;
+  height: 7px;
+  border-radius: 50%;
+  flex: none;
+  background: var(--text-3);
+}
+
+.conn-diag-dot.warning {
+  background: var(--fair);
+}
+
+.conn-diag-dot.error {
+  background: var(--poor);
 }
 
 .conn-diag-title {
@@ -5547,6 +5960,7 @@ function onMore(item: MenuItem) {
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
+  margin-top: 4px;
   font-size: 13px;
   color: var(--text);
 }
@@ -5555,14 +5969,14 @@ function onMore(item: MenuItem) {
   margin: 4px 0 0;
   font-size: 12px;
   color: var(--text-2);
-  line-height: 1.45;
+  line-height: 1.48;
 }
 
 .conn-diag-actions {
   display: flex;
   flex-wrap: wrap;
   gap: 6px;
-  margin-top: 8px;
+  margin-top: 10px;
 }
 
 .conn-diag-feed {
@@ -5575,22 +5989,77 @@ function onMore(item: MenuItem) {
   min-width: 0;
 }
 
-.conn-diag-feed-head {
+.conn-diag-feed.error {
+  border-color: color-mix(in srgb, var(--poor) 36%, var(--card-border-subtle));
+}
+
+.conn-diag-feed.warning {
+  border-color: color-mix(in srgb, var(--fair) 36%, var(--card-border-subtle));
+}
+
+.conn-diag-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  min-height: 40px;
+  padding: 6px 12px 6px 14px;
+}
+
+.conn-diag-bar-summary {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 8px 12px;
-  padding: 10px 14px;
-  border-bottom: 1px solid var(--separator);
+  gap: 6px;
+  font-size: 12.5px;
+  color: var(--text);
 }
 
-.conn-diag-feed-title {
+.conn-diag-bar-icon {
+  flex: none;
+  color: var(--text-3);
+}
+
+.conn-diag-bar-icon.error {
+  color: var(--poor-ink);
+}
+
+.conn-diag-bar-icon.warning {
+  color: var(--fair-ink);
+}
+
+.conn-diag-bar-lead {
+  font-weight: 600;
+}
+
+.conn-diag-bar-sub,
+.conn-diag-bar-calm {
+  color: var(--text-2);
+}
+
+.conn-diag-bar-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex: none;
+}
+
+.conn-diag-toggle-btn {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  font-size: 13px;
-  color: var(--text);
-  flex: none;
+  gap: 4px;
+}
+
+.conn-diag-chevron {
+  transition: transform var(--dur-fast) var(--ease);
+}
+
+.conn-diag-chevron.open {
+  transform: rotate(90deg);
+}
+
+.conn-diag-drawer {
+  border-top: 1px solid var(--separator);
 }
 
 .conn-diag-feed-chips {
@@ -5598,8 +6067,8 @@ function onMore(item: MenuItem) {
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
-  flex: 1 1 200px;
-  min-width: 0;
+  padding: 8px 14px;
+  border-bottom: 1px solid var(--separator);
 }
 
 .conn-diag-chip.error {
@@ -5608,14 +6077,6 @@ function onMore(item: MenuItem) {
 
 .conn-diag-chip.warning {
   border-color: var(--fair-soft);
-}
-
-.conn-diag-feed-controls {
-  display: flex;
-  align-items: center;
-  gap: 4px;
-  margin-left: auto;
-  flex: none;
 }
 
 .conn-diag-feed-list {
@@ -5639,11 +6100,11 @@ function onMore(item: MenuItem) {
 }
 
 .conn-diag-feed-row.error {
-  background: color-mix(in srgb, var(--poor-soft) 45%, transparent);
+  background: color-mix(in srgb, var(--poor-soft) 40%, transparent);
 }
 
 .conn-diag-feed-row.warning {
-  background: color-mix(in srgb, var(--fair-soft) 45%, transparent);
+  background: color-mix(in srgb, var(--fair-soft) 40%, transparent);
 }
 
 .conn-diag-feed-main {
@@ -5667,6 +6128,11 @@ function onMore(item: MenuItem) {
   font-size: 12px;
   color: var(--text-2);
   word-break: break-all;
+}
+
+.conn-diag-feed-extra {
+  font-size: 11.5px;
+  color: var(--text-3);
 }
 
 .conn-diag-feed-actions {
