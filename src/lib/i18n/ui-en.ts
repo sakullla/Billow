@@ -2104,7 +2104,7 @@ export const UI_EN: Record<string, string> = {
   // Config Viewer & Multi-Protocol Custom Node Form & Reorder (R1, R2, R7)
   '覆写库 {0} 项': '{0} library overrides',
   '可视化规则 {0} 条': '{0} visual rules',
-  '{0} 条规则目标缺失已跳过': '{0} rules skipped (missing target)',
+  '{0} 条规则目标缺失，已改用 DIRECT': '{0} rules use DIRECT because their targets are missing',
   '可视化表单': 'Visual form',
   '加密方式': 'Cipher',
   '客户端指纹': 'Client fingerprint',
@@ -2256,8 +2256,8 @@ export const UI_EN: Record<string, string> = {
   '请输入有效域名，不包含协议或路径': 'Enter a valid domain without scheme or path',
   'GEOIP 需为国家/地区代码，例如 CN、US、PRIVATE': 'GEOIP must be a country/region code such as CN, US, or PRIVATE',
   '同作用域内已存在相同的启用规则': 'An identical enabled rule already exists in this scope',
-  '目标策略「{0}」在当前配置中不存在，应用时将被安全跳过':
-    'Target policy “{0}” does not exist in the current profile and will be safely skipped',
+  '目标策略「{0}」在当前配置中不存在，应用时将使用 DIRECT':
+    'Target policy “{0}” is missing from the current profile. This rule will use DIRECT.',
   '局域网直连': 'LAN direct',
   '中国 IP 直连': 'China IP direct',
   '中国大陆直连': 'Mainland China direct',
@@ -2336,11 +2336,9 @@ export const UI_EN: Record<string, string> = {
   '配置快照': 'Snapshots',
   '分流规则': 'Routing rules',
   '快照': 'Snapshots',
-  '有 {0} 条可视化分流规则引用的策略组在当前配置中不存在，已被安全跳过。':
-    '{0} visual routing rules reference proxy groups missing from the current profile and were safely skipped.',
+  '有 {0} 条可视化分流规则的目标在当前配置中不存在，已改用 DIRECT。':
+    '{0} visual routing rules use DIRECT because their targets are missing from the current profile.',
   '查看规则': 'View rules',
-  '有 {0} 条可视化分流规则指向当前配置中不存在的策略组，已被安全跳过。':
-    '{0} visual routing rules target proxy groups missing from the current profile and were safely skipped.',
   '修改规则': 'Edit rules',
   '连接后才能查询出口 IP': 'Connect to query the exit IP',
   '出口 IP': 'Exit IP',

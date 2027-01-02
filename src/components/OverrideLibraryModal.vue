@@ -19,6 +19,7 @@ import Icon from './Icon.vue'
 import ListRow from './ListRow.vue'
 import Menu, { type MenuItem } from './Menu.vue'
 import Modal from './Modal.vue'
+import RuleTargetWarnings from './RuleTargetWarnings.vue'
 import TabActions from './resources/TabActions.vue'
 import { useUnsavedGuard } from './resources/unsaved'
 import UnsavedDialog from './resources/UnsavedDialog.vue'
@@ -1236,6 +1237,7 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
               <span>{{ tr('当前预览已按上限截断（共 {0} 行）', { 0: fullPreviewTruncatedLines }) }}</span>
             </div>
 
+            <RuleTargetWarnings :warnings="fullPreview.rule_warnings" />
             <div
               v-if="fullPreview.visual_rule_warnings.length"
               class="banner warn small"
@@ -1415,6 +1417,7 @@ function onItemMenuSelect(item: OverrideItemView, index: number, menuItem: MenuI
               <Icon name="alert" :size="13" /> {{ previewResult.error }}
             </p>
 
+            <RuleTargetWarnings :warnings="previewResult.rule_warnings" />
             <!-- Per-step trace -->
             <ul v-if="previewResult.steps?.length" class="ov-steps-list" data-testid="override-step-traces">
               <li v-for="(step, idx) in previewResult.steps" :key="`${step.source_id}-${idx}`" class="ov-step-item small">

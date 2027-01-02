@@ -608,9 +608,25 @@ pub fn set_system_proxy_with_settings(
         return;
     };
     proxy.configure(settings);
-    if open_proxy(model, &settings.effective_host(), port, proxy) {
+    let host = settings.effective_host();
+    let moving = model.system_proxy && model.endpoint.as_ref().is_some_and(|old| old.port != port);
+    let previous_failure = model.failure.clone();
+    if open_proxy(model, &host, port, proxy) {
         model.system_proxy = true;
         model.connected = true;
+    } else if moving {
+        // The old listener has moved. Retry the OS write once, then release
+        // only our old endpoint instead of leaving it pointed at a dead port.
+        if open_proxy(model, &host, port, proxy) {
+            model.failure = previous_failure;
+            model.connected = true;
+        } else {
+            if clear_owned(model, proxy) {
+                model.system_proxy = false;
+                model.endpoint = None;
+            }
+            model.connected = model.tun;
+        }
     }
 }
 
@@ -8078,6 +8094,14 @@ mod tests {
         set_system_proxy(&mut model, true, Some(7890), &mut empty_err);
         assert!(!model.system_proxy);
         assert_eq!(model.failure.as_deref(), Some("系统代理没有打开"));
+
+        model.system_proxy = true;
+        model.connected = true;
+        model.endpoint = Some(endpoint());
+        set_system_proxy(&mut model, true, Some(7891), &mut failing);
+        assert!(!model.system_proxy && !model.connected);
+        assert!(model.endpoint.is_none(), "do not leave the old 7890 listener selected");
+        assert_eq!(model.failure.as_deref(), Some(specific));
     }
 
     #[test]

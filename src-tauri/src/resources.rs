@@ -18,6 +18,9 @@ use crate::diagnostics;
 use crate::engine::Engine;
 use crate::nodes::ControllerEndpoint;
 
+#[path = "resources/geo_activation.rs"]
+mod geo_activation;
+
 // Both binaries must use the same implicit cache key, including repeated headers.
 #[path = "../../native-kernel/crates/billow-kernel/src/provider_cache.rs"]
 mod provider_cache;
@@ -750,8 +753,8 @@ pub(crate) fn match_rule_provider_in_config_with_ctx<'a>(
 /// `Country.mmdb`, `ASN.mmdb`) filenames so case-sensitive filesystems report
 /// bundled or downloaded databases accurately.
 pub const GEO_SPECS: [(&str, &str, &str, &[&str]); 4] = [
-    ("geoip", "GeoIP", "GeoIP.dat", &["geoip.dat", "GeoIP.dat"]),
-    ("geosite", "GeoSite", "GeoSite.dat", &["geosite.dat", "GeoSite.dat"]),
+    ("geoip", "GeoIP", "GeoIP.dat", &["GeoIP.dat", "geoip.dat"]),
+    ("geosite", "GeoSite", "GeoSite.dat", &["GeoSite.dat", "geosite.dat"]),
     (
         "mmdb",
         "MMDB",
@@ -762,7 +765,7 @@ pub const GEO_SPECS: [(&str, &str, &str, &[&str]); 4] = [
         "asn",
         "ASN",
         "ASN.mmdb",
-        &["GeoLite2-ASN.mmdb", "ASN.mmdb", "asn.mmdb"],
+        &["ASN.mmdb", "asn.mmdb"],
     ),
 ];
 
@@ -798,7 +801,7 @@ pub fn geo_files(home: Option<&Path>) -> Vec<GeoFile> {
                         .find(|(actual, _, _)| actual == candidate || key == "mmdb" && actual.eq_ignore_ascii_case(candidate))
                         .map(|(actual, size, modified_ms)| (actual.as_str(), *size, *modified_ms))
                 })
-                .max_by_key(|&(_, size, modified_ms)| (size > 0, modified_ms.unwrap_or(0)));
+                .next();
             GeoFile {
                 key: key.to_string(),
                 label: label.to_string(),
@@ -1064,6 +1067,31 @@ mod tests {
     const ASN: &[u8] = b"\0\0\x11\0\0\x01\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\0\
         \xe1\x58autonomous_system_number\xc2\xfc\x00\xab\xcd\xefMaxMind.com\
         \xe4\x4anode_count\xc1\x01\x4brecord_size\xa1\x18\x4aip_version\xa1\x04\x4ddatabase_type\x4cGeoLite2-ASN";
+
+    #[test]
+    fn offline_geo_install_preserves_unselected_files_and_uses_the_engines_asn_path() {
+        let home = tempfile::tempdir().unwrap();
+        let home = home.path();
+        fs::write(home.join("GeoLite2-ASN.mmdb"), b"legacy import").unwrap();
+        fs::write(home.join("geoip.metadb"), MMDB).unwrap();
+        fs::write(home.join("geosite.dat"), GEOSITE).unwrap();
+        let staged = tempfile::tempdir_in(home).unwrap();
+        let keys = ["asn".into(), "geosite".into()];
+        let urls = ["asn", "geosite"].map(|key| (key.to_owned(), vec![key.to_owned()]));
+        let mut batch = run_geo_batch(staged.path(), &urls, &keys, false, |_| {}, |key, path| {
+            fs::write(path, if key == "asn" { ASN } else { b"truncated" }).unwrap();
+            Ok(())
+        }).unwrap();
+        assert!(!home.join("ASN.mmdb").exists());
+        batch.install(home, staged.path(), None, |_| panic!("offline update contacted a kernel"));
+        assert_eq!(batch.results[0].error.as_deref(), Some("invalid"));
+        assert_eq!(batch.results[0].file.file, "geosite.dat");
+        assert_eq!(batch.results[1].sync, None);
+        assert_eq!(batch.results[1].file.file, "ASN.mmdb");
+        assert_eq!(fs::read(home.join("ASN.mmdb")).unwrap(), ASN);
+        assert_eq!(fs::read(home.join("geoip.metadb")).unwrap(), MMDB);
+        assert_eq!(fs::read(home.join("geosite.dat")).unwrap(), GEOSITE);
+    }
 
     #[test]
     fn geo_mmdb_rejects_swapped_databases_and_missing_trees_before_replacement() {

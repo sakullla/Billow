@@ -8,6 +8,7 @@ export default {
   '下载中断': 'Download interrupted',
   '文件写入失败': 'Could not write file',
   '下载内容无效': 'Invalid download',
+  '更新未能应用，已保留原数据库': 'Could not apply the update. The previous database was kept.',
   '下载失败': 'Download failed',
   'GEO 下载地址保存失败，请检查后重试。': 'Could not save GEO URLs. Check them and retry.',
   'GEO 下载地址已保存': 'GEO URLs saved',

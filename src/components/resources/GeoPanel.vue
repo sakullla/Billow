@@ -184,7 +184,9 @@ const geoReport = computed(() => {
   const done = statuses.filter((row) => row.state === 'success').length
   const failed = failedGeo.value.length
   if (geoBusy.value) return tr('更新中 · 已完成 {0}/{1}', { 0: done + failed, 1: statuses.length })
-  if (statuses.some((row) => row.sync)) return tr('已下载 {0} 项 · 下载失败 {1} 项', { 0: done, 1: failed })
+  if (statuses.some((row) => row.sync) && !statuses.some((row) => row.error === 'rollback')) {
+    return tr('已下载 {0} 项 · 下载失败 {1} 项', { 0: done, 1: failed })
+  }
   return tr('成功 {0} 项 · 失败 {1} 项', { 0: done, 1: failed })
 })
 const retrySource = computed(() => failedGeo.value.map((key) => {

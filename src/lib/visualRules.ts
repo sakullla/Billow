@@ -18,6 +18,7 @@ export const BUILTIN_VISUAL_RULE_POLICIES = [
   'REJECT',
   'REJECT-DROP',
   'PASS',
+  'PASS-RULE',
   'COMPATIBLE',
   'GLOBAL',
 ] as const
@@ -253,7 +254,7 @@ export function getVisualRulePolicyTone(policy: string, hasWarning = false): Vis
   const upper = policy.trim().toUpperCase()
   if (upper === 'DIRECT') return 'direct'
   if (upper === 'REJECT' || upper === 'REJECT-DROP') return 'reject'
-  if (upper === 'PASS' || upper === 'COMPATIBLE') return 'neutral'
+  if (upper === 'PASS' || upper === 'PASS-RULE' || upper === 'COMPATIBLE') return 'neutral'
   return 'proxy'
 }
 

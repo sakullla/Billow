@@ -1955,33 +1955,38 @@ impl ServerState {
                 let keys: Vec<String> = opt_parse_field(&args, &["keys"])?.unwrap_or_default();
                 let jsdelivr_once = opt_bool(&args, &["jsdelivrOnce", "jsdelivr_once"]).unwrap_or(false);
                 let home = self.geo_dir.clone().unwrap_or_else(|| self.kernel_home_path());
-                let (urls, local_proxy, _, _) = {
+                static GEO_UPDATE: std::sync::Mutex<()> = std::sync::Mutex::new(());
+                let _guard = GEO_UPDATE.try_lock().map_err(|_| "GEO 更新正在进行")?;
+                let (urls, local_proxy) = {
                     let mut s = self.session.lock().unwrap_or_else(|p| p.into_inner());
                     let Session { book, runtime, .. } = &mut *s;
                     book.geo_download_context(runtime)
                 };
+                std::fs::create_dir_all(&home).map_err(|e| e.to_string())?;
+                let staged = tempfile::tempdir_in(&home).map_err(|e| e.to_string())?;
+                let effective_files = resources::geo_files(Some(&home));
                 let mut batch = resources::download_geo_files(
-                    &home,
+                    staged.path(),
                     &urls,
                     &keys,
                     jsdelivr_once,
                     local_proxy.as_deref(),
-                    |update| {
+                    |mut update| {
+                        update.show_packet_file(&effective_files, resources::GeoSync::Pending);
                         if let Ok(val) = serde_json::to_value(&update) {
                             self.emit("geo-update", val);
                         }
                     },
                 )?;
-                if !batch.results.iter().all(|item| item.error.is_some()) {
-                    let (_, _, controller, effective_yaml) = {
-                        let mut s = self.session.lock().unwrap_or_else(|p| p.into_inner());
-                        let Session { book, runtime, .. } = &mut *s;
-                        book.geo_download_context(runtime)
-                    };
-                    if let (Some(endpoint), Some(yaml)) = (controller, effective_yaml) {
-                        let rewritten = crate::profile::preserve_controller_endpoint(&yaml, &endpoint);
-                        batch.activation_failed = crate::nodes::put_config(&endpoint, &rewritten).is_err();
+                if batch.results.iter().all(|item| item.error.is_some()) {
+                    batch.files = effective_files;
+                    for update in &mut batch.results {
+                        update.show_packet_file(&batch.files, resources::GeoSync::Pending);
                     }
+                } else {
+                    let mut s = self.session.lock().unwrap_or_else(|p| p.into_inner());
+                    let Session { book, runtime, .. } = &mut *s;
+                    book.install_geo(runtime, &home, staged.path(), &mut batch)?;
                 }
                 to_json(batch)
             }

@@ -8375,6 +8375,23 @@ rules:
     }
 
     #[test]
+    fn explicit_rule_precedes_a_direct_geosite_classification() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(dir.path().join("GeoSite.dat"),
+            geo_match::test_fixtures::build_geosite_dat(&[("CN", &[(2, "files.example.test", &[])])])
+        ).unwrap();
+        for (prepend, expected) in [("", "DIRECT"), ("  - DOMAIN-SUFFIX,files.example.test,Route\n", "Route")] {
+            let yaml = format!("rules:\n{prepend}  - GEOSITE,cn,DIRECT\n  - MATCH,REJECT\n");
+            let rows = test_match_rows(&yaml, &[]);
+            let result = match_rules_with_options(&rows, &yaml, None, Some(dir.path()), None,
+                &RuleMatchInput { target: "api.files.example.test".into(), ..Default::default() },
+                crate::engine::Engine::Mihomo).unwrap();
+            assert_eq!(result.matched.unwrap().proxy, expected);
+            assert!(!result.dns_used);
+        }
+    }
+
+    #[test]
     fn match_rules_evaluates_geo_regex_src_network_logic_subrule_and_optional_dns() {
         use geo_match::test_fixtures::*;
         let dir = std::env::temp_dir().join(format!("billow-match-geo-{}", std::process::id()));

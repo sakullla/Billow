@@ -277,6 +277,27 @@ describe('UI/UX polish', () => {
       }
     })
 
+    it('shows DIRECT fallbacks alongside script logs without changing the override draft', async () => {
+      const { wrapper, backend } = await mountApp()
+      await openPage(wrapper, 'profiles')
+      const source = '+rules:\n  - DOMAIN,example.test,Missing\n'
+      const warning = 'rules[0] 的目标「Missing」在当前配置中不存在，已降级为 DIRECT'
+      const preview = vi.spyOn(backend, 'previewOverride').mockResolvedValue({
+        yaml: 'rules:\n  - DOMAIN,example.test,DIRECT\n',
+        rule_warnings: [warning],
+        logs: ['script ran'],
+      })
+      storeOf(wrapper).overrideRequest.value = { id: 'p1', append: source }
+      await settle(300)
+      await body().get('[data-testid="override-preview"]').trigger('click')
+      await settle(300)
+      const panel = body().get('[data-testid="override-preview-panel"]')
+      expect(panel.get('[data-testid="rule-target-warnings"]').text()).toBe(warning)
+      expect(panel.text()).toContain('script ran')
+      await body().get('[data-testid="override-preview"]').trigger('click')
+      expect(preview).toHaveBeenLastCalledWith('p1', expect.stringContaining('DOMAIN,example.test,Missing'))
+    })
+
     it('merges connection rules into an existing +rules override without duplicating YAML keys', async () => {
       const { wrapper } = await mountApp()
       const store = storeOf(wrapper)

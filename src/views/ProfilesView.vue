@@ -20,6 +20,7 @@ import ListRow from '../components/ListRow.vue'
 import Menu, { type MenuInfo, type MenuItem } from '../components/Menu.vue'
 import Modal from '../components/Modal.vue'
 import PageHeader, { type PageTab } from '../components/PageHeader.vue'
+import RuleTargetWarnings from '../components/RuleTargetWarnings.vue'
 import { provideTabHeader } from '../components/resources/tabHeader'
 import { useUnsavedGuard } from '../components/resources/unsaved'
 import UnsavedDialog from '../components/resources/UnsavedDialog.vue'
@@ -2363,7 +2364,7 @@ watch(
     >
       <Icon name="alert" :size="15" />
       <span class="grow">
-        {{ tr('有 {0} 条可视化分流规则引用的策略组在当前配置中不存在，已被安全跳过。', { 0: store.visualRuleWarnings.value.length }) }}
+        {{ tr('有 {0} 条可视化分流规则的目标在当前配置中不存在，已改用 DIRECT。', { 0: store.visualRuleWarnings.value.length }) }}
       </span>
       <button type="button" class="btn ghost sm" @click="openVisualRules()">
         {{ tr('查看规则') }}
@@ -3132,6 +3133,7 @@ watch(
           </button>
         </header>
         <p v-if="preview.error" class="field-error small" role="alert"><Icon name="alert" :size="13" /> {{ tr(preview.error) }}</p>
+        <RuleTargetWarnings :warnings="preview.rule_warnings" />
         <ul v-if="preview.steps?.length" class="preview-steps-list" data-testid="override-preview-steps">
           <li v-for="(step, idx) in preview.steps" :key="`${step.source_id}-${idx}`" class="preview-step-row small">
             <div class="preview-step-head">
@@ -3223,6 +3225,7 @@ watch(
           <Icon name="alert" :size="13" /> {{ tr(fullPipelineError) }}
         </p>
         <template v-else-if="fullPipelinePreview">
+          <RuleTargetWarnings :warnings="fullPipelinePreview.rule_warnings" />
           <div class="pipeline-stage-tabs" role="tablist" data-testid="pipeline-stage-tabs">
             <button
               v-for="stage in fullPipelinePreview.stages"

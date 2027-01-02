@@ -163,6 +163,28 @@ describe('store lifecycle', () => {
     expect(store.refreshProgress.value).toEqual({ done: 1, total: 1, failed: 0 })
   })
 
+  it('keeps the final live profile when an older download returns after rapid switches', async () => {
+    const { backend, state, store } = setup()
+    const initial = await createDemoBackend().state()
+    const [first, second] = initial.profiles
+    const live = (id: string) => ({
+      ...initial, connected: true, kernel_running: true, tun: true, active_id: id,
+      profiles: initial.profiles.map(item => ({ ...item, current: item.id === id, failure: null })),
+    })
+    state.mockResolvedValue(live(first!.id))
+    await store.start()
+    const download = deferred<Snapshot>()
+    vi.spyOn(backend, 'refresh').mockReturnValue(download.promise)
+    vi.spyOn(backend, 'enable').mockImplementation(async id => live(id))
+    const refresh = store.update(first!.id)
+    await flushPromises()
+    await Promise.all([store.enable(second!.id), store.enable(first!.id), store.enable(second!.id)])
+    state.mockResolvedValue(live(second!.id))
+    download.resolve({ ...live(first!.id), connected: false, tun: false })
+    expect(await refresh).toBe(true)
+    expect(store.snapshot.value).toMatchObject({ active_id: second!.id, connected: true, tun: true })
+  })
+
   it('preserves unaffected groups and log rows when one group changes', async () => {
     const { store, state } = setup()
     const catalog: Snapshot['node_catalog'] = ['a', 'b'].map((name) => ({ name, kind: 'manual', now: '',

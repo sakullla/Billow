@@ -1319,7 +1319,7 @@ pub fn rewrite_controller_endpoint(yaml: &str, endpoint: &ControllerEndpoint) ->
 /// Provider initialisation happens after rules/groups become visible, so
 /// configs containing providers stay unconfirmed on timeout instead of risking
 /// an early success while the kernel is still loading.
-pub fn put_config(endpoint: &ControllerEndpoint, config_yaml: &str) -> Result<(), String> {
+pub fn put_config(endpoint: &ControllerEndpoint, config_yaml: &str) -> Result<(), ConfigRequestError> {
     put_config_with_timeouts(
         endpoint,
         config_yaml,
@@ -1408,7 +1408,7 @@ fn put_config_with_timeouts(
     config_yaml: &str,
     request_timeout: Duration,
     apply_wait: Duration,
-) -> Result<(), String> {
+) -> Result<(), ConfigRequestError> {
     let body = serde_json::json!({ "path": "", "payload": config_yaml });
     let hints = scan_yaml_reload_hints(config_yaml);
     let baseline = if !hints.has_providers
@@ -1424,13 +1424,12 @@ fn put_config_with_timeouts(
         Ok(()) => Ok(()),
         Err(ConfigRequestError::TimedOut(_)) => {
             if hints.has_providers || (baseline.rules.is_none() && baseline.groups.is_none()) {
-                return Err("配置没有热重载".to_string());
+                return Err(ConfigRequestError::TimedOut("配置没有热重载".to_string()));
             }
             let target = ReloadTarget::from_yaml(config_yaml);
             wait_for_config_applied(endpoint, &target, &baseline, apply_wait)
-                .map_err(ConfigRequestError::into_message)
         }
-        Err(error) => Err(error.into_message()),
+        Err(error) => Err(error),
     }
 }
 
@@ -1623,6 +1622,7 @@ fn wait_for_config_applied(
     }
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ConfigRequestError {
     Rejected(String),
     /// The response was lost or the controller returned a server error; the
@@ -1651,10 +1651,9 @@ pub fn patch_inbound_config(
 // The embedded handler acknowledges only after ApplyConfig returns. Matching
 // rules/groups cannot prove that changed node credentials have been applied.
 #[cfg(any(target_os = "android", test))]
-pub fn put_embedded_config(endpoint: &ControllerEndpoint, yaml: &str, token: &str) -> Result<(), String> {
+pub fn put_embedded_config(endpoint: &ControllerEndpoint, yaml: &str, token: &str) -> Result<(), ConfigRequestError> {
     let body = serde_json::json!({ "payload": yaml });
     request_config(endpoint, "PUT", "/configs?force=true", &body, Duration::from_secs(45), Some(token))
-        .map_err(ConfigRequestError::into_message)
 }
 
 fn request_config(
@@ -1732,17 +1731,17 @@ fn transport_timed_out(transport: &ureq::Transport) -> bool {
 /// standard listener between loopback and wildcard on the same port requires
 /// releasing the overlapping socket first, including inside a Packet Tunnel
 /// where the host has no child process to respawn.
-pub fn put_rust_config(endpoint: &ControllerEndpoint, yaml: &str) -> Result<(), String> {
+pub fn put_rust_config(endpoint: &ControllerEndpoint, yaml: &str) -> Result<(), ConfigRequestError> {
     // The Rust controller reports the outcome synchronously. Keep its bind
     // conflict recovery independent of Mihomo's rules and groups snapshots.
     let body = serde_json::json!({ "path": "", "payload": yaml });
-    let reload = || request_config(endpoint, "PUT", "/configs?force=true", &body, Duration::from_secs(12), None)
-        .map_err(ConfigRequestError::into_message);
+    let reload = || request_config(endpoint, "PUT", "/configs?force=true", &body, Duration::from_secs(12), None);
     let error = match reload() {
         Ok(()) => return Ok(()),
         Err(error) => error,
     };
-    let failed: std::net::SocketAddr = match error.strip_prefix("bind ")
+    let ConfigRequestError::Rejected(reason) = &error else { return Err(error); };
+    let failed: std::net::SocketAddr = match reason.strip_prefix("bind ")
         .and_then(|message| message.split_once(" failed: "))
         .and_then(|(addr, _)| addr.parse().ok()) {
         Some(addr) => addr,
@@ -1782,7 +1781,7 @@ pub fn put_rust_config(endpoint: &ControllerEndpoint, yaml: &str) -> Result<(), 
     let patch = |ports: serde_json::Map<String, serde_json::Value>| {
         http.patch(&url).set("Authorization", &authorization).set("Content-Type", "application/json")
             .send_string(&serde_json::Value::Object(ports).to_string())
-            .map(|_| ()).map_err(|e| e.to_string())
+            .map(|_| ()).map_err(|e| ConfigRequestError::Unconfirmed(e.to_string()))
     };
     patch(pause)?;
     // PATCH publishes a listener update. TCP and UDP workers release the
@@ -1796,7 +1795,11 @@ pub fn put_rust_config(endpoint: &ControllerEndpoint, yaml: &str) -> Result<(), 
                 std::thread::sleep(Duration::from_millis(10));
             }
             Err(reload) => {
-                patch(restore).map_err(|rollback| format!("{reload}；恢复代理监听失败：{rollback}"))?;
+                if let Err(rollback) = patch(restore) {
+                    return Err(ConfigRequestError::Unconfirmed(format!(
+                        "{}；恢复代理监听失败：{}", reload.into_message(), rollback.into_message()
+                    )));
+                }
                 return Err(reload);
             }
         }
@@ -4041,7 +4044,7 @@ proxies:
             let (port, server) = serve(responses);
             let endpoint = ControllerEndpoint { host: "127.0.0.1".into(), port, secret: "test".into() };
             let result = put_rust_config(&endpoint, yaml);
-            assert_eq!(result.err().as_deref(), fail.then_some("another port is busy"));
+            assert_eq!(result.err(), fail.then(|| ConfigRequestError::Rejected("another port is busy".into())));
             let requests = server.join().unwrap();
             let patch = |i: usize| {
                 assert!(requests[i].starts_with("PATCH /configs "));
@@ -5077,7 +5080,7 @@ proxy-groups:
             // response must therefore stay unconfirmed instead of polling.
             let err = put_config_with_timeouts(&endpoint, &yaml, Duration::from_millis(120), Duration::from_millis(450))
                 .unwrap_err();
-            assert_eq!(err, "配置没有热重载", "{key}");
+            assert_eq!(err, ConfigRequestError::TimedOut("配置没有热重载".into()), "{key}");
             let seen = finish_reload_server(stop, handle);
             assert!(seen.iter().any(|request| request.starts_with("PUT /configs")));
             assert!(
@@ -5112,7 +5115,7 @@ proxy-groups:
         let yaml = "proxies:\n  - name: New Node\n    type: direct\nproxy-groups:\n  - name: Group\n    proxies: [New Node]\nrules:\n  - DOMAIN,new.example,Group\n";
         let err = put_config_with_timeouts(&endpoint, yaml, Duration::from_millis(120), Duration::from_millis(450))
             .unwrap_err();
-        assert_eq!(err, "配置没有热重载");
+        assert_eq!(err, ConfigRequestError::TimedOut("配置没有热重载".into()));
         let seen = finish_reload_server(stop, handle);
         assert!(
             seen.iter().filter(|request| request.starts_with("GET /rules ")).count() >= 3,
@@ -5140,7 +5143,7 @@ proxy-groups:
             Duration::from_millis(650),
         )
         .unwrap_err();
-        assert_eq!(err, "配置没有热重载");
+        assert_eq!(err, ConfigRequestError::TimedOut("配置没有热重载".into()));
         finish_reload_server(stop, handle)
     }
 
@@ -5215,7 +5218,7 @@ proxy-groups:
         let yaml = "proxies:\n  - name: Same Name\n    type: direct\nproxy-groups:\n  - name: Group\n    proxies: [Same Name]\nrules:\n  - DOMAIN,same.example,Group\n";
         let err = put_config_with_timeouts(&endpoint, yaml, Duration::from_millis(120), Duration::from_millis(450))
             .unwrap_err();
-        assert_eq!(err, "配置没有热重载");
+        assert_eq!(err, ConfigRequestError::TimedOut("配置没有热重载".into()));
         finish_reload_server(stop, handle);
     }
 
@@ -5249,7 +5252,7 @@ proxy-groups:
         let endpoint = ControllerEndpoint { host: "127.0.0.1".into(), port, secret: String::new() };
         let err = put_config_with_timeouts(&endpoint, yaml, Duration::from_millis(120), Duration::from_millis(450))
             .unwrap_err();
-        assert_eq!(err, "配置没有热重载");
+        assert_eq!(err, ConfigRequestError::TimedOut("配置没有热重载".into()));
         finish_reload_server(stop, handle);
 
         // Once the group loses the removed node, that membership change is
@@ -5276,7 +5279,7 @@ proxy-groups:
         let endpoint = ControllerEndpoint { host: "127.0.0.1".into(), port, secret: String::new() };
         let err = put_config_with_timeouts(&endpoint, "mode: rule\n", Duration::from_millis(120), Duration::from_millis(450))
             .unwrap_err();
-        assert_eq!(err, "配置没有热重载");
+        assert_eq!(err, ConfigRequestError::TimedOut("配置没有热重载".into()));
         finish_reload_server(stop, handle);
     }
 
@@ -5293,7 +5296,7 @@ proxy-groups:
         let yaml = "proxies:\n  - name: New Node\n    type: direct\n";
         let err = put_config_with_timeouts(&endpoint, yaml, Duration::from_millis(120), Duration::from_millis(450))
             .unwrap_err();
-        assert_eq!(err, "配置没有热重载");
+        assert_eq!(err, ConfigRequestError::TimedOut("配置没有热重载".into()));
         finish_reload_server(stop, handle);
     }
 

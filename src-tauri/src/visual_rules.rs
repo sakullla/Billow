@@ -3,9 +3,8 @@
 //! Validates and normalizes 16 standard Mihomo/Billow rule types, injects
 //! enabled rules either ahead of the profile's `rules:` list (`Prepend`) or
 //! right before the last `MATCH`/`FINAL` fallback rule (`BeforeMatch`), and
-//! skips any rule whose target policy does not exist in the current config
-//! (recording a `VisualRuleWarning`) so switching subscriptions never breaks
-//! connection startup.
+//! uses DIRECT with a `VisualRuleWarning` for missing targets without
+//! modifying the saved policy.
 
 #![allow(dead_code)]
 
@@ -24,6 +23,7 @@ const BUILTIN_POLICIES: &[&str] = &[
     "REJECT",
     "REJECT-DROP",
     "PASS",
+    "PASS-RULE",
     "COMPATIBLE",
     "GLOBAL",
 ];
@@ -145,15 +145,19 @@ impl Default for VisualRule {
 
 impl VisualRule {
     pub fn format_rule_line(&self) -> String {
+        self.format_with_policy(&self.policy)
+    }
+
+    fn format_with_policy(&self, policy: &str) -> String {
         if self.no_resolve && self.rule_type.supports_no_resolve() {
             format!(
                 "{},{},{},no-resolve",
                 self.rule_type.as_str(),
                 self.value,
-                self.policy
+                policy
             )
         } else {
-            format!("{},{},{}", self.rule_type.as_str(), self.value, self.policy)
+            format!("{},{},{}", self.rule_type.as_str(), self.value, policy)
         }
     }
 }
@@ -683,12 +687,67 @@ pub fn extract_valid_targets(doc: &Value, extra_targets: &[String]) -> HashSet<S
     targets
 }
 
-fn policy_exists(policy: &str, valid_targets: &HashSet<String>) -> bool {
-    if valid_targets.contains(policy) {
-        return true;
+/// Locate just the outbound field. Commas inside logical expressions or regexes
+/// belong to the payload. SUB-RULE jumps to a list, not an outbound.
+fn outbound_field(line: &str) -> Option<std::ops::Range<usize>> {
+    let (kind, body) = line.split_once(',')?;
+    let kind = kind.trim().to_ascii_uppercase();
+    let field = match kind.as_str() {
+        "" | "SUB-RULE" | "SUB-RULES" => return None,
+        "MATCH" | "FINAL" => body,
+        "AND" | "OR" | "NOT" => {
+            let (payload, field) = body.rsplit_once(',')?;
+            if !payload.trim().starts_with('(') || !payload.trim().ends_with(')') {
+                return None;
+            }
+            field
+        }
+        "DOMAIN-REGEX" | "PROCESS-NAME-REGEX" | "PROCESS-PATH-REGEX" => body.rsplit_once(',')?.1,
+        _ => {
+            let (payload, field) = body.split_once(',')?;
+            if payload.trim().is_empty() {
+                return None;
+            }
+            field
+        }
+    };
+    let start = line.len() - field.len();
+    let end = start + field.find(',').unwrap_or(field.len());
+    (start < end).then_some(start..end)
+}
+
+/// Run after all overlays, including collision-safe custom node names. Keep the
+/// subscription and override sources intact so the same rule can work elsewhere.
+pub fn fallback_missing_targets(doc: &mut Value, targets: &HashSet<String>) -> Vec<String> {
+    let mut warnings = Vec::new();
+    let mut repair = |path: &str, rules: &mut Vec<Value>| {
+        for (index, item) in rules.iter_mut().enumerate() {
+            let Value::String(line) = item else { continue };
+            let Some(range) = outbound_field(line) else { continue };
+            // Mihomo trims delimiter padding but treats quotes inside a rule
+            // string as part of the actual policy name.
+            let policy = line[range.clone()].trim();
+            if policy.is_empty() || targets.contains(policy) {
+                continue;
+            }
+            warnings.push(i18n::tr_args(
+                Key::RuleTargetFallback,
+                &[("rule", &format!("{path}[{index}]")), ("policy", policy)],
+            ));
+            line.replace_range(range, "DIRECT");
+        }
+    };
+    if let Some(rules) = doc.get_mut("rules").and_then(Value::as_sequence_mut) {
+        repair("rules", rules);
     }
-    let upper = policy.to_ascii_uppercase();
-    BUILTIN_POLICIES.contains(&upper.as_str())
+    if let Some(lists) = doc.get_mut("sub-rules").and_then(Value::as_mapping_mut) {
+        for (name, list) in lists {
+            if let (Some(name), Some(rules)) = (name.as_str(), list.as_sequence_mut()) {
+                repair(&format!("sub-rules[{name}]"), rules);
+            }
+        }
+    }
+    warnings
 }
 
 /// Evaluates applicable enabled rules for `profile_id` (`None` = global only,
@@ -722,18 +781,19 @@ pub fn evaluate_applicable_rules(
 
     let mut emitted_lines = HashSet::new();
     for rule in profile_scoped.into_iter().chain(global_scoped.into_iter()) {
-        if !policy_exists(&rule.policy, valid_targets) {
+        let line = if valid_targets.contains(&rule.policy) {
+            rule.format_rule_line()
+        } else {
             result.warnings.push(VisualRuleWarning {
                 rule_id: rule.id.clone(),
                 policy: rule.policy.clone(),
                 reason: i18n::tr_args(
-                    Key::VisualRuleMissingTarget,
-                    &[("policy", rule.policy.as_str())],
+                    Key::RuleTargetFallback,
+                    &[("rule", &rule.id), ("policy", &rule.policy)],
                 ),
             });
-            continue;
-        }
-        let line = rule.format_rule_line();
+            rule.format_with_policy("DIRECT")
+        };
         if emitted_lines.insert(line.clone()) {
             match rule.position {
                 VisualRulePosition::Prepend => result.prepended_lines.push(line.clone()),
@@ -1039,6 +1099,67 @@ pub fn preview_visual_rules(
 mod tests {
     use super::*;
 
+    #[test]
+    fn fallback_repairs_only_unknown_outbounds_in_rules_and_sub_rules() {
+        let mut doc: Value = serde_yaml::from_str(r#"
+proxies: [{name: Edge 1}]
+proxy-groups: [{name: Pool}]
+rules:
+  - DOMAIN,a.test,Edge 1
+  - MATCH,Pool
+  - RULE-SET,ads,pool,no-resolve
+  - IP-CIDR,192.0.2.0/24,Edge1,src,no-resolve
+  - AND,((NETWORK,tcp),(OR,((DST-PORT,80),(DST-PORT,443)))),🌐 Pool
+  - OR,((DOMAIN,a.test),(DOMAIN,b.test)),Pool
+  - NOT,((DOMAIN,ignore.test)),Old
+  - DOMAIN-REGEX,^x{1,4}$,Missing
+  - SUB-RULE,(NETWORK,tcp),branch
+  - AND,((IP-CIDR,192.0.2.0/24,no-resolve),(NETWORK,tcp)),Missing
+  - MATCH,"Pool"
+  - MATCH,Missing
+sub-rules:
+  branch: ['MATCH,Old']
+"#).unwrap();
+        let targets = extract_valid_targets(&doc, &[]);
+        let warnings = fallback_missing_targets(&mut doc, &targets);
+        let lines: Vec<_> = doc["rules"].as_sequence().unwrap().iter().map(|v| v.as_str().unwrap()).collect();
+        assert_eq!(lines, [
+            "DOMAIN,a.test,Edge 1",
+            "MATCH,Pool",
+            "RULE-SET,ads,DIRECT,no-resolve",
+            "IP-CIDR,192.0.2.0/24,DIRECT,src,no-resolve",
+            "AND,((NETWORK,tcp),(OR,((DST-PORT,80),(DST-PORT,443)))),DIRECT",
+            "OR,((DOMAIN,a.test),(DOMAIN,b.test)),Pool",
+            "NOT,((DOMAIN,ignore.test)),DIRECT",
+            "DOMAIN-REGEX,^x{1,4}$,DIRECT",
+            "SUB-RULE,(NETWORK,tcp),branch",
+            "AND,((IP-CIDR,192.0.2.0/24,no-resolve),(NETWORK,tcp)),DIRECT",
+            "MATCH,DIRECT",
+            "MATCH,DIRECT",
+        ]);
+        assert_eq!(doc["sub-rules"]["branch"][0], "MATCH,DIRECT");
+        assert_eq!(warnings.len(), 9);
+        assert!(warnings[0].contains("rules[2]") && warnings[0].contains("pool") && warnings[0].contains("DIRECT"));
+        assert!(warnings[8].contains("sub-rules[branch][0]"));
+        assert!(fallback_missing_targets(&mut doc, &targets).is_empty());
+    }
+
+    #[test]
+    fn fallback_preserves_builtins_and_leaves_unparseable_input_to_the_kernel() {
+        for yaml in [
+            "{}",
+            "rules: []",
+            "rules: [null, 1, '', 'MATCH', 'DOMAIN,a.test', 'AND,((NETWORK,tcp))', 'MATCH,']",
+            "rules: ['MATCH,DIRECT','MATCH,REJECT','MATCH,REJECT-DROP','MATCH,COMPATIBLE','MATCH,GLOBAL','MATCH,PASS','MATCH,PASS-RULE']",
+        ] {
+            let original: Value = serde_yaml::from_str(yaml).unwrap();
+            let targets = extract_valid_targets(&original, &[]);
+            let mut doc = original.clone();
+            assert!(fallback_missing_targets(&mut doc, &targets).is_empty());
+            assert_eq!(doc, original);
+        }
+    }
+
     fn rule(
         rule_type: VisualRuleType,
         value: &str,
@@ -1185,7 +1306,7 @@ mod tests {
     }
 
     #[test]
-    fn injects_prepended_rules_and_skips_missing_target_with_warning() {
+    fn injects_prepended_rules_and_falls_back_to_direct_with_warning() {
         let mut doc: Value = serde_yaml::from_str(
             "proxies:\n  - { name: HK-01, type: ss, server: 1.1.1.1, port: 443 }\nproxy-groups:\n  - { name: Proxy, type: select, proxies: [HK-01] }\nrules:\n  - MATCH,Proxy\n",
         )
@@ -1219,6 +1340,8 @@ mod tests {
         );
         assert_eq!(outcome.warnings.len(), 1);
         assert_eq!(outcome.warnings[0].policy, "DeletedGroup");
+        assert!(outcome.warnings[0].reason.contains("DIRECT"));
+        assert_eq!(state.rules[1].policy, "DeletedGroup");
         let rules_after: Vec<&str> = doc["rules"]
             .as_sequence()
             .unwrap()
@@ -1230,6 +1353,7 @@ mod tests {
             [
                 "DOMAIN,special.corp.com,自建落地",
                 "DOMAIN-SUFFIX,corp.com,DIRECT",
+                "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
                 "MATCH,Proxy",
             ]
         );
@@ -1389,9 +1513,10 @@ proxy-groups: [{ name: Proxy, type: select, proxies: [HK] }]
         assert_eq!(trace(&back, &[other, "MATCH,DIRECT"], "", hit), None);
         assert_eq!(trace(&back, &[other, "MATCH,DIRECT"], "", ("DomainSuffix", "a.example", "DIRECT")), None);
 
-        // Skipped for a missing policy or switched off: the subscription decides.
-        let skipped = [custom("vr1", DomainSuffix, "a.example", "Gone")];
-        assert_eq!(trace(&skipped, &[same], "", hit), None);
+        // A fallback hit is still attributed to the original custom rule.
+        let missing = [custom("vr1", DomainSuffix, "a.example", "Gone")];
+        assert_eq!(trace(&missing, &[same], "", hit), None);
+        assert_eq!(trace(&missing, &[same], "", ("DomainSuffix", "a.example", "DIRECT")).as_deref(), Some("vr1"));
         let off = [VisualRule { enabled: false, ..front[0].clone() }];
         assert_eq!(trace(&off, &[same], "", hit), None);
 

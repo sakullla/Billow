@@ -757,6 +757,7 @@ export interface OverrideStepTrace {
 export interface OverridePreview {
   yaml: string
   logs: string[]
+  rule_warnings?: string[]
   steps?: OverrideStepTrace[]
 }
 
@@ -789,6 +790,7 @@ export interface FullOverridePreview {
   final_truncated: boolean
   final_total_lines: number
   logs: string[]
+  rule_warnings?: string[]
   visual_rule_warnings: VisualRuleWarning[]
   error_stage: string | null
   error: string | null
@@ -4216,6 +4218,7 @@ export function normalizeOverridePreview(raw: unknown): OverridePreview {
   return {
     yaml: str(value.yaml),
     logs: strings(value.logs),
+    rule_warnings: strings(value.rule_warnings),
     steps: list(value.steps).map(normalizeOverrideStepTrace),
   }
 }
@@ -4253,6 +4256,7 @@ export function normalizeFullOverridePreview(raw: unknown): FullOverridePreview 
     final_truncated: Boolean(value.final_truncated),
     final_total_lines: num(value.final_total_lines) ?? 0,
     logs: strings(value.logs),
+    rule_warnings: strings(value.rule_warnings),
     visual_rule_warnings: list(value.visual_rule_warnings)
       .map(normalizeVisualRuleWarning)
       .filter((item): item is VisualRuleWarning => item !== null),

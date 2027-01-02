@@ -282,7 +282,7 @@ function rulePolicyMissing(rule: VisualRule): string | null {
   if (hasFreshPreview.value && appliesToTarget) {
     const match = previewData.value!.warnings.find((w) => w.rule_id === rule.id)
     if (match) {
-      return tr('目标策略「{0}」在当前配置中不存在，应用时将被安全跳过', { 0: match.policy })
+      return tr('目标策略「{0}」在当前配置中不存在，应用时将使用 DIRECT', { 0: match.policy })
     }
     return null
   }
@@ -300,10 +300,10 @@ function rulePolicyMissing(rule: VisualRule): string | null {
       (w) => w.rule_id === rule.id && w.policy === policy,
     )
     if (warningFromStore) {
-      return tr('目标策略「{0}」在当前配置中不存在，应用时将被安全跳过', { 0: warningFromStore.policy })
+      return tr('目标策略「{0}」在当前配置中不存在，应用时将使用 DIRECT', { 0: warningFromStore.policy })
     }
     if (hasActiveCatalog.value && !validPolicyTargets.value.has(policy)) {
-      return tr('目标策略「{0}」在当前配置中不存在，应用时将被安全跳过', { 0: rule.policy })
+      return tr('目标策略「{0}」在当前配置中不存在，应用时将使用 DIRECT', { 0: rule.policy })
     }
   }
   return null
@@ -1633,7 +1633,7 @@ const PanelShell = defineComponent({
               :data-testid="`visual-rule-warning-${index}`"
             >
               <div class="vr-row-warn-text small">
-                <span :title="rulePolicyMissing(rule)!">{{ tr('策略「{0}」不存在，应用时会跳过', { 0: rule.policy }) }}</span>
+                <span :title="rulePolicyMissing(rule)!">{{ tr('策略「{0}」不存在，应用时使用 DIRECT', { 0: rule.policy }) }}</span>
               </div>
               <SelectField
                 :model-value="QUICKFIX_PLACEHOLDER"

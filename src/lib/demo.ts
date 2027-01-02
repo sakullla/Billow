@@ -210,6 +210,7 @@ import {
   type TrafficRange,
   type UwpApp,
   type VisualProvidersState,
+  type VisualProviderWarning,
   type VisualRule,
   type VisualRuleWarning,
   type VisualRulesPreview,
@@ -2121,6 +2122,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     state.landing_presets = defaultLandingPresets()
     state.override_library = overrideItems.map(toOverrideView)
     state.visual_rule_warnings = computeVisualRuleWarnings(state.active_id, state.visual_rules.rules)
+    state.visual_provider_warnings = compileProviderRules(state.active_id).warnings
     state.tailscale_routing_state = computeDemoTailscaleRoutingState()
     if (killSwitchBlocking) state.kill_switch_blocking = true
     else delete state.kill_switch_blocking
@@ -2226,6 +2228,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       'REJECT',
       'REJECT-DROP',
       'PASS',
+      'PASS-RULE',
       'COMPATIBLE',
       'GLOBAL',
     ])
@@ -2338,7 +2341,28 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     }
   }
 
-  /** Enabled rules in injection order, without repeated lines and missing policies. */
+  function compileProviderRules(profileId: string | null) {
+    const targets = validVisualRuleTargets(profileId)
+    const lines: string[] = []
+    const warnings: VisualProviderWarning[] = []
+    for (const provider of state.visual_providers.rule_providers) {
+      const policy = provider.policy.trim()
+      if (!provider.enabled || !policy) continue
+      const found = targets.has(policy)
+      if (!found) {
+        warnings.push({
+          provider_id: provider.id,
+          provider_name: provider.name,
+          kind: 'rule',
+          reason: `RULE-SET,${provider.name} 的目标「${policy}」在当前配置中不存在，已降级为 DIRECT`,
+        })
+      }
+      lines.push(`RULE-SET,${provider.name},${found ? policy : 'DIRECT'}${provider.no_resolve ? ',no-resolve' : ''}`)
+    }
+    return { lines, warnings }
+  }
+
+  /** Enabled rules in injection order, deduplicated after policy fallback. */
   function applicableVisualRules(profileId: string | null, rulesList: readonly VisualRule[]) {
     const targets = validVisualRuleTargets(profileId)
     const profileScoped: VisualRule[] = []
@@ -2355,19 +2379,19 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     const warnings: VisualRuleWarning[] = []
     const emitted = new Set<string>()
     for (const rule of [...profileScoped, ...globalScoped]) {
-      const policyOk = targets.has(rule.policy) || targets.has(rule.policy.toUpperCase())
+      const policyOk = targets.has(rule.policy)
       if (!policyOk) {
         warnings.push({
           rule_id: rule.id,
           policy: rule.policy,
-          reason: `目标策略「${rule.policy}」在当前配置中不存在，已安全跳过`,
+          reason: `目标策略「${rule.policy}」在当前配置中不存在，已降级为 DIRECT`,
         })
-        continue
       }
-      const line = formatVisualRuleLine(rule)
+      const resolved = policyOk ? rule : { ...rule, policy: 'DIRECT' }
+      const line = formatVisualRuleLine(resolved)
       if (emitted.has(line)) continue
       emitted.add(line)
-      applied.push(rule)
+      applied.push(resolved)
     }
     return { applied, warnings }
   }
@@ -3776,7 +3800,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     const disabled = [...disabledRules]
     if (!state.kernel_running) return { rules: [], error: '内核没有运行', disabled }
     const visualCompiled = compileVisualRulesForProfile(state.active_id, state.visual_rules.rules)
-    const visualRows: RuleRow[] = visualCompiled.lines.map((line) => {
+    const visualRows: RuleRow[] = [...visualCompiled.lines, ...compileProviderRules(state.active_id).lines].map((line) => {
       const parts = line.split(',')
       return {
         kind: parts[0] ?? 'DOMAIN',
@@ -5402,6 +5426,8 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
         .map((oid) => overrideItems.find((item) => item.id === oid && item.enabled))
         .filter((item): item is DemoOverrideRecord => Boolean(item))
       const vrPreview = compileVisualRulesForProfile(target.id, state.visual_rules.rules)
+      const providerRules = compileProviderRules(target.id)
+      const generated = [...vrPreview.lines, ...providerRules.lines]
       const allLogs: string[] = []
       const makeStage = (
         stage: string,
@@ -5420,7 +5446,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
           counts: {
             proxies: target.proxy_count,
             proxy_groups: groupsDef().length,
-            rules: rules.length + (stage === 'visual_rules' ? vrPreview.lines.length : 0),
+            rules: rules.length + (stage === 'visual_rules' ? generated.length : 0),
             lines: lines.length,
           },
           changed_keys: changedKeys,
@@ -5461,10 +5487,10 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
         currentYaml = `${currentYaml}\n# inline override\n${inlineText.trim()}\n`
       }
       stages.push(makeStage('inline_override', '内联覆写', currentYaml, inlineText.trim() ? ['rules'] : [], inlineText.trim() ? inlineText.trim().split('\n').length : 0, 0, inlineSteps))
-      if (vrPreview.lines.length) {
-        currentYaml = `${currentYaml}\n# visual rules\n${vrPreview.lines.map((l) => `  - ${l}`).join('\n')}\n`
+      if (generated.length) {
+        currentYaml = `${currentYaml}\n# visual rules\n${generated.map((l) => `  - ${l}`).join('\n')}\n`
       }
-      stages.push(makeStage('visual_rules', '可视化分流规则', currentYaml, vrPreview.lines.length ? ['rules'] : [], vrPreview.lines.length, 0))
+      stages.push(makeStage('visual_rules', '可视化分流规则', currentYaml, generated.length ? ['rules'] : [], generated.length, 0))
       const finalLines = currentYaml.split('\n')
       return {
         profile_id: target.id,
@@ -5475,6 +5501,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
         final_total_lines: finalLines.length,
         logs: allLogs,
         visual_rule_warnings: vrPreview.warnings,
+        rule_warnings: providerRules.warnings.map((warning) => warning.reason),
         error_stage: null,
         error: null,
       }

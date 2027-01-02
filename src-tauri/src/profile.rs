@@ -4,7 +4,7 @@ use std::fs;
 use std::future::Future;
 use std::hash::{BuildHasher, RandomState};
 use std::io::{BufRead, BufReader, BufWriter, Read, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -1815,7 +1815,7 @@ pub struct ProvidersSnapshot {
 pub struct RulesSnapshot {
     pub rules: Vec<diagnostics::RuleRowView>,
     pub error: Option<String>,
-    /// Rule keys disabled for this run; cleared when the app restarts or the config changes.
+    /// Rule keys disabled for this run; cleared on restart or profile switch.
     pub disabled: Vec<String>,
 }
 
@@ -3976,6 +3976,72 @@ impl ProcessRuntime {
         self.launch(yaml, true, Some(cancel))
     }
 
+    fn put_live_config(
+        &mut self,
+        endpoint: &ControllerEndpoint,
+        yaml: &str,
+        verify_listeners: bool,
+    ) -> Result<(), nodes::ConfigRequestError> {
+        let config: Value = serde_yaml::from_str(yaml)
+            .map_err(|_| nodes::ConfigRequestError::Rejected(content_error()))?;
+        let mixed = read_i64(&config, "mixed-port")
+            .and_then(|p| u16::try_from(p).ok()).filter(|p| *p > 0);
+        let tun = config["tun"]["enable"].as_bool() == Some(true);
+        match self.engine {
+            Engine::Rust => nodes::put_rust_config(endpoint, yaml)?,
+            #[cfg(target_os = "android")]
+            Engine::Mihomo => nodes::put_embedded_config(endpoint, yaml, &self.mihomo_reload_token)?,
+            #[cfg(not(target_os = "android"))]
+            Engine::Mihomo => nodes::put_config(endpoint, yaml)?,
+        }
+        // Rust applies PUT synchronously. A rollback must still verify listeners
+        // because the requested configuration may have been partially applied.
+        if !verify_listeners {
+            return Ok(());
+        }
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline && self.running() {
+            if nodes::listeners_ready(endpoint, mixed, tun) {
+                return Ok(());
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Err(nodes::ConfigRequestError::Unconfirmed("重载后代理监听或 TUN 未就绪".into()))
+    }
+
+    fn reload_in_place(
+        &mut self,
+        endpoint: &ControllerEndpoint,
+        yaml: &str,
+        verify_listeners: bool,
+    ) -> Result<(), String> {
+        let skip_ready_probe = self.engine == Engine::Rust
+            && self.last_listener_sig.as_ref() == Some(&yaml_listener_signature(yaml))
+            && self.tun_active == yaml_tun_enabled(yaml)
+            && self.running();
+        let Err(error) = self.put_live_config(endpoint, yaml, verify_listeners && !skip_ready_probe) else {
+            return Ok(());
+        };
+        // A rejected PUT leaves the current generation intact. A lost reply
+        // or a successful PUT without listeners can mean a partial hand-off.
+        let rejected = matches!(&error, nodes::ConfigRequestError::Rejected(reason)
+            if !reason.contains("TUN restore failed:"));
+        let (mut message, hint) = friendly_listen_error_parts(&error.into_message());
+        if !rejected && let Some(previous) = self.last_requested_yaml.clone() {
+            let previous = preserve_controller_endpoint(&previous, endpoint);
+            if let Err(rollback) = self.put_live_config(endpoint, &previous, verify_listeners) {
+                message.push_str(&format!("；回退热重载失败：{}", rollback.into_message()));
+                if verify_listeners || self.child.is_some() {
+                    // The caller can now restore the last known good launch;
+                    // don't let it mistake a live but unusable process for success.
+                    self.stop();
+                }
+            }
+        }
+        self.pending_failure_hint = hint;
+        Err(message)
+    }
+
     fn launch(&mut self, config_yaml: &str, force: bool, cancel: Option<&AtomicBool>) -> Result<(), String> {
         let cancelled = || cancel.is_some_and(|flag| flag.load(Ordering::Acquire));
         if cancelled() {
@@ -4023,79 +4089,55 @@ impl ProcessRuntime {
             }
             #[cfg(not(target_os = "android"))]
             if let Some(endpoint) = self.controller.clone() {
-                let _ = fs::create_dir_all(&self.work_dir);
+                fs::create_dir_all(&self.work_dir).map_err(|_| "配置没有写入".to_string())?;
                 let effective_yaml = preserve_controller_endpoint(config_yaml, &endpoint);
-                let config: Value = serde_yaml::from_str(&effective_yaml).unwrap_or(Value::Null);
-                let mixed = read_i64(&config, "mixed-port")
-                    .and_then(|p| u16::try_from(p).ok())
-                    .filter(|p| *p > 0);
-                let tun = config
-                    .get("tun")
-                    .and_then(|t| t.get("enable")
-                    .and_then(Value::as_bool))
-                    == Some(true);
-                let next_sig = listener_signature_from_value(&config);
-                let prev_sig = self
-                    .last_listener_sig
-                    .clone()
-                    .or_else(|| self.last_requested_yaml.as_deref().map(yaml_listener_signature));
+                let next: Value = serde_yaml::from_str(&effective_yaml).map_err(|_| content_error())?;
+                let next_sig = listener_signature_from_value(&next);
+                // Mihomo may acknowledge PUT despite a failed bind. A TCP
+                // probe alone would then connect to the unrelated listener.
+                if self.engine == Engine::Mihomo
+                    && let Some(previous) = self.last_requested_yaml.as_deref()
+                {
+                    let current: Value = serde_yaml::from_str(previous).map_err(|_| content_error())?;
+                    let host = if next["allow-lan"].as_bool() == Some(true) {
+                        next["bind-address"].as_str().filter(|s| *s != "*").unwrap_or("0.0.0.0")
+                    } else {
+                        "127.0.0.1"
+                    };
+                    let listeners = ["mixed-port", "port", "socks-port", "redir-port", "tproxy-port"];
+                    for key in listeners {
+                        if let Some(port) = read_i64(&next, key).and_then(|p| u16::try_from(p).ok())
+                            && port != 0
+                            && !listeners.iter().any(|k| read_i64(&current, k) == Some(i64::from(port)))
+                            && (controller_bind_in_use(host, port)
+                                || (key == "mixed-port" && std::net::UdpSocket::bind((
+                                    ExternalControllerSettings::cleaned_bind(host).as_str(), port,
+                                )).is_err()))
+                        {
+                            self.pending_failure_hint = Some(FailureHint::Port);
+                            let address = format!("{host}:{port}");
+                            return Err(crate::i18n::tr_args(crate::i18n::Key::ListenerBusy, &[("address", &address)]));
+                        }
+                    }
+                }
                 let nanos = SystemTime::now()
                     .duration_since(UNIX_EPOCH)
                     .unwrap_or_default()
                     .as_nanos();
                 let next_path = self.work_dir.join(format!("runtime-{nanos}.yaml"));
-                let _ = fs::write(&next_path, &effective_yaml);
-                let put = if self.engine == Engine::Rust { nodes::put_rust_config } else { nodes::put_config };
-                match put(&endpoint, &effective_yaml) {
-                    Ok(()) => {
-                        // The Billow Rust kernel applies `PUT /configs` synchronously
-                        // before returning 204. When mixed-port, LAN bind settings
-                        // and TUN enablement did not change, skip the redundant
-                        // `GET /configs` + TCP dial readiness polling loop.
-                        let skip_ready_probe = self.engine == Engine::Rust
-                            && prev_sig.as_ref() == Some(&next_sig)
-                            && self.tun_active == tun
-                            && self.running();
-                        let mut ready = skip_ready_probe;
-                        if !ready {
-                            let deadline = Instant::now() + Duration::from_secs(5);
-                            while Instant::now() < deadline {
-                                if !self.running() {
-                                    break;
-                                }
-                                if nodes::listeners_ready(&endpoint, mixed, tun) {
-                                    ready = true;
-                                    break;
-                                }
-                                std::thread::sleep(Duration::from_millis(20));
-                            }
-                        }
-                        if ready {
-                            remove_stale_runtime_configs(&self.work_dir, &next_path);
-                            self.config_path = Some(next_path);
-                            self.last_requested_yaml = Some(config_yaml.to_string());
-                            self.last_listener_sig = Some(next_sig);
-                            self.tun_active = tun;
-                            self.cached_catalog = Arc::default();
-                            self.invalidate_node_catalog();
-                            return Ok(());
-                        }
-                        let _ = fs::remove_file(&next_path);
-                    }
-                    Err(err) => {
-                        let _ = fs::remove_file(&next_path);
-                        let (message, hint) = friendly_listen_error_parts(&err);
-                        let keep_running = match hint {
-                            Some(FailureHint::Tun) => !err.contains("TUN restore failed:"),
-                            Some(FailureHint::Port) => true,
-                            _ => err.contains("listen tcp "),
-                        };
-                        if keep_running && self.running() {
-                            self.pending_failure_hint = hint;
-                            return Err(message);
-                        }
-                    }
+                fs::write(&next_path, &effective_yaml).map_err(|_| "配置没有写入".to_string())?;
+                if let Err(error) = self.reload_in_place(&endpoint, &effective_yaml, true) {
+                    fs::remove_file(next_path).map_err(|e| format!("{error}；临时配置清理失败：{e}"))?;
+                    return Err(error);
                 }
+                remove_stale_runtime_configs(&self.work_dir, &next_path);
+                self.config_path = Some(next_path);
+                self.last_listener_sig = Some(next_sig);
+                self.last_requested_yaml = Some(config_yaml.to_string());
+                self.tun_active = tun_requested;
+                self.cached_catalog = Arc::default();
+                self.invalidate_node_catalog();
+                return Ok(());
             }
         }
         fs::create_dir_all(&self.work_dir).map_err(|_| "配置没有写入".to_string())?;
@@ -4809,13 +4851,8 @@ impl KernelLaunch for ProcessRuntime {
             return Err(KERNEL_DOWN.to_string());
         };
         let effective_yaml = preserve_controller_endpoint(config_yaml, &endpoint);
-        match self.engine {
-            Engine::Rust => nodes::put_rust_config(&endpoint, &effective_yaml)?,
-            #[cfg(target_os = "android")]
-            Engine::Mihomo => nodes::put_embedded_config(&endpoint, &effective_yaml, &self.mihomo_reload_token)?,
-            #[cfg(not(target_os = "android"))]
-            Engine::Mihomo => nodes::put_config(&endpoint, &effective_yaml)?,
-        }
+        let desktop = !cfg!(any(target_os = "android", target_os = "ios"));
+        self.reload_in_place(&endpoint, &effective_yaml, desktop)?;
         self.last_requested_yaml = Some(config_yaml.to_string());
         self.last_listener_sig = Some(yaml_listener_signature(config_yaml));
         self.cached_catalog = Arc::default();
@@ -6051,6 +6088,14 @@ impl ProfileBook {
             self.last_crash_ms = None;
             return self.kill_switch_restart_now(kernel, tun, vpn);
         }
+        // On the headless server enable_profile already starts the listener.
+        // A subsequent connect_session has no OS proxy to attach and must not
+        // issue another PUT merely because the controller is still starting.
+        if self.headless && self.connected && self.home_failure.is_none()
+            && self.tun_wanted == self.takeover.tun && kernel.running()
+        {
+            return self.publish(kernel);
+        }
         // A new connection attempt retires the previous home failure and crash counter. Switches do not.
         self.home_failure = None;
         self.crash_recoveries = 0;
@@ -6495,7 +6540,7 @@ impl ProfileBook {
         }
     }
 
-    fn apply_launch_settings(&self, yaml: &str) -> Result<(String, Option<i64>), String> {
+    fn apply_launch_settings(&self, yaml: &str, rule_warnings: &mut Vec<String>) -> Result<(String, Option<i64>), String> {
         let ctx = self.runtime_compile_context();
         apply_settings_for_platform_with_context(
             yaml,
@@ -6504,6 +6549,7 @@ impl ProfileBook {
             self.is_apple_packet_tunnel(),
             self.active_probe_slot_count(),
             &ctx,
+            rule_warnings,
         )
     }
 
@@ -6779,8 +6825,8 @@ impl ProfileBook {
 
     /// 重启内核 (R35): stops the process and respawns it with the current effective
     /// YAML instead of mihomo's `/restart`. System proxy, TUN / VPN and the outbound
-    /// mode come back as they were; a failed respawn releases takeover through
-    /// [`takeover::fail_kernel`] like any other failed launch.
+    /// mode come back as they were. On desktop, retry the previous live YAML
+    /// before releasing takeover through [`takeover::fail_kernel`].
     pub fn restart_kernel(
         &mut self,
         kernel: &mut dyn KernelLaunch,
@@ -6856,20 +6902,14 @@ impl ProfileBook {
                     self.apply_model(model);
                 }
             }
-            Err(StartError::Idle(message)) => {
-                self.home_failure = Some(message);
-                self.connected = false;
-                self.remember_current_failure();
-            }
-            // The config was rejected before the old process was stopped: nothing changed.
-            Err(StartError::Failed(message)) if kernel.running() => {
-                self.home_failure = Some(message);
-                self.remember_current_failure();
-            }
-            Err(StartError::Failed(message)) => {
-                let mut model = self.link_model();
-                takeover::fail_kernel(&mut model, proxy, tun, vpn, message);
-                self.apply_model(model);
+            Err(StartError::Idle(mut message) | StartError::Failed(mut message)) => {
+                if self.recover_listener(kernel, &mut message) {
+                    self.home_failure = Some(message);
+                } else {
+                    let mut model = self.link_model();
+                    takeover::fail_kernel(&mut model, proxy, tun, vpn, message);
+                    self.apply_model(model);
+                }
                 self.remember_current_failure();
             }
         }
@@ -6921,7 +6961,7 @@ impl ProfileBook {
         let android = self.platform == ClientPlatform::Android;
         let tun_active = self.takeover.tun || self.takeover.vpn;
         let (yaml, _port) = self
-            .kernel_yaml_for(target, tun_active, None)
+            .kernel_yaml_for(target, tun_active, None, &mut Vec::new())
             .map_err(|error| match error {
                 StartError::Idle(message) | StartError::Failed(message) => message,
             })?;
@@ -7369,7 +7409,15 @@ impl ProfileBook {
                 Ok(())
             }
             ClientPlatform::Ios if !kernel.running() => Ok(()),
-            _ => kernel.start_or_reload(yaml),
+            ClientPlatform::Android if self.takeover.vpn && kernel.running() => kernel.reload_config(yaml),
+            _ => {
+                let started = kernel.process_started();
+                kernel.start_or_reload(yaml)?;
+                if self.takeover.tun && self.settings.kill_switch && started != kernel.process_started() {
+                    self.kill_switch_rearm_due = true;
+                }
+                Ok(())
+            }
         }
     }
 
@@ -7399,7 +7447,7 @@ impl ProfileBook {
                 Ok(profile) => Some(profile),
                 Err(message) => {
                     self.profiles[index].refresh_failure = Some(message.clone());
-                    self.fail_activation(index, message);
+                    self.fail_activation(index, message, kernel);
                     return self.publish(kernel);
                 }
             }
@@ -7423,7 +7471,7 @@ impl ProfileBook {
         ) {
             Ok(prepared) => prepared,
             Err(PrepareError::Content) => {
-                self.fail_activation(index, content_error());
+                self.fail_activation(index, content_error(), kernel);
                 return self.publish(kernel);
             }
             Err(PrepareError::Override(reason)) => {
@@ -7443,97 +7491,97 @@ impl ProfileBook {
         let overlaid = match custom_nodes::inject_overlay(&prepared.yaml, &self.custom_nodes) {
             Ok(result) => result,
             Err(message) => {
-                self.fail_activation(index, message);
+                self.fail_activation(index, message, kernel);
                 return self.publish(kernel);
             }
         };
         let selected = self.profiles[index].selected.clone();
-        let desktop = self.platform == ClientPlatform::Desktop;
+        let (tun_enable, fd) = self.live_reload_tun_params(kernel, self.takeover, self.runtime_base.as_deref());
+        let mut rule_warnings = Vec::new();
         let (settled, settled_port) = match self
-            .apply_launch_settings(&overlaid.yaml)
+            .apply_launch_settings(&overlaid.yaml, &mut rule_warnings)
             .and_then(|(yaml, port)| {
                 // Subscription TUN settings must not replace the authorized session.
                 // In particular, an omitted enable flag disables Mihomo's TUN on reload.
-                // Desktop (Mihomo or the native kernel) follows the launcher's TUN
-                // switch; Android passes the VpnService fd as argv and iOS uses its
-                // Packet Tunnel, so their YAML is left untouched here.
-                if self.engine == Engine::Rust || desktop {
-                    self.stage_tun(self.engine, &yaml, self.takeover.tun, None, id)
-                        .map(|yaml| (yaml, port))
-                } else {
-                    Ok((yaml, port))
-                }
+                // Android Mihomo needs the live VpnService fd in every new YAML.
+                self.stage_tun(self.engine, &yaml, tun_enable, fd, id)
+                    .map(|yaml| (yaml, port))
             })
             .and_then(|(yaml, port)| ensure_tun_dns(&yaml, &self.settings, self.engine).map(|yaml| (yaml, port)))
         {
             Ok(result) => result,
             Err(message) => {
-                self.fail_activation(index, message);
+                self.fail_activation(index, message, kernel);
                 return self.publish(kernel);
             }
         };
-        let mut yaml = self.finish_yaml(&settled, &selected);
-        self.runtime_catalog = Arc::default();
-        self.auto_now.clear();
+        // Applying an inline override re-enters enable() for this same profile.
+        // Only a real switch should discard the session's mode and rule toggles.
+        let same_profile = self.active_id.as_deref() == Some(id);
+        let mode = if same_profile { self.chosen_mode.clone() } else { None };
+        let apply = |book: &mut Self, kernel: &mut dyn KernelLaunch, settled: &str| {
+            let base = book.finish_yaml(settled, &selected);
+            let base = match mode.as_deref() {
+                Some(mode) => force_mode(&base, mode)?,
+                None => base,
+            };
+            if same_profile {
+                book.apply_selected_profile(kernel, &book.filtered_runtime_yaml(&base)?)?;
+            } else {
+                book.apply_selected_profile(kernel, &base)?;
+            }
+            Ok::<_, String>(base)
+        };
         kernel.set_engine(self.engine);
-        let mut launch = self.apply_selected_profile(kernel, &yaml);
+        let mut launch = apply(self, kernel, &settled);
         // The probe listeners must never cost the activation (R1, R8): degrade
         // multi-slot (3) -> single-slot (1) -> disabled (0) cleanly.
         while launch.is_err()
             && self.settings.node_probe
             && !self.node_probe_suppressed
-            && yaml.contains(nodes::PROBE_LISTENER)
+            && settled.contains(nodes::PROBE_LISTENER)
         {
-            let slots_before = serde_yaml::from_str::<Value>(&yaml)
-                .ok()
-                .map(|v| probe_listener_slots(&v).len())
-                .unwrap_or(0);
-            if !self.node_probe_single_slot && slots_before > 1 {
+            if !self.node_probe_single_slot && self.active_probe_slot_count() > 1 {
                 self.node_probe_single_slot = true;
             } else {
                 self.node_probe_suppressed = true;
             }
             let retry = self
-                .apply_launch_settings(&overlaid.yaml)
-                .and_then(|(retry, _)| {
-                    if self.engine == Engine::Rust || desktop {
-                        self.stage_tun(self.engine, &retry, self.takeover.tun, None, id)
-                    } else {
-                        Ok(retry)
-                    }
-                })
+                .apply_launch_settings(&overlaid.yaml, &mut rule_warnings)
+                .and_then(|(retry, _)| self.stage_tun(self.engine, &retry, tun_enable, fd, id))
                 .and_then(|retry| ensure_tun_dns(&retry, &self.settings, self.engine));
             match retry {
-                Ok(retry) => {
-                    let retry = self.finish_yaml(&retry, &selected);
-                    launch = self.apply_selected_profile(kernel, &retry);
-                    yaml = retry;
+                Ok(retry) => launch = apply(self, kernel, &retry),
+                Err(reason) => {
+                    launch = Err(reason);
+                    break;
                 }
-                Err(_) => break,
             }
         }
-        if let Err(message) = launch {
-            let message = if message.is_empty() {
-                kernel_error()
-            } else {
-                message
-            };
-            // A cancelled authorization keeps the running session; the sentinel is
-            // ASCII protocol, not user-visible text (T8).
-            if message.starts_with(takeover::TUN_AUTHORIZATION_FAILED) {
-                self.pending_failure_hint = Some(FailureHint::Tun);
-                let reason = crate::i18n::tr(crate::i18n::Key::TunAuthorizationFailed).to_string();
-                self.profiles[index].failure = Some(reason.clone());
-                self.home_failure = Some(reason);
-                self.remember_current_failure();
-            } else {
-                self.pending_failure_hint = kernel.take_failure_hint();
-                self.fail_activation(index, message);
+        let yaml = match launch {
+            Ok(yaml) => yaml,
+            Err(message) => {
+                let message = if message.is_empty() { kernel_error() } else { message };
+                // A cancelled authorization keeps the running session.
+                if message.starts_with(takeover::TUN_AUTHORIZATION_FAILED) {
+                    self.pending_failure_hint = Some(FailureHint::Tun);
+                    let reason = crate::i18n::tr(crate::i18n::Key::TunAuthorizationFailed).to_string();
+                    self.profiles[index].failure = Some(reason.clone());
+                    self.home_failure = Some(reason);
+                    self.remember_current_failure();
+                } else {
+                    self.pending_failure_hint = kernel.take_failure_hint();
+                    self.fail_activation(index, message, kernel);
+                }
+                return self.publish(kernel);
             }
-            return self.publish(kernel);
+        };
+        self.runtime_catalog = Arc::default();
+        self.auto_now.clear();
+        self.set_runtime_base(yaml, rule_warnings);
+        if !same_profile {
+            self.disabled_rules.clear();
         }
-        self.set_runtime_base(yaml);
-        self.disabled_rules.clear();
         let now = now_ms();
         if let Some(fetched_item) = fetched.as_ref() {
             if !self.profiles[index].content.trim().is_empty()
@@ -7564,8 +7612,8 @@ impl ProfileBook {
             self.active_id = Some(profile.id.clone());
         }
         self.mixed_port = settled_port.or(prepared.mixed_port);
-        self.mode = prepared.mode.clone();
-        self.chosen_mode = prepared.mode;
+        self.mode = mode.or(prepared.mode);
+        self.chosen_mode = self.mode.clone();
         self.home_failure = None;
         self.input_error = None;
         self.apply_live_selections(kernel);
@@ -7573,9 +7621,33 @@ impl ProfileBook {
         self.publish(kernel)
     }
 
-    fn fail_activation_standalone(&mut self, message: String) {
+    /// A failed respawn must not turn an edit into a disconnect. Replay the
+    /// exact previous runtime (including disabled rules), never the new draft.
+    fn recover_listener(&mut self, kernel: &mut dyn KernelLaunch, message: &mut String) -> bool {
+        if kernel.running() {
+            return true;
+        }
+        if self.connected && self.runtime_base.is_some()
+            && matches!(self.platform, ClientPlatform::Desktop | ClientPlatform::Android)
+        {
+            match self.effective_config().and_then(|yaml| kernel.start_or_reload(&yaml)) {
+                Ok(()) if kernel.running() => {
+                    self.kill_switch_rearm_due |= self.takeover.tun && self.settings.kill_switch;
+                    self.apply_live_selections(kernel);
+                    return true;
+                }
+                Ok(()) => message.push_str("；恢复后内核已退出"),
+                Err(reason) => message.push_str(&format!("；恢复运行配置失败：{reason}")),
+            }
+        }
+        false
+    }
+
+    fn fail_activation_standalone(&mut self, mut message: String, kernel: &mut dyn KernelLaunch) {
+        let retained = self.platform == ClientPlatform::MacPacketTunnel
+            || self.recover_listener(kernel, &mut message);
         self.home_failure = Some(message);
-        if self.platform == ClientPlatform::MacPacketTunnel {
+        if retained {
             self.persist();
             self.remember_current_failure();
             return;
@@ -7600,15 +7672,16 @@ impl ProfileBook {
         let (standalone_yaml, _) = match self.prepare_standalone_with_visual_rules() {
             Ok(result) => result,
             Err(message) => {
-                self.fail_activation_standalone(message);
+                self.fail_activation_standalone(message, kernel);
                 return self.publish(kernel);
             }
         };
         let (tun_enable, fd) =
             self.live_reload_tun_params(kernel, self.takeover, self.runtime_base.as_deref());
+        let mut rule_warnings = Vec::new();
         let (settled, settled_port) =
             match self
-                .apply_launch_settings(&standalone_yaml)
+                .apply_launch_settings(&standalone_yaml, &mut rule_warnings)
                 .and_then(|(yaml, port)| {
                     self.stage_tun(self.engine, &yaml, tun_enable, fd, CUSTOM_PROFILE_ID).map(|yaml| (yaml, port))
                 })
@@ -7618,7 +7691,7 @@ impl ProfileBook {
             {
                 Ok(result) => result,
                 Err(message) => {
-                    self.fail_activation_standalone(message);
+                    self.fail_activation_standalone(message, kernel);
                     return self.publish(kernel);
                 }
             };
@@ -7626,7 +7699,7 @@ impl ProfileBook {
             Some(mode) => match force_mode(&settled, mode) {
                 Ok(yaml) => yaml,
                 Err(message) => {
-                    self.fail_activation_standalone(message);
+                    self.fail_activation_standalone(message, kernel);
                     return self.publish(kernel);
                 }
             },
@@ -7651,11 +7724,11 @@ impl ProfileBook {
                 self.remember_current_failure();
             } else {
                 self.pending_failure_hint = kernel.take_failure_hint();
-                self.fail_activation_standalone(message);
+                self.fail_activation_standalone(message, kernel);
             }
             return self.publish(kernel);
         }
-        self.set_runtime_base(yaml);
+        self.set_runtime_base(yaml, rule_warnings);
         self.disabled_rules.clear();
         self.active_id = Some(CUSTOM_PROFILE_ID.to_string());
         self.mixed_port = settled_port.or(Some(7890));
@@ -7672,9 +7745,9 @@ impl ProfileBook {
         self.publish(kernel)
     }
 
-    fn fail_activation(&mut self, index: usize, message: String) {
+    fn fail_activation(&mut self, index: usize, message: String, kernel: &mut dyn KernelLaunch) {
         self.profiles[index].failure = Some(message.clone());
-        self.fail_activation_standalone(message);
+        self.fail_activation_standalone(message, kernel);
     }
 
     fn publish(&mut self, kernel: &mut dyn KernelLaunch) -> ProfileSnapshot {
@@ -7790,11 +7863,15 @@ impl ProfileBook {
         }
     }
 
-    fn set_runtime_base(&mut self, yaml: String) {
-        self.set_runtime_base_with_topology(yaml, false);
+    fn set_runtime_base(&mut self, yaml: String, rule_warnings: Vec<String>) {
+        self.set_runtime_base_with_topology(yaml, false, rule_warnings);
     }
 
-    fn set_runtime_base_with_topology(&mut self, yaml: String, preserve_topology: bool) {
+    fn set_runtime_base_with_topology(&mut self, yaml: String, preserve_topology: bool, rule_warnings: Vec<String>) {
+        // Only report the accepted render, not speculative previews or probe retries.
+        diagnostics::push_logs(&mut self.logs, rule_warnings.into_iter().map(|message| LogView {
+            level: "warning".into(), message, time_ms: now_ms(), hint: None, hint_kind: None,
+        }));
         self.runtime_base = Some(yaml);
         if !preserve_topology {
             self.runtime_topology.take();
@@ -7819,7 +7896,8 @@ impl ProfileBook {
         preserve_topology: bool,
     ) -> Result<u16, StartError> {
         let mut force = std::mem::take(&mut self.force_launch);
-        let (base, port) = self.kernel_yaml(tun_enable, fd)?;
+        let mut rule_warnings = Vec::new();
+        let (base, port) = self.kernel_yaml_for(self.engine, tun_enable, fd, &mut rule_warnings)?;
         let filtered;
         let yaml = if self.disabled_rules.is_empty() {
             &base
@@ -7828,8 +7906,6 @@ impl ProfileBook {
                 .map_err(StartError::Failed)?;
             &filtered
         };
-        self.runtime_catalog = Arc::default();
-        self.auto_now.clear();
         kernel.set_engine(self.engine);
         // Only the Android Rust launch takes the VpnService fd as an argument.
         // Every other path clears it so a restarted process never inherits a
@@ -7882,7 +7958,9 @@ impl ProfileBook {
             self.home_failure = None;
             self.home_failure_hint = None;
         }
-        self.set_runtime_base_with_topology(base, preserve_topology);
+        self.runtime_catalog = Arc::default();
+        self.auto_now.clear();
+        self.set_runtime_base_with_topology(base, preserve_topology, rule_warnings);
         self.mixed_port = Some(i64::from(port));
         // A respawned TUN kernel can recreate its adapter under a new LUID;
         // the Windows Kill Switch permit must follow it (R5).
@@ -7969,28 +8047,28 @@ impl ProfileBook {
     }
 
     fn kernel_yaml(&self, tun_enable: bool, fd: Option<i32>) -> Result<(String, u16), StartError> {
-        self.kernel_yaml_for(self.engine, tun_enable, fd)
+        self.kernel_yaml_for(self.engine, tun_enable, fd, &mut Vec::new())
     }
 
     /// Same as [`Self::kernel_yaml`] but for a prospective engine, so a switch can
     /// validate the target configuration before releasing the live session.
-    fn kernel_yaml_for(&self, engine: Engine, tun_enable: bool, fd: Option<i32>) -> Result<(String, u16), StartError> {
+    fn kernel_yaml_for(&self, engine: Engine, tun_enable: bool, fd: Option<i32>, rule_warnings: &mut Vec<String>) -> Result<(String, u16), StartError> {
         let Some(active) = self.active_id.clone() else {
             return Err(StartError::Idle(crate::i18n::tr(crate::i18n::Key::NoProfile).to_string()));
         };
-        self.kernel_yaml_for_id(engine, tun_enable, fd, &active, false)
+        self.kernel_yaml_for_id(engine, tun_enable, fd, &active, false, rule_warnings)
     }
 
     /// Builds launch YAML for an explicit profile target. The nodes page can
     /// preview the last non-empty profile before anything is activated, so the
     /// offline probe must render the same target instead of requiring active_id.
-    fn kernel_yaml_for_id(&self, engine: Engine, tun_enable: bool, fd: Option<i32>, active: &str, prefer_metadata: bool) -> Result<(String, u16), StartError> {
+    fn kernel_yaml_for_id(&self, engine: Engine, tun_enable: bool, fd: Option<i32>, active: &str, prefer_metadata: bool, rule_warnings: &mut Vec<String>) -> Result<(String, u16), StartError> {
         if active == CUSTOM_PROFILE_ID {
             let (standalone_yaml, _) = self
                 .prepare_standalone_with_visual_rules()
                 .map_err(StartError::Failed)?;
             let (settled, settled_port) = self
-                .apply_launch_settings(&standalone_yaml)
+                .apply_launch_settings(&standalone_yaml, rule_warnings)
                 .map_err(StartError::Failed)?;
             let standalone_port = serde_yaml::from_str::<Value>(&standalone_yaml)
                 .ok()
@@ -8080,7 +8158,7 @@ impl ProfileBook {
         let overlaid = custom_nodes::inject_overlay(&prepared.yaml, &self.custom_nodes)
             .map_err(StartError::Failed)?;
         let (settled, settled_port) = self
-            .apply_launch_settings(&overlaid.yaml)
+            .apply_launch_settings(&overlaid.yaml, rule_warnings)
             .map_err(StartError::Failed)?;
         let prepared = Prepared {
             mixed_port: settled_port.or(prepared.mixed_port),
@@ -8385,7 +8463,7 @@ impl ProfileBook {
         if active == CUSTOM_PROFILE_ID {
             if let Ok(standalone) = custom_nodes::generate_standalone_yaml(&self.custom_nodes) {
                 let configured = self
-                    .apply_launch_settings(&standalone.yaml)
+                    .apply_launch_settings(&standalone.yaml, &mut Vec::new())
                     .ok()
                     .and_then(|(_, port)| port)
                     .or(Some(7890));
@@ -8412,7 +8490,7 @@ impl ProfileBook {
             ChainApplyOptions::default(),
         ) {
             let configured = self
-                .apply_launch_settings(&prepared.yaml)
+                .apply_launch_settings(&prepared.yaml, &mut Vec::new())
                 .ok().and_then(|(_, port)| port);
             // Proxy-only edits must not replace the live port with the subscription's
             // original value. A successful reload publishes its new port separately.
@@ -10011,9 +10089,13 @@ impl ProfileBook {
             if already_applied {
                 continue;
             }
-            if group.proxies.iter().any(|item| item == node)
-                && kernel.select_proxy(&group.name, node).is_ok()
-            {
+            if group.proxies.iter().any(|item| item == node) {
+                if let Err(reason) = kernel.select_proxy(&group.name, node) {
+                    self.append_logs(vec![diagnostics::failure_log(&format!(
+                        "重载后恢复策略组选择失败：{reason}"
+                    ))]);
+                    continue;
+                }
                 if group.pinnable {
                     pinned.push((group.name.clone(), node.clone()));
                 } else {
@@ -10561,7 +10643,7 @@ fn apply_settings(
     desktop: bool,
 ) -> Result<(String, Option<i64>), String> {
     let slots = if settings.node_probe { nodes::PROBE_SLOTS } else { 0 };
-    apply_settings_for_platform(yaml, settings, desktop, false, slots)
+    apply_settings_for_platform(yaml, settings, desktop, false, slots, &mut Vec::new())
 }
 
 fn apply_settings_for_platform(
@@ -10570,6 +10652,7 @@ fn apply_settings_for_platform(
     desktop: bool,
     packet_tunnel: bool,
     probe_slots: usize,
+    rule_warnings: &mut Vec<String>,
 ) -> Result<(String, Option<i64>), String> {
     apply_settings_for_platform_with_context(
         yaml,
@@ -10578,6 +10661,7 @@ fn apply_settings_for_platform(
         packet_tunnel,
         probe_slots,
         &RuntimeCompileContext::default(),
+        rule_warnings,
     )
 }
 
@@ -10588,6 +10672,7 @@ pub fn apply_settings_for_platform_with_context(
     packet_tunnel: bool,
     probe_slots: usize,
     ctx: &RuntimeCompileContext,
+    rule_warnings: &mut Vec<String>,
 ) -> Result<(String, Option<i64>), String> {
     let mut value: Value = serde_yaml::from_str(yaml).map_err(|_| content_error())?;
     let Some(map) = value.as_mapping_mut() else {
@@ -11043,6 +11128,8 @@ pub fn apply_settings_for_platform_with_context(
         }
     }
     let port = map.get(key("mixed-port")).and_then(Value::as_i64);
+    let targets = visual_rules::extract_valid_targets(&value, &[]);
+    *rule_warnings = visual_rules::fallback_missing_targets(&mut value, &targets);
     let text = serde_yaml::to_string(&value).map_err(|_| content_error())?;
     Ok((text, port))
 }
@@ -12307,6 +12394,7 @@ impl ProfileBook {
                 if changed {
                     self.invalidate_offline_probe_catalog_for(&profile_id);
                 }
+                let previous = self.profiles[index].clone();
                 let profile = &mut self.profiles[index];
                 profile.name = name;
                 profile.content = synthesized.yaml;
@@ -12319,10 +12407,7 @@ impl ProfileBook {
                 profile.node_metadata.take();
                 profile.composite = Some(config.clone());
                 self.input_error = None;
-                self.persist_checked()?;
-                if changed && self.active_id.as_deref() == Some(profile_id.as_str()) {
-                    self.reload_active_composite_profile(kernel);
-                }
+                self.commit_profile_edit(index, previous, changed, kernel)?;
             }
             None => {
                 let id = format!("p{}", self.next_id);
@@ -12397,6 +12482,7 @@ impl ProfileBook {
                     }
                 }
                 let now = now_ms();
+                let previous = self.profiles[index].clone();
                 let profile = &mut self.profiles[index];
                 profile.content = synthesized.yaml;
                 profile.proxy_count = synthesized.proxy_count;
@@ -12407,11 +12493,7 @@ impl ProfileBook {
                 profile.refresh_failure = None;
                 profile.node_metadata.take();
                 profile.composite = Some(config.clone());
-                self.persist_checked()?;
-
-                if changed && self.active_id.as_deref() == Some(id) {
-                    self.reload_active_composite_profile(kernel);
-                }
+                self.commit_profile_edit(index, previous, changed, kernel)?;
                 if !config.missing_members.is_empty() {
                     self.notice = Some(crate::i18n::tr_args(
                         crate::i18n::Key::CompositeMissingMembers,
@@ -12433,31 +12515,40 @@ impl ProfileBook {
         }
     }
 
-    fn reload_active_composite_profile(&mut self, kernel: &mut dyn KernelLaunch) {
-        self.disabled_rules.clear();
+    /// YAML edits and composite rebuilds share one transaction: reject a
+    /// failed save before touching the kernel and undo a rejected live edit.
+    fn commit_profile_edit(
+        &mut self, index: usize, previous: Profile, changed: bool, kernel: &mut dyn KernelLaunch,
+    ) -> Result<(), String> {
+        if let Err(error) = self.persist_checked() {
+            self.profiles[index] = previous;
+            return Err(error);
+        }
+        if !changed || self.active_id.as_ref() != Some(&previous.id) {
+            return Ok(());
+        }
         self.recompute_effective();
-        if kernel.running() {
-            let result = if self.platform == ClientPlatform::Android {
-                self.reload_android_config(kernel)
-            } else {
-                self.reload(kernel, self.takeover.tun, None)
-            };
-            if let Err(StartError::Failed(msg) | StartError::Idle(msg)) = result {
-                self.notice = Some(msg);
-            } else {
-                self.sync_runtime(kernel);
-            }
+        let result = if kernel.running() {
+            self.reload_live_config(kernel).map(|_| ()).map_err(|error| match error {
+                StartError::Failed(msg) | StartError::Idle(msg) => msg,
+            })
         } else {
             self.runtime_base = None;
             if self.platform == ClientPlatform::MacPacketTunnel {
-                if let Ok(yaml) = self.effective_config() {
-                    kernel.set_engine(self.engine);
-                    if let Err(msg) = self.apply_selected_profile(kernel, &yaml) {
-                        self.notice = Some(msg);
-                    }
-                }
+                kernel.set_engine(self.engine);
+                self.effective_config().and_then(|yaml| self.apply_selected_profile(kernel, &yaml))
+            } else {
+                Ok(())
             }
+        };
+        if let Err(message) = result {
+            self.profiles[index] = previous;
+            self.recompute_effective();
+            self.fail_activation(index, message.clone(), kernel);
+            self.sync_runtime(kernel);
+            return Err(message);
         }
+        Ok(())
     }
 
     fn collect_missing_composite_members(&self, config: &CompositeConfig) -> Vec<String> {
@@ -12906,11 +12997,23 @@ impl ProfileBook {
                 PrepareError::Content => content_error(),
                 PrepareError::Override(reason) => reason,
             })?;
+        self.finish_override_preview(prepared)
+    }
+
+    fn finish_override_preview(&self, mut prepared: PipelinePrepared) -> Result<OverridePreview, String> {
+        let rule_warnings = self.preview_rule_targets(&mut prepared.value);
         Ok(OverridePreview {
-            yaml: prepared.yaml,
+            yaml: serde_yaml::to_string(&prepared.value).map_err(|_| content_error())?,
             logs: prepared.logs,
             steps: prepared.steps,
+            rule_warnings,
         })
+    }
+
+    fn preview_rule_targets(&self, doc: &mut Value) -> Vec<String> {
+        let extra = custom_nodes::overlay_rule_targets(doc, &self.custom_nodes);
+        let targets = visual_rules::extract_valid_targets(doc, &extra);
+        visual_rules::fallback_missing_targets(doc, &targets)
     }
 
     pub fn profile_content(&self, id: &str) -> Option<String> {
@@ -12947,9 +13050,11 @@ impl ProfileBook {
         {
             self.capture_profile_snapshot(index, SnapshotTrigger::YamlEdit);
         }
-        if self.profiles[index].content != content {
+        let changed = self.profiles[index].content != content;
+        if changed {
             self.invalidate_offline_probe_catalog_for(id);
         }
+        let previous = self.profiles[index].clone();
         let profile = &mut self.profiles[index];
         profile.node_metadata.take();
         profile.refresh_revision += 1;
@@ -12958,21 +13063,7 @@ impl ProfileBook {
         profile.updated_ms = Some(now_ms());
         profile.failure = None;
         profile.refresh_failure = None;
-        self.input_error = None;
-        let active = self.active_id.as_deref() == Some(id);
-        self.persist();
-        if active {
-            self.disabled_rules.clear();
-            self.recompute_effective();
-            if kernel.running() && matches!(self.platform, ClientPlatform::Desktop | ClientPlatform::MacPacketTunnel) {
-                let tun = self.takeover.tun;
-                if let Err(StartError::Failed(message)) | Err(StartError::Idle(message)) =
-                    self.reload(kernel, tun, None)
-                {
-                    self.notice = Some(message);
-                }
-            }
-        }
+        self.input_error = self.commit_profile_edit(index, previous, changed, kernel).err();
         self.publish(kernel)
     }
 
@@ -13051,21 +13142,15 @@ impl ProfileBook {
         };
         let active = self.active_id.as_deref() == Some(&request.id);
         let live = active && kernel.running();
-        if active {
-            let disabled = std::mem::take(&mut self.disabled_rules);
+        if active && content_changed {
             self.recompute_effective();
             if live {
-                let result = if self.platform == ClientPlatform::Android {
-                    self.reload_android_config(kernel)
-                } else {
-                    self.reload(kernel, self.takeover.tun, None)
-                };
+                let result = self.reload_live_config(kernel);
                 if let Err(StartError::Failed(message) | StartError::Idle(message)) = result {
                     if let Some(previous) = previous_content {
                         self.profiles[index].content = previous;
                         self.profiles[index].node_metadata.take();
                     }
-                    self.disabled_rules = disabled;
                     self.notice = Some(message.clone());
                     self.recompute_effective();
                     self.profiles[index].refresh_failure = Some(message.clone());
@@ -13073,7 +13158,7 @@ impl ProfileBook {
                         self.profiles[index].failure = Some(message);
                         self.persist();
                     } else {
-                        self.fail_activation(index, message);
+                        self.fail_activation(index, message, kernel);
                     }
                     self.sync_runtime(kernel);
                     return false;
@@ -13093,7 +13178,7 @@ impl ProfileBook {
         self.prune_timeout_streaks(index, live);
         self.persist();
         let composite_reloaded = self.auto_resync_dependent_composites(&request.id, kernel);
-        live || composite_reloaded
+        (live && content_changed) || composite_reloaded
     }
 
     /// Drop streaks of nodes the refreshed profile no longer has, so the map
@@ -13183,14 +13268,18 @@ impl ProfileBook {
         probe_listener_port(&value)
     }
 
-    fn reload_android_config(&mut self, kernel: &mut dyn KernelLaunch) -> Result<u16, StartError> {
+    fn reload_live_config(&mut self, kernel: &mut dyn KernelLaunch) -> Result<u16, StartError> {
+        if self.platform != ClientPlatform::Android {
+            return self.reload(kernel, self.takeover.tun, None);
+        }
         let (tun, fd) = self.live_reload_tun_params(kernel, self.takeover, self.runtime_base.as_deref());
-        let (yaml, port) = self.kernel_yaml(tun, fd)?;
+        let mut rule_warnings = Vec::new();
+        let (yaml, port) = self.kernel_yaml_for(self.engine, tun, fd, &mut rule_warnings)?;
         // Keep the live VpnService descriptor. Rust already owns it in the
         // child; Mihomo receives the same descriptor number in the new YAML.
         let filtered = self.filtered_runtime_yaml(&yaml).map_err(StartError::Failed)?;
         kernel.reload_config(&filtered).map_err(StartError::Failed)?;
-        self.set_runtime_base(yaml);
+        self.set_runtime_base(yaml, rule_warnings);
         self.mixed_port = Some(i64::from(port));
         self.apply_live_selections(kernel);
         Ok(port)
@@ -13237,16 +13326,10 @@ impl ProfileBook {
     pub fn geo_download_context(
         &mut self,
         kernel: &mut dyn KernelLaunch,
-    ) -> (
-        Vec<(String, Vec<String>)>,
-        Option<String>,
-        Option<ControllerEndpoint>,
-        Option<String>,
-    ) {
+    ) -> (Vec<(String, Vec<String>)>, Option<String>) {
         let effective = self.effective_config().ok();
         let urls = self.settings.resolve_geo_download_urls(effective.as_deref());
         let running = kernel.running();
-        let controller = if running { kernel.controller() } else { None };
         let local_proxy = if running && self.connected {
             self.mixed_port
                 .and_then(|port| u16::try_from(port).ok())
@@ -13255,13 +13338,61 @@ impl ProfileBook {
         } else {
             None
         };
-        (urls, local_proxy, controller, effective)
+        (urls, local_proxy)
+    }
+
+    pub fn install_geo(
+        &mut self,
+        runtime: &mut ProcessRuntime,
+        home: &Path,
+        staged: &Path,
+        batch: &mut crate::resources::GeoBatch,
+    ) -> Result<(), String> {
+        if !runtime.running() {
+            batch.install(home, staged, None, |_| unreachable!());
+            return Ok(());
+        }
+        let endpoint = runtime.controller().ok_or("内核控制器不可用")?;
+        let yaml = preserve_controller_endpoint(&self.effective_config()?, &endpoint);
+        let verify = self.platform == ClientPlatform::Desktop;
+        batch.install(home, staged, Some(&endpoint), |urls| {
+            // Force a real reload even though the user's YAML hasn't changed.
+            // Do not remember the short-lived URLs as the last good config.
+            let temporary;
+            let config = if let Some(urls) = urls {
+                let mut doc: Value = serde_yaml::from_str(&yaml).map_err(|_| content_error())?;
+                doc["geox-url"] = urls;
+                doc["geo-auto-update"] = false.into();
+                doc.as_mapping_mut().unwrap().remove("geo-update-interval");
+                temporary = serde_yaml::to_string(&doc).map_err(|_| content_error())?;
+                &temporary
+            } else {
+                &yaml
+            };
+            runtime.put_live_config(&endpoint, config, verify).map_err(nodes::ConfigRequestError::into_message)
+        });
+        if batch.activation_failed {
+            // Last attempt to restore the profile's real sources and listener.
+            if runtime.reload_in_place(&endpoint, &yaml, verify).is_err() {
+                self.fail_activation_standalone("GEO 更新后恢复运行配置失败".into(), runtime);
+            }
+        }
+        runtime.invalidate_node_catalog();
+        self.apply_live_selections(runtime);
+        Ok(())
     }
 
     /// A system-initiated iOS connection starts from the App Group even when a
     /// live controller already accepted the change. Publish that version last
     /// so a rejected save can restore the previous settings and live listener.
-    fn save_mobile_settings_with_reload(&mut self, settings: KernelSettings, kernel: &mut dyn KernelLaunch) -> ProfileSnapshot {
+    fn save_mobile_settings_with_reload(
+        &mut self,
+        settings: KernelSettings,
+        kernel: &mut dyn KernelLaunch,
+        proxy: &mut dyn SystemProxy,
+        tun: &mut dyn TunGrant,
+        vpn: &mut dyn VpnGrant,
+    ) -> ProfileSnapshot {
         let android = self.platform == ClientPlatform::Android;
         if !android && let Err(error) = kernel.refresh_packet_status() {
             self.input_error = Some(error);
@@ -13275,8 +13406,8 @@ impl ProfileBook {
             self.persist_checked()?;
             saved = true;
             if android {
-                // A DNS toggle does not need to replace the active VPN or its fd.
-                self.reload_android_config(kernel).map_err(reason)?;
+                // Reuse the existing VPN and its fd for live settings changes.
+                self.reload_live_config(kernel).map_err(reason)?;
                 return Ok(());
             }
             if kernel.running() {
@@ -13303,6 +13434,10 @@ impl ProfileBook {
                 if let Err(StartError::Idle(restore) | StartError::Failed(restore)) = self.reload(kernel, self.takeover.tun, None) {
                     error.push_str(&format!("；恢复运行配置失败：{restore}"));
                 }
+            }
+            if android && !kernel.running() {
+                self.fail_activation_standalone(error.clone(), kernel);
+                self.apply_release(proxy, tun, vpn);
             }
             self.input_error = Some(error);
         }
@@ -13351,7 +13486,7 @@ impl ProfileBook {
             }
             Err(mut error) => {
                 self.settings = previous;
-                if controller_changed {
+                if controller_changed && (applied || !kernel.running()) {
                     self.force_launch = true;
                 }
                 if (applied || !kernel.running())
@@ -13653,7 +13788,7 @@ impl ProfileBook {
             let mut toggle = self.settings.clone();
             toggle.dns_override = settings.dns_override;
             if guarded_toggle || settings == toggle {
-                return self.save_mobile_settings_with_reload(settings, kernel);
+                return self.save_mobile_settings_with_reload(settings, kernel, proxy, tun, vpn);
             }
         }
         if restart && (packet_inbound || android_inbound) {
@@ -13666,8 +13801,8 @@ impl ProfileBook {
             {
                 return self.save_inbound_settings(settings, kernel, proxy, tun, vpn);
             }
-            if self.platform == ClientPlatform::Ios {
-                return self.save_mobile_settings_with_reload(settings, kernel);
+            if self.platform == ClientPlatform::Ios || (android_inbound && kernel.running()) {
+                return self.save_mobile_settings_with_reload(settings, kernel, proxy, tun, vpn);
             }
         }
         if self.platform == ClientPlatform::MacPacketTunnel && self.settings.auto_connect != settings.auto_connect {
@@ -14114,7 +14249,7 @@ impl ProfileBook {
         }
         let target = self.nodes_target().ok_or_else(|| NEED_PROFILE.to_string())?;
         let target_id = self.target_id(target);
-        let (yaml, _) = self.kernel_yaml_for_id(self.engine, false, None, &target_id, true).map_err(|err| match err {
+        let (yaml, _) = self.kernel_yaml_for_id(self.engine, false, None, &target_id, true, &mut Vec::new()).map_err(|err| match err {
             StartError::Idle(message) | StartError::Failed(message) => message,
         })?;
         let mut value: Value = serde_yaml::from_str(&yaml).map_err(|_| content_error())?;
@@ -14461,7 +14596,7 @@ impl ProfileBook {
             return Some(NodeTestPrep::Immediate(self.snapshot()));
         };
         let profile_id = self.target_id(target);
-        let effective_yaml = match self.kernel_yaml_for_id(self.engine, false, None, &profile_id, true) {
+        let effective_yaml = match self.kernel_yaml_for_id(self.engine, false, None, &profile_id, true, &mut Vec::new()) {
             Ok((yaml, _)) => yaml,
             Err(StartError::Idle(message) | StartError::Failed(message)) => {
                 self.nodes_error = Some(message);
@@ -14728,7 +14863,7 @@ impl ProfileBook {
                 filtered: false,
                 disabled: self.disabled_rules.clone(),
                 rules: self.visual_rules.rules.clone(),
-                extra_targets: if profile_id.is_some() { self.custom_extra_targets() } else { Vec::new() },
+                extra_targets: Vec::new(), // The runtime config already includes overlay names.
                 profile_id,
             },
             desktop_app_split: self.settings.desktop_app_split.clone(),
@@ -14760,21 +14895,7 @@ impl ProfileBook {
         if !changed {
             return Ok(self.rules(kernel));
         }
-        let tun = self.takeover.tun;
-        let outcome = match self.runtime_base.clone() {
-            Some(base) => diagnostics::filter_disabled_rules(&base, &self.disabled_rules)
-                .and_then(|yaml| kernel.reload_config(&yaml)),
-            None => match self.kernel_yaml(tun, None) {
-                Ok((base, _)) => diagnostics::filter_disabled_rules(&base, &self.disabled_rules)
-                    .and_then(|yaml| kernel.reload_config(&yaml)),
-                Err(StartError::Idle(message)) | Err(StartError::Failed(message)) => Err(message),
-            },
-        };
-        if let Err(message) = outcome {
-            self.disabled_rules = previous;
-            return Err(message);
-        }
-        Ok(self.rules(kernel))
+        self.reload_disabled_rules(previous, kernel)
     }
 
     /// Atomically clears all temporarily disabled rules with a single kernel
@@ -14790,22 +14911,24 @@ impl ProfileBook {
         if self.disabled_rules.is_empty() {
             return Ok(self.rules(kernel));
         }
-        let previous = self.disabled_rules.clone();
-        self.disabled_rules.clear();
-        let tun = self.takeover.tun;
-        let outcome = match self.runtime_base.clone() {
-            Some(base) => diagnostics::filter_disabled_rules(&base, &self.disabled_rules)
-                .and_then(|yaml| kernel.reload_config(&yaml)),
-            None => match self.kernel_yaml(tun, None) {
-                Ok((base, _)) => diagnostics::filter_disabled_rules(&base, &self.disabled_rules)
-                    .and_then(|yaml| kernel.reload_config(&yaml)),
-                Err(StartError::Idle(message)) | Err(StartError::Failed(message)) => Err(message),
-            },
-        };
-        if let Err(message) = outcome {
+        let previous = std::mem::take(&mut self.disabled_rules);
+        self.reload_disabled_rules(previous, kernel)
+    }
+
+    fn reload_disabled_rules(
+        &mut self,
+        previous: BTreeSet<String>,
+        kernel: &mut dyn KernelLaunch,
+    ) -> Result<RulesSnapshot, String> {
+        if let Err(message) = self.effective_config().and_then(|yaml| kernel.reload_config(&yaml)) {
             self.disabled_rules = previous;
+            if !kernel.running() {
+                self.fail_activation_standalone(message.clone(), kernel);
+                self.sync_runtime(kernel);
+            }
             return Err(message);
         }
+        self.apply_live_selections(kernel);
         Ok(self.rules(kernel))
     }
 
@@ -15194,25 +15317,31 @@ impl ProfileBook {
         need_reload: bool,
         kernel: &mut dyn KernelLaunch,
     ) {
-        self.apply_restore_point(point.clone());
+        self.apply_restore_point(point);
         self.restore_session(
             takeover_before,
-            endpoint_before.clone(),
-            release_before.clone(),
+            endpoint_before,
+            release_before,
             was_connected,
         );
-        self.runtime_base = runtime_base_before.clone();
-        self.disabled_rules = disabled_rules_before.clone();
-        let _ = self.persist_checked();
-        if was_live && (need_reload || !kernel.running()) {
-            let (tun_enable, fd) =
-                self.live_reload_tun_params(kernel, takeover_before, runtime_base_before.as_deref());
-            let _ = self.reload(kernel, tun_enable, fd);
-            self.apply_restore_point(point);
-            self.restore_session(takeover_before, endpoint_before, release_before, was_connected);
-            self.runtime_base = runtime_base_before;
-            self.disabled_rules = disabled_rules_before;
-            let _ = self.persist_checked();
+        self.runtime_base = runtime_base_before;
+        self.disabled_rules = disabled_rules_before;
+        if was_live && need_reload && kernel.running() {
+            match self.effective_config().and_then(|yaml| self.apply_selected_profile(kernel, &yaml)) {
+                Ok(()) => self.apply_live_selections(kernel),
+                Err(reason) => {
+                    self.append_logs(vec![diagnostics::failure_log(&reason)]);
+                    if matches!(self.platform, ClientPlatform::Desktop | ClientPlatform::Android) {
+                        kernel.stop_kernel();
+                    }
+                }
+            }
+        }
+        if was_live && !kernel.running() {
+            self.fail_activation_standalone("配置回退时内核已停止".into(), kernel);
+            self.sync_runtime(kernel);
+        } else if let Err(reason) = self.persist_checked() {
+            self.append_logs(vec![diagnostics::failure_log(&reason)]);
         }
     }
 
@@ -15270,9 +15399,7 @@ impl ProfileBook {
         self.invalidate_all_node_metadata();
         let active_changed = active_before != self.active_node_test_inputs();
         if was_live && active_changed {
-            let (tun_enable, fd) =
-                self.live_reload_tun_params(kernel, self.takeover, self.runtime_base.as_deref());
-            if let Err(err) = self.reload(kernel, tun_enable, fd) {
+            if let Err(err) = self.reload_live_config(kernel) {
                 let reason = match err {
                     StartError::Idle(message) | StartError::Failed(message) => message,
                 };
@@ -15647,25 +15774,12 @@ impl ProfileBook {
         })
     }
 
-    fn custom_extra_targets(&self) -> Vec<String> {
-        if !self.custom_nodes.overlay_enabled || !self.custom_nodes.has_enabled_nodes() {
-            return Vec::new();
-        }
-        let mut targets = vec![custom_nodes::LANDING_GROUP_NAME.to_string()];
-        for node in &self.custom_nodes.nodes {
-            if node.enabled && !node.name.trim().is_empty() {
-                targets.push(node.name.clone());
-            }
-        }
-        targets
-    }
-
     /// Unified pipeline steps 1–5 (ADR-1):
     /// 1. Parse raw YAML (resolving `<<` merges)
     /// 2. Apply enabled global override library items in list order
     /// 3. Apply enabled profile-bound override library items in `profile.override_ids` order (deduped)
     /// 4. Apply legacy inline per-profile override (`override_text` / `applied_override`) with real `profile_name`
-    /// 5. Prepend enabled R2 visual routing rules (skipping missing targets with warnings)
+    /// 5. Inject enabled visual rules, using DIRECT with a warning for missing targets
     fn prepare_profile_pipeline(
         &self,
         content: &str,
@@ -15687,7 +15801,7 @@ impl ProfileBook {
         )
         .map_err(|err| PrepareError::Override(err.display_reason()))?;
 
-        let extra_targets = self.custom_extra_targets();
+        let extra_targets = custom_nodes::overlay_rule_targets(&base, &self.custom_nodes);
         let vp = visual_providers::inject_visual_providers(
             &mut base,
             &self.visual_providers,
@@ -15723,7 +15837,7 @@ impl ProfileBook {
             let skipped_reason = if vr.warnings.is_empty() {
                 None
             } else {
-                Some(format!("{} 条规则因策略组不存在已跳过", vr.warnings.len()))
+                Some(format!("{} 条规则因目标不存在已降级为 DIRECT", vr.warnings.len()))
             };
             steps.push(OverrideStepTrace {
                 source_id: "visual_rules".to_string(),
@@ -15816,9 +15930,12 @@ impl ProfileBook {
 
         let active_changed = active_before != self.active_node_test_inputs();
         if was_live && active_changed && self.active_id.is_some() {
-            let (tun_enable, fd) =
-                self.live_reload_tun_params(kernel, self.takeover, self.runtime_base.as_deref());
-            if let Err(err) = self.reload_with_options(kernel, tun_enable, fd, visual_rules_only) {
+            let result = if self.platform == ClientPlatform::Android {
+                self.reload_live_config(kernel)
+            } else {
+                self.reload_with_options(kernel, self.takeover.tun, None, visual_rules_only)
+            };
+            if let Err(err) = result {
                 let reason = match err {
                     StartError::Idle(message) | StartError::Failed(message) => message,
                 };
@@ -16193,11 +16310,7 @@ impl ProfileBook {
                 PrepareError::Content => content_error(),
                 PrepareError::Override(reason) => reason,
             })?;
-        Ok(OverridePreview {
-            yaml: prepared.yaml,
-            logs: prepared.logs,
-            steps: prepared.steps,
-        })
+        self.finish_override_preview(prepared)
     }
 
     #[allow(dead_code)]
@@ -16215,6 +16328,7 @@ impl ProfileBook {
             id: item.id.clone(),
             url: item.url.clone(),
             user_agent: item.user_agent.clone(),
+            previous_content: item.content.clone(),
         })
     }
 
@@ -16233,7 +16347,10 @@ impl ProfileBook {
             .override_library
             .items
             .iter()
-            .position(|item| item.id == request.id && item.url == request.url)
+            .position(|item| item.id == request.id
+                && item.source_kind == OverrideSourceKind::Remote
+                && item.url == request.url && item.user_agent == request.user_agent
+                && item.content == request.previous_content)
         else {
             return false;
         };
@@ -16299,18 +16416,20 @@ impl ProfileBook {
         let active_changed = changed && active_before != self.active_node_test_inputs();
         let live = active_changed && (self.connected || self.kernel_running) && kernel.running();
         if live {
-            let (tun_enable, fd) =
-                self.live_reload_tun_params(kernel, self.takeover, self.runtime_base.as_deref());
             if let Err(StartError::Failed(message) | StartError::Idle(message)) =
-                self.reload(kernel, tun_enable, fd)
+                self.reload_live_config(kernel)
             {
                 let item = &mut self.override_library.items[pos];
                 item.content = prev_content;
                 item.confirmed_script_sha256 = prev_confirmed;
                 item.updated_ms = prev_updated_ms;
                 item.last_success_ms = prev_last_success_ms;
-                item.failure = Some(message);
+                item.failure = Some(message.clone());
                 self.invalidate_all_node_metadata();
+                if !kernel.running() {
+                    self.fail_activation_standalone(message, kernel);
+                    self.sync_runtime(kernel);
+                }
                 self.persist();
                 return false;
             }
@@ -16398,7 +16517,8 @@ impl ProfileBook {
                 if let Some(profile) = self.profiles.iter().find(|p| p.id == pid) {
                     let doc = document_value_with(profile, &self.override_library)
                         .unwrap_or(Value::Null);
-                    (doc, self.custom_extra_targets(), Some(pid))
+                    let extra = custom_nodes::overlay_rule_targets(&doc, &self.custom_nodes);
+                    (doc, extra, Some(pid))
                 } else {
                     (Value::Null, Vec::new(), Some(pid))
                 }
@@ -16429,18 +16549,15 @@ impl ProfileBook {
                 if profile.content.trim().is_empty() {
                     return Vec::new();
                 }
-                let mut valid_targets = if let Some(meta) = self.node_metadata_for_index(index) {
+                let valid_targets = if let Some(meta) = self.node_metadata_for_index(index)
+                    && !(self.custom_nodes.overlay_enabled && self.custom_nodes.has_enabled_nodes())
+                {
                     meta.valid_targets.clone()
                 } else {
-                    let doc =
-                        document_value_with(profile, &self.override_library).unwrap_or(Value::Null);
-                    visual_rules::extract_valid_targets(&doc, &[])
+                    let doc = document_value_with(profile, &self.override_library).unwrap_or(Value::Null);
+                    let extra = custom_nodes::overlay_rule_targets(&doc, &self.custom_nodes);
+                    visual_rules::extract_valid_targets(&doc, &extra)
                 };
-                for extra in self.custom_extra_targets() {
-                    if !extra.trim().is_empty() {
-                        valid_targets.insert(extra);
-                    }
-                }
                 visual_rules::evaluate_applicable_rules(
                     &self.visual_rules.rules,
                     Some(pid),
@@ -16518,7 +16635,7 @@ impl ProfileBook {
                 }
                 let doc =
                     document_value_with(profile, &self.override_library).unwrap_or(Value::Null);
-                let extra = self.custom_extra_targets();
+                let extra = custom_nodes::overlay_rule_targets(&doc, &self.custom_nodes);
                 visual_providers::evaluate_provider_warnings(&doc, &self.visual_providers, &extra)
             }
             None => Vec::new(),
@@ -16777,6 +16894,7 @@ impl ProfileBook {
         let mut stages: Vec<PipelineStageSummary> = Vec::with_capacity(5);
         let mut all_logs: Vec<String> = Vec::new();
         let mut visual_rule_warnings: Vec<VisualRuleWarning> = Vec::new();
+        let mut rule_warnings = Vec::new();
         let mut error_stage: Option<String> = None;
         let mut error_message: Option<String> = None;
 
@@ -17009,7 +17127,7 @@ impl ProfileBook {
 
         // Stage 5: Visual routing rules (and visual providers)
         if error_stage.is_none() {
-            let extra_targets = self.custom_extra_targets();
+            let extra_targets = custom_nodes::overlay_rule_targets(&doc, &self.custom_nodes);
             let _ = visual_providers::inject_visual_providers(
                 &mut doc,
                 &self.visual_providers,
@@ -17026,7 +17144,7 @@ impl ProfileBook {
                 let skipped_reason = if vr.warnings.is_empty() {
                     None
                 } else {
-                    Some(format!("{} 条规则因策略组不存在已跳过", vr.warnings.len()))
+                    Some(format!("{} 条规则因目标不存在已降级为 DIRECT", vr.warnings.len()))
                 };
                 steps.push(OverrideStepTrace {
                     source_id: "visual_rules".to_string(),
@@ -17038,6 +17156,7 @@ impl ProfileBook {
                 });
             }
             visual_rule_warnings = vr.warnings;
+            rule_warnings = self.preview_rule_targets(&mut doc);
             let yaml = serde_yaml::to_string(&doc).map_err(|_| content_error())?;
             let (preview, truncated, total_lines) = truncate_yaml_preview(&yaml);
             let (added_lines, removed_lines) = fast_line_diff_counts(&prev_yaml, &yaml);
@@ -17068,6 +17187,7 @@ impl ProfileBook {
             final_total_lines,
             logs: all_logs,
             visual_rule_warnings,
+            rule_warnings,
             error_stage,
             error: error_message,
         })
@@ -17340,6 +17460,7 @@ enum StartError {
 pub struct OverridePreview {
     pub yaml: String,
     pub logs: Vec<String>,
+    pub rule_warnings: Vec<String>,
     #[serde(default)]
     pub steps: Vec<OverrideStepTrace>,
 }
@@ -17381,6 +17502,7 @@ pub struct FullOverridePreview {
     pub final_total_lines: usize,
     pub logs: Vec<String>,
     pub visual_rule_warnings: Vec<VisualRuleWarning>,
+    pub rule_warnings: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error_stage: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -18035,6 +18157,20 @@ mod tests {
     use crate::nodes::{KERNEL_DOWN, NEED_PROFILE, NO_MATCH, NO_NODES, NOT_MANUAL, NodeDelay};
     use crate::takeover::{MemoryProxy, MemoryTun, MemoryVpn};
 
+    // Windows may exclude a UDP range while allowing the same ports for TCP.
+    // A Mihomo mixed listener needs both transports on the same port.
+    fn mixed_test_listener() -> std::net::TcpListener {
+        for _ in 0..64 {
+            let addr = ("127.0.0.1", 1024 + rand::random::<u16>() % 48128);
+            if let Ok(_udp) = std::net::UdpSocket::bind(addr)
+                && let Ok(tcp) = std::net::TcpListener::bind(addr)
+            {
+                return tcp;
+            }
+        }
+        panic!("no free TCP/UDP loopback port");
+    }
+
     #[cfg(not(target_os = "android"))]
     #[test]
     #[ignore = "requires BILLOW_TEST_RESOURCES pointing to the built desktop runtime bundle"]
@@ -18049,7 +18185,7 @@ mod tests {
         // Match the Windows service's validated home, including its verbatim prefix.
         #[cfg(windows)]
         let home = home.canonicalize().unwrap();
-        let port_socket = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port_socket = mixed_test_listener();
         let port = port_socket.local_addr().unwrap().port();
         let api_socket = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
         let api_port = api_socket.local_addr().unwrap().port();
@@ -18062,8 +18198,43 @@ mod tests {
         runtime.set_kernel_path(manager.connect().kernel_path);
         let mmdb_yaml = yaml.replace("geodata-mode: true", "geodata-mode: false");
         runtime.start_or_reload(&yaml).unwrap();
+        let started = runtime.process_started();
         assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
         runtime.start_or_reload(&mmdb_yaml).unwrap();
+        // Exercise concurrent MMDB/ASN/GeoSite requests with the full-size
+        // packaged files. GeoIP.dat is not loaded in MMDB mode.
+        let staged = tempfile::tempdir_in(&runtime.home_dir).unwrap();
+        let files = crate::resources::geo_files(Some(&runtime.home_dir));
+        let results = files.iter().map(|file| {
+            fs::copy(runtime.home_dir.join(&file.file), staged.path().join(&file.file)).unwrap();
+            crate::resources::GeoUpdate { file: file.clone(), mirror: None, error: None, sync: None }
+        }).collect();
+        let mut batch = crate::resources::GeoBatch { files, results, activation_failed: false };
+        let mut book = ProfileBook::open(dir.0.join("book"));
+        book.runtime_base = Some(mmdb_yaml.clone());
+        let home = runtime.home_dir.clone();
+        book.install_geo(&mut runtime, &home, staged.path(), &mut batch).unwrap();
+        assert!(batch.results.iter().all(|r| r.sync == Some(crate::resources::GeoSync::Synced)), "{:?}", batch.results);
+        assert_eq!(runtime.process_started(), started);
+        let occupied = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let conflict = mmdb_yaml.replace(
+            &format!("mixed-port: {port}"),
+            &format!("mixed-port: {}", occupied.local_addr().unwrap().port()),
+        );
+        assert!(runtime.start_or_reload(&conflict).is_err());
+        assert_eq!(runtime.take_failure_hint(), Some(FailureHint::Port));
+        let udp_port = mixed_test_listener().local_addr().unwrap().port();
+        let _udp = std::net::UdpSocket::bind(("127.0.0.1", udp_port)).unwrap();
+        let conflict = mmdb_yaml.replace(&format!("mixed-port: {port}"), &format!("mixed-port: {udp_port}"));
+        assert!(runtime.start_or_reload(&conflict).is_err());
+        assert_eq!(runtime.take_failure_hint(), Some(FailureHint::Port));
+        assert_eq!(runtime.process_started(), started);
+        assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
+        let invalid = mmdb_yaml.replace("MATCH,DIRECT", "UNKNOWN-RULE,example.test,DIRECT");
+        assert!(runtime.start_or_reload(&invalid).is_err());
+        assert_eq!(runtime.process_started(), started, "a rejected reload must not respawn");
+        assert_eq!(runtime.last_requested_yaml.as_deref(), Some(mmdb_yaml.as_str()));
+        assert!(runtime.running());
         assert!(std::net::TcpStream::connect(("127.0.0.1", port)).is_ok());
         runtime.stop();
         assert!(!runtime.running());
@@ -18262,7 +18433,7 @@ mod tests {
         let mut manager = crate::kernel::KernelManager::open(dir.0.join("kernels"), crate::kernel::PlatformTarget::current());
         manager.seed_desktop(&resources).unwrap();
         crate::bundled_geo::seed_directory(&resources.join("geo"), &home).unwrap();
-        let port_socket = std::net::TcpListener::bind(("127.0.0.1", 0)).unwrap();
+        let port_socket = mixed_test_listener();
         let port = port_socket.local_addr().unwrap().port();
         drop(port_socket);
         let yaml = format!("mixed-port: {port}\nmode: rule\nrules:\n  - GEOSITE,cn,DIRECT\n  - MATCH,DIRECT\n");
@@ -18302,16 +18473,17 @@ mod tests {
         assert!(back.system_proxy);
         assert_eq!(marker_through_proxy(port, target, "mihomo-2"), "pong:mihomo-2");
 
-        // This supported Mihomo domain selector is still rejected by the
-        // Rust sniffer. The live session must survive target validation.
-        let grouped = format!(
-            "mixed-port: {port}\nmode: rule\nsniffer:\n  enable: true\n  force-domain: ['geosite:cn']\nrules:\n  - MATCH,DIRECT\n"
+        // Both engines accept geosite sniffer selectors now. The native
+        // parser still rejects this Mihomo option even with TUN disabled.
+        let mihomo_only = format!(
+            "mixed-port: {port}\nmode: rule\ntun: {{enable: false, endpoint-independent-nat: true}}\nrules:\n  - MATCH,DIRECT\n"
         );
-        book.save_profile_content("p1", &grouped, &mut runtime);
+        let saved = book.save_profile_content("p1", &mihomo_only, &mut runtime);
+        assert!(saved.input_error.is_none(), "{:?}", saved.input_error);
         let refused = book
             .switch_engine(Engine::Rust, &mut runtime, &mut proxy, &mut tun, &mut vpn)
             .unwrap_err();
-        assert!(refused.contains("未接受当前配置"), "{refused}");
+        assert!(refused.contains("未接受当前配置") && refused.contains("endpoint-independent-nat"), "{refused}");
         let snapshot = book.snapshot();
         assert_eq!(snapshot.engine, "mihomo");
         assert_eq!(snapshot.running_engine.as_deref(), Some("mihomo"));
@@ -18322,6 +18494,104 @@ mod tests {
         runtime.shutdown();
         let markers = server.join().unwrap();
         assert_eq!(markers, ["mihomo-1", "rust-1", "mihomo-2", "mihomo-3"]);
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    #[ignore = "requires BILLOW_TEST_KERNEL and BILLOW_TEST_RESOURCES, loopback only"]
+    fn packaged_engines_apply_geosite_without_dropping_streams() {
+        use crate::diagnostics::geo_match::test_fixtures::build_geosite_dat;
+        use crate::resources::{GeoBatch, GeoSync, GeoUpdate, geo_files};
+        use std::net::{TcpListener, TcpStream};
+        fn open(port: u16, dest: u16) -> TcpStream {
+            let mut stream = TcpStream::connect(("127.0.0.1", port)).unwrap();
+            stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            write!(stream, "CONNECT localhost:{dest} HTTP/1.1\r\nHost: localhost:{dest}\r\n\r\n").unwrap();
+            let mut reader = BufReader::new(&stream);
+            let mut line = String::new();
+            while reader.read_line(&mut line).unwrap_or(0) > 0 && line != "\r\n" { line.clear(); }
+            stream
+        }
+        for engine in [Engine::Mihomo, Engine::Rust] {
+            let dir = temp_dir("geo-live");
+            let home = dir.0.join("home");
+            fs::create_dir_all(&home).unwrap();
+            let original = build_geosite_dat(&[("CN", &[(2, "other.test", &[])]), ("KEEP", &[(2, "keep.test", &[])])]);
+            let changed = build_geosite_dat(&[("CN", &[(2, "localhost", &[])]), ("KEEP", &[(2, "keep.test", &[])])]);
+            let missing = build_geosite_dat(&[("CN", &[(2, "other.test", &[])])]);
+            fs::write(home.join("GeoSite.dat"), &original).unwrap();
+            let port = mixed_test_listener().local_addr().unwrap().port();
+            let target = TcpListener::bind(("127.0.0.1", 0)).unwrap();
+            target.set_nonblocking(true).unwrap();
+            let dest = target.local_addr().unwrap().port();
+            let yaml = format!("mixed-port: {port}\nmode: rule\nhosts: {{localhost: 127.0.0.1}}\ngeox-url:\n  geosite: http://127.0.0.1:9/unavailable\nrules:\n  - GEOSITE,cn,REJECT\n  - GEOSITE,keep,DIRECT\n  - MATCH,DIRECT\n");
+            let mut runtime = ProcessRuntime::new(dir.0.join("profiles"));
+            runtime.home_dir = home.clone();
+            runtime.set_kernel_path(Some(PathBuf::from(std::env::var_os("BILLOW_TEST_KERNEL").unwrap())));
+            let resources = PathBuf::from(std::env::var_os("BILLOW_TEST_RESOURCES").unwrap());
+            runtime.set_rust_kernel_path(Some(resources.join(format!("billow-kernel{}", std::env::consts::EXE_SUFFIX))));
+            let mut book = ProfileBook::open(dir.0.join("book"));
+            book.set_platform(ClientPlatform::Desktop);
+            book.engine = engine;
+            book.add_local("geo.yaml", &yaml);
+            let start = book.enable("p1", &RejectSource, &mut runtime);
+            assert!(start.kernel_running, "{engine:?}: {:?}", start.failure);
+            assert_eq!(start.running_engine.as_deref(), Some(engine.as_str()));
+            let started = runtime.process_started().unwrap();
+            let mut stream = open(port, dest);
+            stream.write_all(b"A").unwrap();
+            let deadline = Instant::now() + Duration::from_secs(3);
+            let mut peer = loop {
+                if let Ok((s, _)) = target.accept() { break s; }
+                assert!(Instant::now() < deadline, "{engine:?}: initial traffic should pass");
+                std::thread::sleep(Duration::from_millis(10));
+            };
+            peer.set_nonblocking(false).unwrap();
+            peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
+            let mut byte = [0];
+            peer.read_exact(&mut byte).unwrap();
+            assert_eq!(byte, *b"A");
+            for (data, reject) in [(&changed, false), (&missing, true), (&original, false)] {
+                let staged = tempfile::tempdir_in(&home).unwrap();
+                fs::write(staged.path().join("GeoSite.dat"), data).unwrap();
+                let files = geo_files(Some(staged.path()));
+                let mut batch = GeoBatch { results: vec![GeoUpdate {
+                    file: files[1].clone(), mirror: None, error: None, sync: None,
+                }], files, activation_failed: false };
+                book.install_geo(&mut runtime, &home, staged.path(), &mut batch).unwrap();
+                assert!(!batch.activation_failed, "{engine:?}: recovery failed");
+                if reject {
+                    assert_eq!(batch.results[0].error.as_deref(), Some("rollback"), "{engine:?}");
+                } else {
+                    assert_eq!(batch.results[0].sync, Some(GeoSync::Synced), "{engine:?}");
+                }
+                assert_eq!(runtime.process_started(), Some(started));
+                assert_eq!(fs::read(home.join("GeoSite.dat")).unwrap(), if reject { &changed } else { data }.as_slice());
+                stream.write_all(b"B").unwrap();
+                peer.read_exact(&mut byte).unwrap();
+                assert_eq!(byte, *b"B");
+                let mut fresh = open(port, dest);
+                let sent = fresh.write_all(b"C");
+                if data == &original {
+                    sent.unwrap();
+                    let deadline = Instant::now() + Duration::from_secs(2);
+                    while target.accept().is_err() {
+                        assert!(Instant::now() < deadline, "{engine:?}: DIRECT did not recover");
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                } else {
+                    if sent.is_ok() {
+                        match fresh.read(&mut byte) {
+                            Ok(0) => {}
+                            Err(e) if matches!(e.kind(), std::io::ErrorKind::ConnectionReset | std::io::ErrorKind::ConnectionAborted) => {}
+                            other => panic!("{engine:?}: GEO did not reject the new stream: {other:?}"),
+                        }
+                    }
+                    assert!(target.accept().is_err());
+                }
+            }
+            runtime.shutdown();
+        }
     }
 
     /// Use a private local fixture to compare the downloaded YAML with the exact
@@ -18459,7 +18729,7 @@ mod tests {
         assert!(runtime.pull_logs().iter().any(|line| line.message.contains("billow-invalid-test")));
     }
 
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     #[test]
     #[ignore = "requires BILLOW_TEST_KERNEL; uses isolated loopback streams without OS proxy/TUN changes"]
     fn real_selector_switch_reconnects_old_streams_and_keeps_other_groups() {
@@ -18494,6 +18764,7 @@ mod tests {
                         if let Ok((mut stream, _)) = listener.accept() {
                             let stop = Arc::clone(&server_stop);
                             scope.spawn(move || {
+                                stream.set_nonblocking(false).unwrap();
                                 stream.set_read_timeout(Some(Duration::from_millis(100))).unwrap();
                                 let mut bytes = [0; 64];
                                 while !stop.load(Ordering::Relaxed) {
@@ -18514,19 +18785,27 @@ mod tests {
         struct StopOnDrop(Arc<AtomicBool>);
         impl Drop for StopOnDrop { fn drop(&mut self) { self.0.store(true, Ordering::Relaxed); } }
         let guard = StopOnDrop(Arc::clone(&stop));
-        let mixed = TcpListener::bind("127.0.0.1:0").unwrap();
+        let mixed = mixed_test_listener();
         let port = mixed.local_addr().unwrap().port();
         let dir = temp_dir("real-node-switch");
         let mut book = ProfileBook::open(&dir.0);
         book.set_platform(ClientPlatform::Desktop);
         let config = format!("mixed-port: {port}\nmode: rule\nproxies:\n  - {{name: old, type: direct}}\n  - {{name: new, type: direct}}\n  - {{name: other, type: direct}}\nproxy-groups:\n  - {{name: Switching, type: select, proxies: [old, new]}}\n  - {{name: Unrelated, type: select, proxies: [other]}}\nrules:\n  - DST-PORT,{first_port},Switching\n  - MATCH,Unrelated\n");
-        book.add_local("test", &config);
+        let url = "https://example.test/streams";
+        book.add_subscription(url);
+        let mut source = MapSource { items: HashMap::from([(url.to_string(),
+            Ok(FetchedSubscription { content: config.clone(), userinfo: None }))]) };
         let mut runtime = ProcessRuntime::new(&dir.0);
         runtime.home_dir = dir.0.join("home");
         runtime.set_kernel_path(Some(PathBuf::from(std::env::var_os("BILLOW_TEST_KERNEL").expect("test kernel"))));
         drop(mixed);
-        let initial = book.enable("p1", &RejectSource, &mut runtime);
-        assert!(initial.failure.is_none(), "isolated core did not start");
+        let initial = book.enable("p1", &source, &mut runtime);
+        assert!(initial.failure.is_none(), "isolated core did not start: {:?}", initial.failure);
+        let mut proxy = MemoryProxy::default();
+        let mut tun = MemoryTun::default();
+        let mut vpn = MemoryVpn::default();
+        assert!(book.connect(&mut runtime, &mut proxy, &mut tun, &mut vpn).connected);
+        let process = runtime.process_started().unwrap();
         let mut old = tunnel(port, first_port);
         let mut other = tunnel(port, second_port);
         echo(&mut old); echo(&mut other);
@@ -18542,6 +18821,22 @@ mod tests {
         let mut new = tunnel(port, first_port); echo(&mut new);
         let connections = runtime.connections();
         assert!(connections.iter().any(|connection| connection.chains.iter().any(|name| name == "new")));
+        // A rule edit or subscription refresh must not behave
+        // like another selector switch: both established streams stay open.
+        book.save_override("p1", "+rules: ['DOMAIN,one.test,DIRECT']");
+        assert!(book.enable("p1", &RejectSource, &mut runtime).connected);
+        assert!(book.effective_config().unwrap().contains("one.test"));
+        echo(&mut new); echo(&mut other);
+        let changed = config.replace("  - MATCH", "  - DOMAIN,two.test,REJECT\n  - MATCH");
+        source.items.insert(url.into(), Ok(FetchedSubscription { content: changed, userinfo: None }));
+        assert!(book.refresh_profile("p1", &source, &mut runtime).connected);
+        assert!(book.effective_config().unwrap().contains("two.test"));
+        echo(&mut new); echo(&mut other);
+        assert_eq!(runtime.process_started(), Some(process));
+        assert_eq!(runtime.node_catalog().now["Switching"], "new");
+        assert_eq!(proxy.http.unwrap().port, port);
+        echo(&mut new); echo(&mut other);
+        echo(&mut tunnel(port, first_port));
         drop((old, other, new));
         runtime.stop();
         drop(guard);
@@ -19424,6 +19719,7 @@ proxy-groups:
                 assert!(Instant::now() < deadline, "no log subscription for {name}");
                 std::thread::sleep(Duration::from_millis(5));
             };
+            stream.set_nonblocking(false).unwrap();
             stream.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
             let mut request = [0; 2048];
             let n = stream.read(&mut request).unwrap();
@@ -19724,6 +20020,60 @@ proxy-groups:
     }
 
     #[test]
+    fn rejected_switches_and_edits_keep_the_last_listener_and_allow_the_next_switch() {
+        let dir = temp_dir("switch-retain-live");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Desktop);
+        book.settings.close_connections_on_switch = Some(true);
+        book.add_local("active.yaml", &config(7890));
+        book.add_local("next.yaml", &config(7891));
+        book.add_local("invalid.yaml", "[]");
+        book.add_subscription("https://example.org/sub");
+        let mut kernel = RestartKernel::default();
+        let mut proxy = MemoryProxy::default();
+        let mut tun = MemoryTun { grant: true, ..MemoryTun::default() };
+        let mut vpn = MemoryVpn::default();
+        book.enable("p1", &RejectSource, &mut kernel);
+        book.connect(&mut kernel, &mut proxy, &mut tun, &mut vpn);
+        book.set_tun(true, &mut kernel, &mut proxy, &mut tun, &mut vpn);
+        let previous = book.effective_config().unwrap();
+        kernel.reject_port = Some(7891);
+        for id in ["p2", "p3", "p4"] {
+            let failed = book.enable(id, &RejectSource, &mut kernel);
+            assert!(failed.failure.is_some(), "{id}");
+            assert!(book.pending_release.is_none());
+            book.apply_release(&mut proxy, &mut tun, &mut vpn);
+            book.reconcile_system_proxy(&mut proxy);
+            let after = book.snapshot();
+            assert_eq!(after.active_id.as_deref(), Some("p1"));
+            assert!(after.connected && after.system_proxy && after.tun && tun.enabled);
+            assert_eq!(proxy.http.as_ref().unwrap().port, 7890);
+            assert_eq!(book.effective_config().unwrap(), previous);
+        }
+        let rejected = book.save_profile_content("p1", &config(7891), &mut kernel);
+        assert!(rejected.input_error.is_some());
+        assert!(rejected.connected && rejected.system_proxy && rejected.tun);
+        assert_eq!(book.effective_config().unwrap(), previous);
+        assert_eq!(ProfileBook::open(&dir.0).profile_content("p1"), Some(config(7890)));
+
+        kernel.reject_port = None;
+        let launches = kernel.launches.len();
+        book.fail_next_save(1);
+        let unsaved = book.save_profile_content("p1", &config(7892), &mut kernel);
+        assert!(unsaved.input_error.is_some());
+        assert_eq!(kernel.launches.len(), launches);
+        assert_eq!(book.profile_content("p1"), Some(config(7890)));
+        assert_eq!(ProfileBook::open(&dir.0).profile_content("p1"), Some(config(7890)));
+        for (id, port) in [("p2", 7891), ("p1", 7890)].repeat(2) {
+            let next = book.enable(id, &RejectSource, &mut kernel);
+            book.reconcile_system_proxy(&mut proxy);
+            assert_eq!(next.active_id.as_deref(), Some(id));
+            assert!(next.connected && next.system_proxy && next.tun && tun.enabled);
+            assert_eq!(proxy.http.as_ref().unwrap().port, port);
+        }
+    }
+
+    #[test]
     fn profile_changes_keep_the_system_proxy_on_the_live_listener() {
         for action in ["enable", "update", "refresh", "edit"] {
             let dir = temp_dir("reload-proxy-port");
@@ -19783,6 +20133,13 @@ proxy-groups:
         assert_eq!(yaml_mode(&kernel.last).as_deref(), Some("global"));
         book.refresh_profile("p1", &source, &mut kernel);
         assert_eq!(yaml_mode(&kernel.last).as_deref(), Some("global"));
+        assert!(!kernel.last.contains("MATCH,DIRECT"));
+        book.save_override("p1", "+rules: ['DOMAIN,test.example,REJECT']");
+        let applied = book.enable("p1", &RejectSource, &mut kernel);
+        assert_eq!(applied.mode.as_deref(), Some("global"));
+        assert!(kernel.last.contains("test.example"));
+        assert!(!kernel.last.contains("MATCH,DIRECT"));
+        assert_eq!(book.effective_config().unwrap(), kernel.last);
         let mut settings = book.settings.clone();
         settings.log_level = Some("debug".to_string());
         let next = book.save_settings(settings, &mut kernel, &mut proxy, &mut tun, &mut vpn);
@@ -23543,6 +23900,8 @@ proxy-groups:
     struct RestartKernel {
         alive: bool,
         fail_forced: bool,
+        fail_all: bool,
+        reject_port: Option<u16>,
         launches: Vec<(String, bool)>,
         fd: Option<i32>,
         patches: Vec<(serde_json::Value, String)>,
@@ -23556,9 +23915,12 @@ proxy-groups:
 
         fn start_or_reload_with(&mut self, config_yaml: &str, force: bool) -> Result<(), String> {
             self.launches.push((config_yaml.to_string(), force));
-            if force && self.fail_forced {
+            if self.fail_all || (force && self.fail_forced) {
                 self.alive = false;
                 return Err("内核启动失败：test-restart".to_string());
+            }
+            if self.reject_port.is_some_and(|port| config_yaml.contains(&format!("mixed-port: {port}\n"))) {
+                return Err("listener bind rejected".into());
             }
             self.alive = true;
             Ok(())
@@ -23605,6 +23967,12 @@ proxy-groups:
         let active = book.enable("p1", &RejectSource, &mut kernel);
         assert_eq!(active.settings.allow_lan, Some(true));
         assert!(active.connected && !active.system_proxy);
+        let launches = kernel.launches.len();
+        assert!(book.connect(&mut kernel, &mut proxy, &mut tun, &mut vpn).connected);
+        assert_eq!(kernel.launches.len(), launches, "connect must reuse the active listener");
+        kernel.alive = false;
+        assert!(book.connect(&mut kernel, &mut proxy, &mut tun, &mut vpn).connected);
+        assert_eq!(kernel.launches.len(), launches + 1, "a dead kernel must be launched again");
         book.disconnect(&mut kernel, &mut proxy, &mut tun, &mut vpn);
         let connected = book.connect(&mut kernel, &mut proxy, &mut tun, &mut vpn);
         assert!(connected.connected && !connected.system_proxy);
@@ -23661,7 +24029,7 @@ proxy-groups:
     }
 
     #[test]
-    fn failed_restart_releases_takeover_like_a_failed_launch() {
+    fn failed_restart_restores_the_live_config_and_releases_only_if_recovery_fails() {
         let dir = temp_dir("restart-kernel-fail");
         let mut book = ProfileBook::open(&dir.0);
         book.add_local("a.yaml", "mixed-port: 7890\nmode: rule\n");
@@ -23672,10 +24040,18 @@ proxy-groups:
         book.enable("p1", &RejectSource, &mut kernel);
         book.connect(&mut kernel, &mut proxy, &mut tun, &mut vpn);
         book.set_tun(true, &mut kernel, &mut proxy, &mut tun, &mut vpn);
+        let before = book.effective_config().unwrap();
         kernel.fail_forced = true;
+        let recovered = book.restart_kernel(&mut kernel, &mut proxy, &mut tun, &mut vpn).unwrap();
+        assert!(recovered.connected && recovered.tun && recovered.system_proxy);
+        assert_eq!(recovered.failure.as_deref(), Some("内核启动失败：test-restart"));
+        assert_eq!(kernel.launches.last().unwrap().0, before);
+        assert_eq!(proxy.http.as_ref().unwrap().port, 7890);
+
+        kernel.fail_all = true;
         let failed = book.restart_kernel(&mut kernel, &mut proxy, &mut tun, &mut vpn).unwrap();
         assert!(!failed.connected && !failed.tun && !failed.system_proxy);
-        assert_eq!(failed.failure.as_deref(), Some("内核启动失败：test-restart"));
+        assert!(failed.failure.unwrap().contains("恢复运行配置失败"));
         assert!(proxy.http.is_none());
         assert!(!tun.enabled);
     }
@@ -24217,7 +24593,7 @@ proxy-groups:
         let mut book = ProfileBook::open(&dir.0);
         book.add_local(
             "rules.yaml",
-            "mixed-port: 7890\nmode: rule\nproxies: []\nrules:\n  - DOMAIN-SUFFIX,google.com,PROXY\n  - DOMAIN-SUFFIX,google.com,PROXY\n  - MATCH,DIRECT\n",
+            "mixed-port: 7890\nmode: rule\nproxies: []\nproxy-groups: [{name: PROXY, type: select, proxies: [DIRECT]}]\nrules:\n  - DOMAIN-SUFFIX,google.com,PROXY\n  - DOMAIN-SUFFIX,google.com,PROXY\n  - MATCH,DIRECT\n",
         );
         let mut kernel = RuleKernel {
             running: false,
@@ -24330,7 +24706,7 @@ proxy-groups:
             "re-enabling restores every occurrence"
         );
 
-        // Activating a config starts from a clean runtime rule set.
+        // Applying edits to the current profile keeps the same rule toggles.
         book.set_rule_disabled(
             RuleToggle {
                 key: disabled_key.clone(),
@@ -24340,9 +24716,13 @@ proxy-groups:
         )
         .unwrap();
         book.enable("p1", &RejectSource, &mut kernel);
+        assert_eq!(book.rules(&mut kernel).disabled, [disabled_key.clone()]);
+        book.add_local("other.yaml", &config(7891));
+        book.enable("p2", &RejectSource, &mut kernel);
         assert!(book.rules(&mut kernel).disabled.is_empty());
 
         // The set lives only in memory, so reopening the app starts with no disabled rules.
+        book.enable("p1", &RejectSource, &mut kernel);
         book.set_rule_disabled(
             RuleToggle {
                 key: disabled_key.clone(),
@@ -25350,7 +25730,7 @@ proxy-groups:
     }
 
     #[test]
-    fn android_save_settings_restarts_vpn_kernel_when_allow_lan_changes_while_connected() {
+    fn android_save_settings_reuses_vpn_when_allow_lan_changes_while_connected() {
         let dir = temp_dir("android-save-allow-lan");
         let mut book = ProfileBook::open(&dir.0);
         book.set_platform(ClientPlatform::Android);
@@ -25368,14 +25748,22 @@ proxy-groups:
         next.allow_lan = Some(true);
         let saved = book.save_settings(next, &mut kernel, &mut proxy, &mut tun, &mut vpn);
         assert!(saved.connected && saved.vpn && vpn.open);
-        assert_eq!(vpn.establish_calls, establishes_before + 1);
+        assert_eq!(vpn.establish_calls, establishes_before);
         assert_eq!(kernel.launches.len(), launches_before + 1);
         let (yaml, forced) = kernel.launches.last().unwrap();
-        assert!(*forced);
+        assert!(!*forced);
         let parsed: Value = serde_yaml::from_str(yaml).unwrap();
         assert_eq!(parsed.get("allow-lan").and_then(Value::as_bool), Some(true));
         assert_eq!(parsed["bind-address"].as_str(), Some("*"));
         assert_eq!(parsed["tun"].get("enable").and_then(Value::as_bool), Some(true));
+
+        let mut next = saved.settings.clone();
+        next.allow_lan = Some(false);
+        kernel.fail_all = true;
+        let failed = book.save_settings(next, &mut kernel, &mut proxy, &mut tun, &mut vpn);
+        assert!(failed.input_error.is_some());
+        assert!(!failed.connected && !failed.vpn && !vpn.open);
+        assert_eq!(ProfileBook::open(&dir.0).settings.allow_lan, Some(true));
     }
 
     #[test]
@@ -25566,6 +25954,8 @@ proxy-groups:
             let launches = kernel.launches;
             let establishes = vpn.establish_calls;
 
+            let unchanged = book.refresh_profile("p1", &source, &mut kernel);
+            assert!(unchanged.connected && kernel.reloaded.is_empty());
             source.items.insert(source_url.into(), subscription(new_url, "mrs"));
             let refreshed = book.refresh_profile("p1", &source, &mut kernel);
             assert!(refreshed.connected && refreshed.vpn && vpn.open);
@@ -25591,6 +25981,31 @@ proxy-groups:
             assert!(failed.profiles[0].failure.is_some());
             assert_eq!(book.effective_config().unwrap(), kernel.reloaded[0]);
             assert!(ProfileBook::open(&dir.0).profile_content("p1").unwrap().contains(new_url));
+
+            book.add_local("incoming.yaml", "mixed-port: 7891\ntun: {enable: false, file-descriptor: 42}\n");
+            let rejected = book.enable("p2", &source, &mut kernel);
+            assert_eq!(rejected.active_id.as_deref(), Some("p1"));
+            assert!(rejected.connected && rejected.vpn && vpn.open);
+            assert!(book.pending_release.is_none());
+            kernel.reject_reload = false;
+            let switched = book.enable("p2", &source, &mut kernel);
+            assert_eq!(switched.active_id.as_deref(), Some("p2"));
+            assert!(switched.connected && switched.vpn && vpn.open);
+            let edited = book.save_profile_content("p2", &config(7892), &mut kernel);
+            assert!(edited.connected && edited.vpn && vpn.open);
+            assert_eq!(kernel.launches, launches);
+            assert_eq!(vpn.establish_calls, establishes);
+            assert_eq!(kernel.reloaded.len(), 3);
+            for updated in &kernel.reloaded[1..] {
+                let yaml: Value = serde_yaml::from_str(updated).unwrap();
+                if engine == Engine::Rust {
+                    assert_eq!(kernel.fd, Some(1));
+                    assert!(yaml.get("tun").is_none());
+                } else {
+                    assert_eq!(yaml["tun"]["enable"].as_bool(), Some(true));
+                    assert_eq!(yaml["tun"]["file-descriptor"].as_i64(), Some(1));
+                }
+            }
         }
     }
 
@@ -25901,7 +26316,7 @@ proxy-groups:
         );
         let mut kernel = EngineKernel::new();
         book.enable("p1", &RejectSource, &mut kernel);
-        let (on, _) = match book.kernel_yaml_for(Engine::Rust, true, None) {
+        let (on, _) = match book.kernel_yaml_for(Engine::Rust, true, None, &mut Vec::new()) {
             Ok(value) => value,
             Err(StartError::Idle(message) | StartError::Failed(message)) => panic!("{message}"),
         };
@@ -25912,7 +26327,7 @@ proxy-groups:
         assert!(yaml_tun_enabled(&on));
         // Not stripped when the launcher asks for TUN off either; the switch is
         // written as `enable: false` so the running process cannot keep it on.
-        let (off, _) = match book.kernel_yaml_for(Engine::Rust, false, None) {
+        let (off, _) = match book.kernel_yaml_for(Engine::Rust, false, None, &mut Vec::new()) {
             Ok(value) => value,
             Err(StartError::Idle(message) | StartError::Failed(message)) => panic!("{message}"),
         };
@@ -25931,7 +26346,7 @@ proxy-groups:
         );
         let mut kernel = EngineKernel::new();
         book.enable("p1", &RejectSource, &mut kernel);
-        let (yaml, _) = match book.kernel_yaml_for(Engine::Rust, true, None) {
+        let (yaml, _) = match book.kernel_yaml_for(Engine::Rust, true, None, &mut Vec::new()) {
             Ok(value) => value,
             Err(StartError::Idle(message) | StartError::Failed(message)) => panic!("{message}"),
         };
@@ -29211,6 +29626,7 @@ rules:
         assert!(!book.has_offline_probe_catalog());
         let confirmed = book.current_node_test_inputs();
         cache_test_catalog(&mut book, Arc::default());
+        let request = book.prepare_override_refresh("remote").unwrap();
         book.finish_override_refresh(&request, Ok(script.replace("7891", "7892")), &mut stopped);
         assert!(book.override_library.items[0].needs_script_confirmation());
         assert!(confirmed != book.current_node_test_inputs());
@@ -29376,6 +29792,7 @@ rules:
         ));
         book.sync_runtime_view(&mut stopped, false);
         book.retain_offline_probe_catalog(&plan);
+        let request = book.prepare_override_refresh("remote").unwrap();
         book.finish_override_refresh(&request, Ok("mixed-port: 7894".into()), &mut stopped);
         assert_eq!(book.override_library.items[0].content, "mixed-port: 7894");
         assert!(book.has_offline_probe_catalog());
@@ -29393,6 +29810,7 @@ rules:
         );
         book.override_library.items[0].enabled = false;
         book.override_library.items[0].global = true;
+        let request = book.prepare_override_refresh("remote").unwrap();
         book.finish_override_refresh(&request, Ok("mixed-port: 7896".into()), &mut stopped);
         let main = book
             .snapshot()
@@ -29404,6 +29822,7 @@ rules:
         assert_eq!(main.nodes[0].delay_ms, Some(33));
         assert!(book.active_id.is_none());
         book.override_library.items[0].enabled = true;
+        let request = book.prepare_override_refresh("remote").unwrap();
         book.finish_override_refresh(&request, Ok("mixed-port: 7897".into()), &mut stopped);
         assert!(
             !book.has_offline_probe_catalog(),
@@ -29479,6 +29898,7 @@ rules:
         assert!(!book.finish_node_test(&plan, Ok(vec![]), &mut probe, None));
         book.retain_offline_probe_catalog(&plan);
         assert!(!book.has_offline_probe_catalog());
+        let request = book.prepare_override_refresh("leaf-only").unwrap();
         book.finish_override_refresh(&request, Ok("mixed-port: 7893".into()), &mut stopped);
         book.retain_offline_probe_catalog(&plan);
         assert!(book.has_offline_probe_catalog());
@@ -30466,6 +30886,91 @@ rules:
     }
 
     #[test]
+    fn final_rule_targets_follow_renamed_groups_and_custom_nodes_without_editing_sources() {
+        let dir = temp_dir("rule-targets");
+        let mut book = ProfileBook::open(&dir.0);
+        let mut kernel = FakeKernel { running: None, fail: false, calls: 0 };
+        let source = "mixed-port: 7890\nproxies: [{name: Edge, type: direct}]\n\
+            proxy-groups: [{name: Old, type: select, proxies: [Edge]}]\nrules: ['MATCH,New']\n";
+        book.add_local("Sample", source);
+        book.import_custom_nodes("socks5://127.0.0.1:1080#Edge", None, &mut kernel).unwrap();
+        let content = "proxy-groups: [{name: New, type: select, proxies: [Edge]}]\n\
+            +rules: ['DOMAIN,one.test,Old', 'DOMAIN,two.test,Edge · 自建']\n";
+        book.override_library.items.push(OverrideItem {
+            id: "ov1".into(), name: "Rename".into(), enabled: true, global: true,
+            source_kind: OverrideSourceKind::Local, content: content.into(),
+            ..OverrideItem::default()
+        });
+        book.visual_rules.rules.push(VisualRule {
+            id: "vr1".into(), value: "three.test".into(), policy: "Edge · 自建".into(),
+            position: visual_rules::VisualRulePosition::BeforeMatch,
+            ..VisualRule::default()
+        });
+        let preview = book.preview_override_item("p1", "ov1", false).unwrap();
+        let full = book.preview_full_override_pipeline("p1", None).unwrap();
+        assert!(full.visual_rule_warnings.is_empty());
+        assert_eq!(preview.rule_warnings.len(), 1);
+        assert_eq!(preview.rule_warnings, full.rule_warnings);
+        assert!(preview.yaml.contains("DOMAIN,one.test,DIRECT"));
+        assert!(full.final_yaml.contains("DOMAIN,two.test,Edge · 自建"));
+        assert!(!preview.yaml.contains("127.0.0.1"));
+        assert!(book.logs.is_empty());
+
+        let snap = book.enable("p1", &RejectSource, &mut kernel);
+        assert!(snap.failure.is_none());
+        assert!(snap.logs.iter().any(|log| log.level == "warning"
+            && log.message.contains("rules[0]") && log.message.contains("Old") && log.message.contains("DIRECT")));
+        let running: Value = serde_yaml::from_str(kernel.running.as_deref().unwrap()).unwrap();
+        assert_eq!(running["rules"][0], "DOMAIN,one.test,DIRECT");
+        assert_eq!(running["rules"][1], "DOMAIN,two.test,Edge · 自建");
+        assert_eq!(running["rules"][2], "DOMAIN-SUFFIX,three.test,Edge · 自建");
+        assert_eq!(running["rules"][3], "MATCH,New");
+        let reopened = ProfileBook::open(&dir.0);
+        assert_eq!(reopened.profiles[0].content, source);
+        assert_eq!(reopened.override_library.items[0].content, content);
+        assert!(reopened.effective_config().unwrap().contains("DOMAIN,one.test,DIRECT"));
+    }
+
+    #[cfg(not(target_os = "android"))]
+    #[test]
+    #[ignore = "requires BILLOW_TEST_KERNEL; Mihomo config check only, no system proxy or TUN"]
+    fn mihomo_accepts_repaired_rule_targets() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut book = ProfileBook::open(dir.path());
+        book.add_local("Sample", r#"mixed-port: 7890
+proxies: [{name: Edge, type: direct}]
+proxy-groups: [{name: Pool, type: select, proxies: [Edge]}]
+rules:
+  - DOMAIN,one.test,Pool
+  - DOMAIN,two.test,Edge
+  - DOMAIN,three.test,REJECT
+  - DOMAIN,four.test,REJECT-DROP
+  - DOMAIN,five.test,PASS
+  - DOMAIN,six.test,COMPATIBLE
+  - DOMAIN,seven.test,PASS-RULE
+  - SUB-RULE,(NETWORK,tcp),branch
+  - MATCH,Missing
+sub-rules:
+  branch: ['DOMAIN,eight.test,Missing']
+"#);
+        book.save_override("p1", r#"+rules:
+  - DOMAIN-SUFFIX,example.test,Missing
+  - AND,((NETWORK,tcp),(DST-PORT,443)),Missing
+  - OR,((DOMAIN,a.test),(DOMAIN,b.test)),Missing
+  - NOT,((DOMAIN,c.test)),Missing
+  - IP-CIDR,192.0.2.0/24,Missing,no-resolve
+"#);
+        let mut kernel = FakeKernel { running: None, fail: false, calls: 0 };
+        let snap = book.enable("p1", &RejectSource, &mut kernel);
+        assert_eq!(snap.logs.iter().filter(|log| log.message.contains("Missing")).count(), 7);
+        let path = dir.path().join("config.yaml");
+        fs::write(&path, kernel.running.unwrap()).unwrap();
+        let output = Command::new(std::env::var_os("BILLOW_TEST_KERNEL").expect("Mihomo"))
+            .arg("-t").arg("-d").arg(dir.path()).arg("-f").arg(&path).output().unwrap();
+        assert!(output.status.success(), "{}{}", String::from_utf8_lossy(&output.stdout), String::from_utf8_lossy(&output.stderr));
+    }
+
+    #[test]
     fn unified_pipeline_applies_fixed_order_and_passes_real_profile_name_everywhere() {
         let dir = temp_dir("pipeline-order");
         let mut book = ProfileBook::open(&dir.0);
@@ -30572,6 +31077,7 @@ rules:
         assert_eq!(
             rules,
             [
+                "IP-CIDR,10.0.0.0/8,DIRECT,no-resolve",
                 "DOMAIN-SUFFIX,visual.example,DIRECT",
                 "DOMAIN,inline-ov.example,DIRECT",
                 "DOMAIN,named-alphasub.example,Proxy",
@@ -31063,6 +31569,7 @@ rules:
 
         // First valid YAML fetch succeeds while disconnected.
         let ok_yaml = "mixed-port: 7894\n";
+        let stale = book.prepare_override_refresh(&ov_id).unwrap();
         let after_ok = book
             .refresh_override_item(
                 &ov_id,
@@ -31075,6 +31582,8 @@ rules:
         let good_success_ms = after_ok.override_library[0].last_success_ms;
         assert!(good_success_ms.is_some());
         assert_eq!(after_ok.override_library[0].content, ok_yaml);
+        assert!(!book.finish_override_refresh(&stale, Ok("mixed-port: 7895\n".into()), &mut kernel));
+        assert_eq!(book.snapshot().override_library[0].content, ok_yaml);
 
         // Finding 2: HTML error page or broken YAML while disconnected must preserve cached content & timestamps.
         for bad_body in ["<html><body>502 Bad Gateway</body></html>", "dns:\n  enable: [\n", "- bare-list\n", "   "] {
@@ -32460,7 +32969,7 @@ rules:
 
     #[test]
     fn desktop_app_split_injects_exclude_and_include_rules_protects_self_and_blocks_sandbox() {
-        let base = "mixed-port: 7890\nmode: rule\nrules:\n  - MATCH,PROXY\n";
+        let base = "mixed-port: 7890\nmode: rule\nproxy-groups: [{name: PROXY, type: select, proxies: [DIRECT]}]\nrules:\n  - MATCH,PROXY\n";
         let (off_yaml, _) = apply_settings(base, &KernelSettings::default(), true).unwrap();
         let off_doc: Value = serde_yaml::from_str(&off_yaml).unwrap();
         assert_eq!(off_doc["rules"].as_sequence().unwrap().len(), 1);
@@ -32902,7 +33411,7 @@ rules:
         book.settings.tun.mtu = 1420;
         book.settings.tun.route_exclude_address = Some(vec!["10.0.0.0/8".into(), "fc00::/7".into()]);
         book.settings.tun.dns_hijack = vec!["198.18.0.1:53".into()];
-        let (yaml, _) = book.apply_launch_settings(&grouped_config()).unwrap();
+        let (yaml, _) = book.apply_launch_settings(&grouped_config(), &mut Vec::new()).unwrap();
         let staged = book.stage_tun(Engine::Rust, &yaml, false, None, "p1").unwrap();
         let doc: Value = serde_yaml::from_str(&staged).unwrap();
         assert_eq!(doc["tun"]["enable"].as_bool(), Some(false));
@@ -33368,6 +33877,7 @@ rules:
         struct CountingReloadKernel {
             running: bool,
             fail_reload: bool,
+            stop_on_failure: bool,
             reload_calls: usize,
             last_yaml: Option<String>,
         }
@@ -33383,6 +33893,7 @@ rules:
             fn reload_config(&mut self, config_yaml: &str) -> Result<(), String> {
                 self.reload_calls += 1;
                 if self.fail_reload {
+                    if self.stop_on_failure { self.running = false; }
                     return Err("simulated reload failure".to_string());
                 }
                 self.last_yaml = Some(config_yaml.to_string());
@@ -33400,10 +33911,15 @@ rules:
         let mut kernel = CountingReloadKernel {
             running: false,
             fail_reload: false,
+            stop_on_failure: false,
             reload_calls: 0,
             last_yaml: None,
         };
         book.enable(&id, &RejectSource, &mut kernel);
+        let mut proxy = MemoryProxy::default();
+        let mut tun = MemoryTun::default();
+        let mut vpn = MemoryVpn::default();
+        assert!(book.connect(&mut kernel, &mut proxy, &mut tun, &mut vpn).connected);
         book.runtime_base = Some(yaml.to_string());
         book.kernel_running = true;
 
@@ -33421,6 +33937,15 @@ rules:
         assert!(err.contains("simulated reload failure"));
         assert_eq!(kernel.reload_calls, 1);
         assert_eq!(book.disabled_rules.len(), 2);
+
+        // An unconfirmed reload which forced the process down must replay
+        // the previous filtered configuration on the same listener.
+        let previous = book.effective_config().unwrap();
+        kernel.stop_on_failure = true;
+        assert!(book.restore_all_disabled_rules(&mut kernel).is_err());
+        assert!(kernel.running && book.connected && book.pending_release.is_none());
+        assert_eq!(kernel.last_yaml.as_deref(), Some(previous.as_str()));
+        assert_eq!(proxy.http.as_ref().unwrap().port, 7890);
 
         // Successful atomic restore clears all disabled keys with a single reload_config call.
         kernel.reload_calls = 0;
@@ -33897,7 +34422,7 @@ rules:
             default_gateways: vec!["192.168.1.1".into()],
         };
         let (rust_yaml, _) =
-            apply_settings_for_platform_with_context(base_yaml, &settings, true, false, 0, &rust_ctx)
+            apply_settings_for_platform_with_context(base_yaml, &settings, true, false, 0, &rust_ctx, &mut Vec::new())
                 .unwrap();
         let rust_doc: Value = serde_yaml::from_str(&rust_yaml).unwrap();
         // Pure runtime narrowing: compiled allow-lan is false & custom listener is 127.0.0.1,
@@ -33947,6 +34472,7 @@ rules:
             false,
             0,
             &mihomo_ctx,
+            &mut Vec::new(),
         )
         .unwrap();
         let mihomo_doc: Value = serde_yaml::from_str(&mihomo_yaml).unwrap();
@@ -34153,6 +34679,7 @@ rules:
             false,
             0,
             &fc_ctx,
+            &mut Vec::new(),
         )
         .unwrap();
         let fc_doc: Value = serde_yaml::from_str(&fc_yaml).unwrap();

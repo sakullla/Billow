@@ -215,7 +215,7 @@ pub enum Key {
     OverrideRemoteEmpty,
     OverrideInlineName,
     OverrideFetchFailed,
-    VisualRuleMissingTarget,
+    RuleTargetFallback,
     SnapshotCorrupt,
     SnapshotMissing,
     WinServiceUnsupported,
@@ -545,9 +545,9 @@ impl Key {
             ),
             Self::OverrideInlineName => ("单配置覆写", Some("Profile override")),
             Self::OverrideFetchFailed => ("远程覆写拉取失败", Some("Failed to fetch remote override")),
-            Self::VisualRuleMissingTarget => (
-                "策略目标「{policy}」在当前配置中不存在，已安全跳过",
-                Some("Target policy “{policy}” does not exist in the current config and was skipped"),
+            Self::RuleTargetFallback => (
+                "{rule} 的目标「{policy}」在当前配置中不存在，已降级为 DIRECT",
+                Some("{rule}: target “{policy}” is unavailable in this config; using DIRECT"),
             ),
             Self::SnapshotCorrupt => (
                 "快照文件已损坏，无法回滚",
@@ -834,7 +834,7 @@ mod tests {
             Key::OverrideRemoteEmpty,
             Key::OverrideInlineName,
             Key::OverrideFetchFailed,
-            Key::VisualRuleMissingTarget,
+            Key::RuleTargetFallback,
             Key::SnapshotCorrupt,
             Key::SnapshotMissing,
             Key::WinServiceUnsupported,

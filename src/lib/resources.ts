@@ -102,6 +102,7 @@ function createResources(store: Store) {
   const error = ref<string | null>(null)
   const loading = ref(false)
   const loaded = ref(false)
+  const ruleDataVersion = ref(0)
   const progress = reactive<Record<string, SetProgress>>({})
   const idle = () => ({ running: false, action: null as SetAction | null, done: 0, total: 0 })
   const batch = reactive({ proxy: idle(), rule: idle() })
@@ -186,6 +187,7 @@ function createResources(store: Store) {
       if (reason) store.toast(`${row.name}：${reason}`, 'error')
       return false
     }
+    if (row.kind === 'rule' && action === 'update') ruleDataVersion.value++
     store.toast(
       action === 'update' ? tr('{0} 已更新', { 0: row.name }) : tr('{0} 健康检查完成', { 0: row.name }),
       'success',
@@ -228,6 +230,7 @@ function createResources(store: Store) {
         ),
       )
       if (at !== session) return
+      if (kind === 'rule' && done > failed) ruleDataVersion.value++
       if (running()) {
         await reload()
         if (at === session && jobs.some((job) => job.action === 'healthcheck')) void store.refresh()
@@ -251,11 +254,13 @@ function createResources(store: Store) {
   const geoFiles = shallowRef<GeoFile[]>([])
   const geoStatus = reactive<Record<string, GeoStatus>>({})
   const geoBusy = ref(false)
-  const activationFailed = ref(false)
+  const activationFailed = computed(() => Object.values(geoStatus).some((row) => row.sync === 'failed'))
   const failedGeo = computed(() => geoKeys.filter((key) => geoStatus[key]?.state === 'failed'))
   let geoVersion = 0
 
   async function loadGeo() {
+    // Reopening the panel must not invalidate the running batch's progress.
+    if (geoBusy.value) return
     const version = ++geoVersion
     try {
       const files = await store.backend.geoFiles()
@@ -265,42 +270,63 @@ function createResources(store: Store) {
     }
   }
 
+  // The old kernel's activation result is no longer current. A failed download
+  // or rolled-back file still needs a retry even after a successful reconnect.
+  function retireGeoActivation(keep: readonly string[] = []) {
+    for (const [key, row] of Object.entries(geoStatus)) {
+      if (!keep.includes(key) && (row.sync === 'failed' || row.sync === 'reconnect')) delete geoStatus[key]
+    }
+  }
+  watch(
+    [store.connectionSessionId, running, store.connected, () => snap.value.packet_controller_ready, () => snap.value.failure],
+    ([, live, connected, ready]) => {
+      if (live && connected && ready !== false && !snap.value.failure) retireGeoActivation()
+    },
+  )
+
   /** Runs once no set is being updated, on whichever page that was started. */
   async function updateGeo(keys: readonly GeoKey[] = geoKeys, jsdelivrOnce = false) {
     if (geoBusy.value || !keys.length) return
     const targets = [...keys]
     const version = ++geoVersion
     geoBusy.value = true
-    activationFailed.value = false
+    let reread = false
     for (const key of targets) {
       geoStatus[key] = { state: 'pending', origin: jsdelivrOnce ? 'jsdelivr' : geoOrigin(snap.value.settings, key) }
     }
-    const report = ({ file, error: failure, mirror, sync }: GeoUpdate) => {
+    const report = ({ file, error: failure, mirror, sync }: GeoUpdate, activationError = false) => {
       if (version !== geoVersion || !geoBusy.value || !targets.includes(file.key as GeoKey)) return
       geoStatus[file.key] = {
         origin: mirror ?? geoStatus[file.key]!.origin,
         state: failure ? 'failed' : 'success',
         error: failure ?? undefined,
-        sync,
+        sync: failure ? null : sync ?? (activationError ? 'failed' : null),
       }
       geoFiles.value = geoFiles.value.map((old) => (old.key === file.key ? file : old))
     }
     try {
       await gate.forGeo(async () => {
         const result = await store.backend.upgradeGeo(targets, jsdelivrOnce, report)
-        result.results.forEach(report)
+        for (const item of result.results) report(item, result.activation_failed)
         geoFiles.value = result.files
-        activationFailed.value = result.activation_failed
+        if (!result.activation_failed && result.results.some((item) => !item.error && item.sync === 'synced')) {
+          retireGeoActivation(targets)
+          ruleDataVersion.value++
+          void reload()
+        }
       })
     } catch {
       // Native errors may contain a full URL. Keep the finished downloads and read the rest again.
-      await loadGeo()
+      reread = true
     } finally {
       for (const key of targets) {
-        if (geoStatus[key]!.state === 'pending') geoStatus[key]!.state = 'failed'
+        const row = geoStatus[key]!
+        if (row.state === 'pending') row.state = 'failed'
+        if (row.sync === 'pending' || (reread && row.state === 'success' && !row.sync)) row.sync = 'failed'
       }
       geoBusy.value = false
     }
+    if (reread) await loadGeo()
   }
 
   // ── "Update all" of one page: its sets, then for rules the GEO databases ──
@@ -331,7 +357,9 @@ function createResources(store: Store) {
       if (at !== session) return
       const failed = failedCount(kind)
       run.reported = failed > 0
-      if (options.onlyFailed) {
+      if (geo.length && activationFailed.value) {
+        store.toast(tr('文件已下载，同步或重载失败。请重新连接。'), 'error')
+      } else if (options.onlyFailed) {
         store.toast(failed ? tr('重试完成，仍有 {0} 项失败', { 0: failed }) : tr('全部失败项已重试成功'), failed ? 'error' : 'success')
       } else if (failed) {
         store.toast(tr('全部更新完成，有 {0} 项失败，可点击重试', { 0: failed }), 'error')
@@ -451,7 +479,7 @@ function createResources(store: Store) {
   function forgetFinished() {
     for (const [key, item] of Object.entries(progress)) if (item.state === 'success') delete progress[key]
     if (geoBusy.value || failedGeo.value.length || activationFailed.value) return
-    for (const key of Object.keys(geoStatus)) if (geoStatus[key]!.sync !== 'failed') delete geoStatus[key]
+    for (const key of Object.keys(geoStatus)) if (geoStatus[key]!.sync !== 'reconnect') delete geoStatus[key]
   }
 
   /** A page showing the sets calls this once mounted and the returned function when it goes. */
@@ -468,7 +496,7 @@ function createResources(store: Store) {
     rows, error, loading, loaded, batch, runs,
     rowsOf, progressOf, isPending, rowBusy, kindBusy, needsAttention, failedRows, failedCount,
     load, view, runOne, retryOne, runBatch, updateAll, updateProgress,
-    geoFiles, geoStatus, geoBusy, activationFailed, failedGeo, loadGeo, updateGeo,
+    geoFiles, geoStatus, geoBusy, activationFailed, failedGeo, loadGeo, updateGeo, ruleDataVersion,
     saveCustom, setCustomEnabled, removeCustom, applyPack,
     /** Session the rows belong to; compare after an await. */
     session: () => session,

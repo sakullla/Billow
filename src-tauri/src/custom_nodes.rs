@@ -1312,7 +1312,8 @@ fn is_leading_private_rule(rule: &str) -> bool {
 
 struct OverlayNameAllocation<'a> {
     primary_group: Option<String>,
-    reserved_names: HashSet<String>,
+    landing_group_name: String,
+    dialer_group_rewrites: HashMap<String, String>,
     node_name_map: HashMap<String, String>,
     ordered_valid_nodes: Vec<&'a CustomNode>,
     warnings: Vec<CustomNodeWarning>,
@@ -1321,7 +1322,7 @@ struct OverlayNameAllocation<'a> {
 fn allocate_overlay_node_names<'a>(
     root_map: &Mapping,
     state: &'a CustomNodesState,
-) -> Result<OverlayNameAllocation<'a>, String> {
+) -> OverlayNameAllocation<'a> {
     let (existing_names, primary_group, has_proxy_providers) =
         inspect_subscription_targets(root_map);
     let context = DialerContext {
@@ -1350,80 +1351,8 @@ fn allocate_overlay_node_names<'a>(
         ordered_valid_nodes.push(node);
     }
 
-    Ok(OverlayNameAllocation {
-        primary_group,
-        reserved_names,
-        node_name_map,
-        ordered_valid_nodes,
-        warnings,
-    })
-}
-
-/// Deterministically computes the injected runtime proxy name (`CustomNode.id -> runtime_name`)
-/// for subscription overlay mode using the exact same collision logic as [`inject_overlay`].
-pub fn resolve_overlay_runtime_names(
-    base_yaml: &str,
-    state: &CustomNodesState,
-) -> Result<HashMap<String, String>, String> {
-    if !state.overlay_enabled || !state.has_enabled_nodes() {
-        return Ok(HashMap::new());
-    }
-    validate_dialer_cycles(&state.nodes)?;
-    let root: Value = serde_yaml::from_str(base_yaml)
-        .map_err(|err| format!("订阅配置 YAML 解析失败：{err}"))?;
-    let root_map = root
-        .as_mapping()
-        .ok_or_else(|| "订阅配置根节点必须是 YAML 映射对象".to_string())?;
-    Ok(allocate_overlay_node_names(root_map, state)?.node_name_map)
-}
-
-pub fn inject_overlay(base_yaml: &str, state: &CustomNodesState) -> Result<OverlayResult, String> {
-    // Strict no-op when overlay is disabled or no custom nodes are enabled.
-    if !state.overlay_enabled || !state.has_enabled_nodes() {
-        return Ok(OverlayResult {
-            yaml: base_yaml.to_string(),
-            warnings: Vec::new(),
-            injected_count: 0,
-            injected_rule_count: 0,
-        });
-    }
-
-    validate_dialer_cycles(&state.nodes)?;
-
-    let mut root: Value = serde_yaml::from_str(base_yaml)
-        .map_err(|err| format!("订阅配置 YAML 解析失败：{err}"))?;
-    let root_map = root
-        .as_mapping_mut()
-        .ok_or_else(|| "订阅配置根节点必须是 YAML 映射对象".to_string())?;
-
-    let OverlayNameAllocation {
-        primary_group,
-        mut reserved_names,
-        node_name_map,
-        ordered_valid_nodes,
-        mut warnings,
-    } = allocate_overlay_node_names(root_map, state)?;
-    if ordered_valid_nodes.is_empty() {
-        return Ok(OverlayResult {
-            yaml: base_yaml.to_string(),
-            warnings,
-            injected_count: 0,
-            injected_rule_count: 0,
-        });
-    }
-
     let landing_group_name = resolve_collision_name(LANDING_GROUP_NAME, &reserved_names);
     reserved_names.insert(landing_group_name.clone());
-
-    // Build an exact-match RE2 exclusion regex for all injected custom node names so
-    // subscription groups using `include-all` or `include-all-proxies` (e.g. 自动选择,
-    // 香港节点, or 链式前置 itself) never pull our injected nodes into themselves and
-    // create Mihomo dialer-proxy loops.
-    let all_compiled_names: Vec<String> = ordered_valid_nodes
-        .iter()
-        .map(|node| node_name_map[&node.id].clone())
-        .collect();
-    let custom_exclude_regex = build_exclude_filter_regex(&all_compiled_names);
 
     // Find all subscription groups that can transitively reach `primary_group` (including
     // `primary_group` itself). Since `primary_group` will expose `自建落地`, any custom
@@ -1449,6 +1378,97 @@ pub fn inject_overlay(base_yaml: &str, state: &CustomNodesState) -> Result<Overl
             dialer_group_rewrites.insert(group, name);
         }
     }
+
+    OverlayNameAllocation {
+        primary_group,
+        landing_group_name,
+        dialer_group_rewrites,
+        node_name_map,
+        ordered_valid_nodes,
+        warnings,
+    }
+}
+
+/// The visual editors run before injection. Use the exact names the overlay
+/// will add, without serializing the nodes' credentials into preview YAML.
+pub fn overlay_rule_targets(doc: &Value, state: &CustomNodesState) -> Vec<String> {
+    if !state.overlay_enabled || !state.has_enabled_nodes() {
+        return Vec::new();
+    }
+    let Some(root) = doc.as_mapping() else { return Vec::new() };
+    let names = allocate_overlay_node_names(root, state);
+    if names.ordered_valid_nodes.is_empty() {
+        return Vec::new();
+    }
+    names.node_name_map.into_values()
+        .chain([names.landing_group_name])
+        .chain(names.dialer_group_rewrites.into_values())
+        .collect()
+}
+
+/// Deterministically computes the injected runtime proxy name (`CustomNode.id -> runtime_name`)
+/// for subscription overlay mode using the exact same collision logic as [`inject_overlay`].
+pub fn resolve_overlay_runtime_names(
+    base_yaml: &str,
+    state: &CustomNodesState,
+) -> Result<HashMap<String, String>, String> {
+    if !state.overlay_enabled || !state.has_enabled_nodes() {
+        return Ok(HashMap::new());
+    }
+    validate_dialer_cycles(&state.nodes)?;
+    let root: Value = serde_yaml::from_str(base_yaml)
+        .map_err(|err| format!("订阅配置 YAML 解析失败：{err}"))?;
+    let root_map = root
+        .as_mapping()
+        .ok_or_else(|| "订阅配置根节点必须是 YAML 映射对象".to_string())?;
+    Ok(allocate_overlay_node_names(root_map, state).node_name_map)
+}
+
+pub fn inject_overlay(base_yaml: &str, state: &CustomNodesState) -> Result<OverlayResult, String> {
+    // Strict no-op when overlay is disabled or no custom nodes are enabled.
+    if !state.overlay_enabled || !state.has_enabled_nodes() {
+        return Ok(OverlayResult {
+            yaml: base_yaml.to_string(),
+            warnings: Vec::new(),
+            injected_count: 0,
+            injected_rule_count: 0,
+        });
+    }
+
+    validate_dialer_cycles(&state.nodes)?;
+
+    let mut root: Value = serde_yaml::from_str(base_yaml)
+        .map_err(|err| format!("订阅配置 YAML 解析失败：{err}"))?;
+    let root_map = root
+        .as_mapping_mut()
+        .ok_or_else(|| "订阅配置根节点必须是 YAML 映射对象".to_string())?;
+
+    let OverlayNameAllocation {
+        primary_group,
+        landing_group_name,
+        dialer_group_rewrites,
+        node_name_map,
+        ordered_valid_nodes,
+        mut warnings,
+    } = allocate_overlay_node_names(root_map, state);
+    if ordered_valid_nodes.is_empty() {
+        return Ok(OverlayResult {
+            yaml: base_yaml.to_string(),
+            warnings,
+            injected_count: 0,
+            injected_rule_count: 0,
+        });
+    }
+
+    // Build an exact-match RE2 exclusion regex for all injected custom node names so
+    // subscription groups using `include-all` or `include-all-proxies` (e.g. 自动选择,
+    // 香港节点, or 链式前置 itself) never pull our injected nodes into themselves and
+    // create Mihomo dialer-proxy loops.
+    let all_compiled_names: Vec<String> = ordered_valid_nodes
+        .iter()
+        .map(|node| node_name_map[&node.id].clone())
+        .collect();
+    let custom_exclude_regex = build_exclude_filter_regex(&all_compiled_names);
 
     // Compile custom node mappings with resolved dialer-proxy.
     let mut compiled_proxies: Vec<Value> = Vec::new();

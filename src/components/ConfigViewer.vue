@@ -199,7 +199,7 @@ const yamlFindHint = computed(() => {
           </span>
           <span v-if="store.visualRuleWarnings.value.length > 0" class="tag warn sm">
             <Icon name="alert" :size="12" />
-            {{ tr('{0} 条规则目标缺失已跳过', { 0: store.visualRuleWarnings.value.length }) }}
+            {{ tr('{0} 条规则目标缺失，已改用 DIRECT', { 0: store.visualRuleWarnings.value.length }) }}
           </span>
         </div>
         <p v-if="!visible.length" class="cfg-empty muted small">{{ tr('没有匹配的配置项') }}</p>

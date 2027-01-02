@@ -458,7 +458,7 @@ fn validate_optional_policy(raw: &str) -> Result<String, String> {
     let upper = trimmed.to_ascii_uppercase();
     if matches!(
         upper.as_str(),
-        "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "COMPATIBLE" | "GLOBAL"
+        "DIRECT" | "REJECT" | "REJECT-DROP" | "PASS" | "PASS-RULE" | "COMPATIBLE" | "GLOBAL"
     ) {
         Ok(upper)
     } else {
@@ -716,8 +716,8 @@ pub fn evaluate_provider_warnings(
 
 /// Safely injects enabled visual `rule-providers`, `proxy-providers`, and
 /// auto-generated `RULE-SET` rules into `doc` right before `visual_rules`
-/// injection. Invalid URLs, broken regex filters, or missing policy targets are
-/// skipped with structured warnings so kernel startup never crashes (R9).
+/// injection. Skip invalid providers, but keep rules with missing targets
+/// by routing them to DIRECT and reporting the original policy.
 pub fn inject_visual_providers(
     doc: &mut Value,
     state: &VisualProvidersState,
@@ -796,25 +796,27 @@ pub fn inject_visual_providers(
 
         let policy = provider.policy.trim();
         if !policy.is_empty() {
-            let resolved_policy = validate_optional_policy(policy).unwrap_or_default();
-            if resolved_policy.is_empty() || !valid_targets.contains(&resolved_policy) {
+            let resolved_policy = if valid_targets.contains(policy) && !policy.contains(',') {
+                policy
+            } else {
                 result.warnings.push(VisualProviderWarning {
                     provider_id: provider.id.clone(),
                     provider_name: name.to_string(),
                     kind: "rule".to_string(),
-                    reason: format!(
-                        "规则集「{name}」的目标策略「{policy}」在当前配置中不存在，已跳过自动规则"
+                    reason: crate::i18n::tr_args(
+                        crate::i18n::Key::RuleTargetFallback,
+                        &[("rule", &format!("RULE-SET,{name}")), ("policy", policy)],
                     ),
                 });
+                "DIRECT"
+            };
+            let line = if provider.no_resolve {
+                format!("RULE-SET,{name},{resolved_policy},no-resolve")
             } else {
-                let line = if provider.no_resolve {
-                    format!("RULE-SET,{name},{resolved_policy},no-resolve")
-                } else {
-                    format!("RULE-SET,{name},{resolved_policy}")
-                };
-                if seen_rule_lines.insert(line.clone()) {
-                    pending_rules.push(line);
-                }
+                format!("RULE-SET,{name},{resolved_policy}")
+            };
+            if seen_rule_lines.insert(line.clone()) {
+                pending_rules.push(line);
             }
         }
     }
@@ -1165,6 +1167,13 @@ rules:
                     name: "MissingGroup".into(),
                     url: "https://example.com/ok.yaml".into(),
                     policy: "NonExistentGroup".into(),
+                    no_resolve: true,
+                    ..Default::default()
+                },
+                VisualRuleProvider {
+                    id: "vrp3".into(),
+                    name: "NoAutomaticRule".into(),
+                    url: "https://example.com/empty.yaml".into(),
                     ..Default::default()
                 },
             ],
@@ -1180,14 +1189,18 @@ rules:
 
         let mut doc = sample_doc();
         let res = inject_visual_providers(&mut doc, &state, &[]);
-        assert_eq!(res.rule_providers_added, 1);
+        assert_eq!(res.rule_providers_added, 2);
         assert_eq!(res.proxy_providers_added, 0);
-        assert!(res.rule_lines.is_empty());
+        assert_eq!(res.rule_lines, ["RULE-SET,MissingGroup,DIRECT,no-resolve"]);
         assert_eq!(res.warnings.len(), 3);
+        assert!(res.warnings[1].reason.contains("NonExistentGroup"));
+        assert!(res.warnings[1].reason.contains("DIRECT"));
+        assert_eq!(state.rule_providers[1].policy, "NonExistentGroup");
         // Existing rules remain untouched and valid.
         let rules = doc["rules"].as_sequence().unwrap();
-        assert_eq!(rules.len(), 1);
-        assert_eq!(rules[0].as_str(), Some("MATCH,PROXY"));
+        assert_eq!(rules.len(), 2);
+        assert_eq!(rules[0].as_str(), Some("RULE-SET,MissingGroup,DIRECT,no-resolve"));
+        assert_eq!(rules[1].as_str(), Some("MATCH,PROXY"));
     }
 
     #[test]

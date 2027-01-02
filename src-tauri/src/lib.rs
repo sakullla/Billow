@@ -2446,9 +2446,11 @@ fn refresh_one_override(
             book,
             runtime,
             proxy,
-            ..
+            tun,
+            vpn,
         } = session;
         let reloaded = book.finish_override_refresh(&request, fetched, runtime);
+        book.apply_release(proxy, tun, vpn);
         if reloaded {
             book.reconcile_system_proxy(proxy);
         }
@@ -2670,15 +2672,13 @@ fn with_session_result<T>(
     let mut session = lock_profiles(&store.session);
     prepare_runtime_paths(&mut session, mihomo, rust);
     let outcome = change(&mut session);
+    let ProfileSession { book, proxy, tun, vpn, .. } = &mut *session;
+    book.apply_release(proxy, tun, vpn);
     if outcome.is_ok() {
-        let ProfileSession { book, proxy, .. } = &mut *session;
         book.reconcile_system_proxy(proxy);
     }
-    let change = {
-        let ProfileSession { book, tun, .. } = &mut *session;
-        book.rearm_kill_switch_if_due(tun);
-        take_kill_switch_change(book)
-    };
+    book.rearm_kill_switch_if_due(tun);
+    let change = take_kill_switch_change(book);
     drop(session);
     emit_kill_switch_change(app, change);
     outcome
@@ -3747,8 +3747,9 @@ fn lan_address() -> Option<String> {
 #[tauri::command(async)]
 fn save_profile_content(app: AppHandle, id: String, content: String) -> ProfileSnapshot {
     let snapshot = with_session(&app, |session| {
-        let ProfileSession { book, runtime, proxy, .. } = session;
+        let ProfileSession { book, runtime, proxy, tun, vpn } = session;
         book.save_profile_content(&id, &content, runtime);
+        book.apply_release(proxy, tun, vpn);
         book.reconcile_system_proxy(proxy);
         book.snapshot()
     });
@@ -4860,7 +4861,7 @@ fn kernel_rules(app: AppHandle) -> RulesSnapshot {
 /// Toggles one runtime rule. A failed hot reload restores the previous key set.
 #[tauri::command(async)]
 fn set_rule_disabled(app: AppHandle, command: RuleToggle) -> Result<RulesSnapshot, String> {
-    with_session_raw(&app, |session| {
+    with_session_result(&app, |session| {
         let ProfileSession { book, runtime, .. } = session;
         book.set_rule_disabled(command, runtime)
     })
@@ -4869,7 +4870,7 @@ fn set_rule_disabled(app: AppHandle, command: RuleToggle) -> Result<RulesSnapsho
 /// Atomically restores all temporarily disabled rules with a single kernel hot reload (R6).
 #[tauri::command(async)]
 fn restore_all_disabled_rules(app: AppHandle) -> Result<RulesSnapshot, String> {
-    with_session_raw(&app, |session| {
+    with_session_result(&app, |session| {
         let ProfileSession { book, runtime, .. } = session;
         book.restore_all_disabled_rules(runtime)
     })
@@ -5094,7 +5095,7 @@ fn activate_packet_geo(
             if installed.connected {
                 let endpoint = ProfileBook::controller_of(&mut session.runtime).ok_or("内核没有运行")?;
                 let rewritten = profile::preserve_controller_endpoint(&yaml, &endpoint);
-                nodes::put_config(&endpoint, &rewritten)?;
+                nodes::put_config(&endpoint, &rewritten).map_err(nodes::ConfigRequestError::into_message)?;
             }
         }
         #[cfg(target_os = "macos")]
@@ -5128,37 +5129,46 @@ async fn upgrade_geo(
         // Also prevent overlapping requests across view remounts.
         let _guard = GEO_UPDATE.try_lock().map_err(|_| "GEO 更新正在进行")?;
         let home = kernel_home(&app).ok_or("GEO 数据目录不可用")?;
-        let (urls, local_proxy, _, _) = with_profile(&app, |session| {
+        let (urls, local_proxy) = with_profile(&app, |session| {
             session.book.geo_download_context(&mut session.runtime)
         });
+        std::fs::create_dir_all(&home).map_err(|_| "无法创建 GEO 目录")?;
+        let staged = tempfile::tempdir_in(&home).map_err(|_| "无法暂存 GEO 数据")?;
+        let packet = cfg!(target_os = "ios") || ios_vpn::mac_packet_tunnel();
+        let effective_files = geo_files(app.clone());
         let mut batch = resources::download_geo_files(
-            &home,
+            if packet { &home } else { staged.path() },
             &urls,
             &keys,
             jsdelivr_once,
             local_proxy.as_deref(),
             |mut update| {
-                if cfg!(target_os = "ios") || ios_vpn::mac_packet_tunnel() {
-                    update.show_packet_file(&geo_files(app.clone()), resources::GeoSync::Pending);
-                }
+                update.show_packet_file(&effective_files, resources::GeoSync::Pending);
                 let _ = progress.send(update);
             },
         )?;
         #[cfg(any(target_os = "ios", target_os = "macos"))]
-        if cfg!(target_os = "ios") || ios_vpn::mac_packet_tunnel() {
+        if packet {
             batch.finish_packet(|updates| activate_packet_geo(&app, updates), || geo_files(app.clone()));
+            diagnostics::geo_match::invalidate();
             return Ok(batch);
         }
         if batch.results.iter().all(|item| item.error.is_some()) {
+            batch.files = effective_files;
+            for update in &mut batch.results {
+                update.show_packet_file(&batch.files, resources::GeoSync::Pending);
+            }
             return Ok(batch);
         }
-        let (_, _, controller, effective_yaml) = with_profile(&app, |session| {
-            session.book.geo_download_context(&mut session.runtime)
-        });
-        if let (Some(endpoint), Some(yaml)) = (controller, effective_yaml) {
-            let rewritten = profile::preserve_controller_endpoint(&yaml, &endpoint);
-            batch.activation_failed = nodes::put_config(&endpoint, &rewritten).is_err();
-        }
+        let change = with_profile(&app, |session| {
+            let ProfileSession { book, runtime, proxy, tun, vpn } = session;
+            book.install_geo(runtime, &home, staged.path(), &mut batch)?;
+            book.apply_release(proxy, tun, vpn);
+            book.rearm_kill_switch_if_due(tun);
+            book.reconcile_system_proxy(proxy);
+            Ok::<_, String>(take_kill_switch_change(book))
+        })?;
+        emit_kill_switch_change(&app, change);
         Ok(batch)
     })
     .await
@@ -5461,10 +5471,12 @@ fn apply_backup_file_internal(
                 tun,
                 vpn,
             } = &mut *session;
-            let snapshot = book.restore_backup(profiles_after.clone(), &client, runtime)?;
+            let result = book.restore_backup(profiles_after.clone(), &client, runtime);
             book.apply_release(proxy, tun, vpn);
+            book.rearm_kill_switch_if_due(tun);
             book.reconcile_system_proxy(proxy);
-            restored_snap = Some(snapshot);
+            result?;
+            restored_snap = Some(book.snapshot());
             drop(session);
 
             write_shell_state(&path, &shell_after)?;
@@ -5508,6 +5520,7 @@ fn apply_backup_file_internal(
                 } = session;
                 let res = book.restore_backup(prev_profiles, &client, runtime);
                 book.apply_release(proxy, tun, vpn);
+                book.rearm_kill_switch_if_due(tun);
                 book.reconcile_system_proxy(proxy);
                 res
             });

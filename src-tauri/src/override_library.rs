@@ -294,6 +294,8 @@ pub struct OverrideRefreshRequest {
     pub id: String,
     pub url: String,
     pub user_agent: String,
+    /// A local edit, sync pull or another fetch can win while HTTP is in flight.
+    pub previous_content: String,
 }
 
 /// Pure-text HTTP fetcher for remote overrides (reuses `HttpSubscriptionClient`

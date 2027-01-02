@@ -52,6 +52,7 @@ export function geoFailure(error: string): string {
     case 'write': return tr('文件写入失败')
     case 'oversize': return tr('GEO 数据库体积超过 128 MiB 上限')
     case 'invalid': return tr('下载内容无效')
+    case 'rollback': return tr('更新未能应用，已保留原数据库')
     case 'missing': return tr('没有可用的下载地址')
     default: return tr('下载失败')
   }

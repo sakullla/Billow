@@ -463,6 +463,26 @@ fn shutdown_completes_with_browser_event_stream_open() {
     }
 }
 
+fn read_http_request(stream: &TcpStream) -> (String, Vec<u8>) {
+    let mut reader = BufReader::new(stream);
+    let (mut line, mut length) = (String::new(), 0);
+    reader.read_line(&mut line).unwrap();
+    loop {
+        let mut header = String::new();
+        if reader.read_line(&mut header).unwrap() == 0 || header == "\r\n" {
+            break;
+        }
+        if let Some((name, value)) = header.split_once(':') {
+            if name.eq_ignore_ascii_case("content-length") {
+                length = value.trim().parse().unwrap();
+            }
+        }
+    }
+    let mut body = vec![0; length];
+    reader.read_exact(&mut body).unwrap();
+    (line, body)
+}
+
 /// A WebDAV folder in memory, enough for one sync cycle.
 fn start_dav() -> (SocketAddr, Arc<Mutex<BTreeMap<String, String>>>) {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -471,22 +491,7 @@ fn start_dav() -> (SocketAddr, Arc<Mutex<BTreeMap<String, String>>>) {
     let shared = files.clone();
     std::thread::spawn(move || {
         for mut stream in listener.incoming().flatten() {
-            let mut reader = BufReader::new(stream.try_clone().unwrap());
-            let (mut line, mut length) = (String::new(), 0);
-            reader.read_line(&mut line).unwrap();
-            loop {
-                let mut header = String::new();
-                if reader.read_line(&mut header).unwrap() == 0 || header == "\r\n" {
-                    break;
-                }
-                if let Some((name, value)) = header.split_once(':') {
-                    if name.eq_ignore_ascii_case("content-length") {
-                        length = value.trim().parse().unwrap();
-                    }
-                }
-            }
-            let mut body = vec![0; length];
-            reader.read_exact(&mut body).unwrap();
+            let (line, body) = read_http_request(&stream);
             let mut parts = line.split_whitespace();
             let (method, path) = (parts.next().unwrap_or(""), parts.next().unwrap_or("").to_string());
             let mut files = shared.lock().unwrap();
@@ -647,7 +652,7 @@ fn start_connected_panel_with(dir: &std::path::Path, profile: &str) -> (ServerCh
     let port = proxy.local_addr().unwrap().port();
     // Reports the port like the native kernel, and ends with the server, also when that is killed.
     let kernel = dir.join("stub-kernel.sh");
-    let script = format!("#!/bin/sh\ncase \"$*\" in *--check*) exit 0;; esac\ncp \"$1\" '{}'\necho 'instance=stub listen=127.0.0.1:{port}'\nwhile kill -0 $PPID 2>/dev/null; do sleep 0.2; done\n", dir.join("kernel.yaml").display());
+    let script = format!("#!/bin/sh\ncase \"$*\" in *--check*) exit 0;; esac\necho $$ >> '{0}/launches'\ncp \"$1\" '{0}/kernel.yaml'\necho 'instance=stub listen=127.0.0.1:{port}'\nwhile kill -0 $PPID 2>/dev/null; do sleep 0.2; done\n", dir.display());
     std::fs::write(&kernel, script).unwrap();
     std::fs::set_permissions(&kernel, std::fs::Permissions::from_mode(0o755)).unwrap();
 
@@ -761,7 +766,7 @@ fn cancelling_a_leak_test_stops_it_during_the_exit_lookup() {
     assert_eq!(phases, ["dns", "ipv6", "webrtc"]);
 }
 
-/// Answers a kernel's `/proxies` and delay probes. `reply` gets the node and
+/// Handles config reloads, `/proxies` and delay probes. `reply` gets the node and
 /// how often it was asked; the names of all probed nodes are kept.
 #[cfg(unix)]
 fn start_controller(
@@ -778,6 +783,7 @@ fn start_controller(
         .trim_matches(['\'', '"'])
         .to_string();
     let listener = TcpListener::bind(&address).unwrap();
+    let reload_path = dir.join("reloaded.yaml");
     let probes = Arc::new(Mutex::new(Vec::<String>::new()));
     let (log, reply) = (Arc::clone(&probes), Arc::new(reply));
     let groups = serde_json::json!({ "proxies": groups }).to_string();
@@ -785,10 +791,9 @@ fn start_controller(
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { break };
             let (log, reply, groups) = (Arc::clone(&log), Arc::clone(&reply), groups.clone());
+            let reload_path = reload_path.clone();
             std::thread::spawn(move || {
-                let mut buf = [0u8; 2048];
-                let read = stream.read(&mut buf).unwrap_or(0);
-                let head = String::from_utf8_lossy(&buf[..read]).into_owned();
+                let (head, payload) = read_http_request(&stream);
                 let path = head.split_whitespace().nth(1).unwrap_or_default();
                 let (status, body) = if path.contains("/delay?") {
                     let node = path.split('/').nth(2).unwrap_or_default().to_string();
@@ -801,6 +806,15 @@ fn start_controller(
                         ("200 OK", r#"{"delay":42}"#)
                     } else {
                         ("504 Gateway Timeout", "{}")
+                    }
+                } else if head.starts_with("PUT /configs?force=true ") {
+                    let config: Value = serde_json::from_slice(&payload).unwrap();
+                    let yaml = config["payload"].as_str().unwrap();
+                    if yaml.contains("DOMAIN-SUFFIX,rejected.example,") {
+                        ("400 Bad Request", r#"{"message":"rule rejected"}"#)
+                    } else {
+                        std::fs::write(reload_path, yaml).unwrap();
+                        ("204 No Content", "")
                     }
                 } else if path == "/proxies" {
                     ("200 OK", groups.as_str())
@@ -834,6 +848,34 @@ fn delays(snapshot: &Value, group: &str) -> Vec<Option<u64>> {
     let groups = snapshot["node_catalog"].as_array().unwrap();
     let group = groups.iter().find(|item| item["name"] == group).unwrap_or_else(|| panic!("{groups:?}"));
     group["nodes"].as_array().unwrap().iter().map(|node| node["delay_ms"].as_u64()).collect()
+}
+
+#[cfg(unix)]
+#[test]
+fn rejected_rule_keeps_the_kernel_and_accepts_the_next_edit_without_reconnecting() {
+    let dir = tempfile::tempdir().unwrap();
+    let profile = profile_with_nodes(&["edge".into()], "rules: ['MATCH,DIRECT']\n");
+    let (_guard, addr, _proxy) = start_connected_panel_with(dir.path(), &profile);
+    start_controller(dir.path(), serde_json::json!({}), |_, _| true);
+    let edit = |domain: &str| serde_json::json!({"prepend":true, "rule":{
+        "id":"", "enabled":true, "scope":{"kind":"global"}, "rule_type":"DOMAIN-SUFFIX",
+        "value":domain, "policy":"edge", "no_resolve":false, "note":""
+    }});
+    let (status, _, _) = http_request(
+        addr, "POST", "/api/rpc/add_visual_rule", &[], &edit("rejected.example").to_string(),
+    );
+    assert_eq!(status, 400);
+    let state = rpc(addr, "profile_state", Value::Null);
+    assert_eq!(state["connected"], true);
+    assert_eq!(state["visual_rules"]["rules"], serde_json::json!([]));
+
+    let saved = rpc(addr, "add_visual_rule", edit("accepted.example"));
+    assert_eq!(saved["connected"], true);
+    let yaml = std::fs::read_to_string(dir.path().join("reloaded.yaml")).unwrap();
+    assert!(yaml.contains("DOMAIN-SUFFIX,accepted.example,edge"));
+    assert!(!yaml.contains("rejected.example"));
+    let launches = std::fs::read_to_string(dir.path().join("launches")).unwrap();
+    assert_eq!(launches.lines().count(), 1);
 }
 
 #[cfg(unix)]
@@ -888,6 +930,9 @@ fn node_tests_retest_failures_once_and_stream_every_result() {
         "value": "a.example", "policy": "Proxy", "no_resolve": false, "note": "",
     });
     let id = rpc(addr, "add_visual_rule", serde_json::json!({"rule":rule,"prepend":true}))["visual_rules"]["rules"][0]["id"].clone();
+    // The live controller must receive the edit; restarting the stub is not a reload.
+    let reloaded = std::fs::read_to_string(dir.path().join("reloaded.yaml")).unwrap();
+    assert!(reloaded.contains("DOMAIN-SUFFIX,a.example,Proxy"));
     let trace = |payload: &str, policy: &str| {
         rpc(addr, "match_custom_rule", serde_json::json!({"rule":"DomainSuffix","rulePayload":payload,"policy":policy}))
     };

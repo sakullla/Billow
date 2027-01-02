@@ -55,6 +55,10 @@ fn cache() -> &'static Mutex<GeoCache> {
     CACHE.get_or_init(|| Mutex::new(GeoCache::default()))
 }
 
+pub fn invalidate() {
+    *cache().lock().unwrap_or_else(|p| p.into_inner()) = GeoCache::default();
+}
+
 fn find_geo_file(dir: &Path, candidates: &[&str], case_insensitive: bool) -> Option<PathBuf> {
     let entries: Vec<String> = fs::read_dir(dir)
         .ok()?

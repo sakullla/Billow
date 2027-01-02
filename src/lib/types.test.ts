@@ -139,12 +139,17 @@ describe('settings for TUN routes, sniffing and extra listeners (R32–R34)', ()
     expect(formatVisualRuleLine(snap.visual_rules.rules[0]!)).toBe('IP-CIDR,10.0.0.0/8,DIRECT,no-resolve')
     expect(formatVisualRuleLine(snap.visual_rules.rules[1]!)).toBe('DOMAIN-SUFFIX,example.com,Proxy')
 
+    const ruleWarnings = ['rules[0]: Missing → DIRECT', 'sub-rules[branch][2]: Old → DIRECT']
     const preview = normalizeOverridePreview({
       yaml: 'mode: rule',
       logs: ['ok'],
+      rule_warnings: ruleWarnings,
       steps: [{ source_id: 'ov1', name: 'Remote JS', kind: 'script', logs: [], skipped_reason: 'unconfirmed' }],
     })
     expect(preview.steps?.[0]?.skipped_reason).toBe('unconfirmed')
+    expect(preview.rule_warnings).toEqual(ruleWarnings)
+    expect(normalizeFullOverridePreview({ rule_warnings: ruleWarnings }).rule_warnings).toEqual(ruleWarnings)
+    expect(normalizeOverridePreview({ yaml: 'mode: rule' }).rule_warnings).toEqual([])
 
     const vrPreview = normalizeVisualRulesPreview({
       lines: ['DOMAIN-SUFFIX,example.com,DIRECT', 'DOMAIN-SUFFIX,fallback.example,DIRECT'],

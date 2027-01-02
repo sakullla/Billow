@@ -2,6 +2,7 @@ import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { afterEach, describe, expect, it, vi } from 'vitest'
 import { createDemoBackend } from '../lib/demo'
 import { geoKeys, geoUrlError, type GeoUpdate } from '../lib/geo'
+import { useResources } from '../lib/resources'
 import { createStore, STORE, type Store } from '../lib/store'
 import { defaultGeoUrls } from '../lib/types'
 import ProfilesView from './ProfilesView.vue'
@@ -169,6 +170,128 @@ describe('GEO download URLs', () => {
     expect(update).toHaveBeenLastCalledWith(['geoip'], false, expect.any(Function))
     expect(button('geo-files').textContent).toContain('自定义地址')
     expect(update.mock.calls[0][0]).toEqual(geoKeys)
+  })
+})
+
+describe('GEO activation', () => {
+  it('replaces stale matching errors with a new local classification after GEO reload', async () => {
+    const { backend, store } = await setup()
+    const connect = store.connect()
+    await settle(750)
+    await connect
+    const lookup = vi.spyOn(backend, 'matchRule').mockRejectedValueOnce(new Error('old database error'))
+    store.openRulesMatcher({ target: 'files.example.test' })
+    await settle(300)
+    expect(button('rule-match-error').textContent).toContain('old database error')
+    const files = await backend.geoFiles()
+    vi.spyOn(backend, 'upgradeGeo').mockResolvedValueOnce({
+      files, activation_failed: false,
+      results: [{ file: files.find((file) => file.key === 'geosite')!, error: null, mirror: null, sync: 'synced' }],
+    })
+    await useResources(store).updateGeo(['geosite'])
+    await settle(300)
+    expect(lookup).toHaveBeenCalledTimes(2)
+    expect(lookup).toHaveBeenLastCalledWith(expect.objectContaining({ target: 'files.example.test', resolve_dns: false }))
+    expect(button('rule-match-error')).toBeNull()
+    expect(button('rule-match-result')).not.toBeNull()
+  })
+
+  it('retires only activation errors after a confirmed reconnect and keeps failed downloads retryable', async () => {
+    const { backend, store } = await setup()
+    const connect = store.connect()
+    await settle(750)
+    expect((await connect)?.connected).toBe(true)
+    const files = await backend.geoFiles()
+    vi.spyOn(backend, 'upgradeGeo').mockResolvedValueOnce({
+      files, activation_failed: true,
+      results: files.map((file) => ({
+        file, mirror: null,
+        error: file.key === 'geoip' ? 'network' : file.key === 'asn' ? 'rollback' : null,
+        sync: file.key === 'geosite' ? null : 'failed',
+      })),
+    })
+    button('upgrade-geo').click()
+    await settle()
+    expect(button('geo-card').textContent).toContain('请重新连接')
+    expect(button('geo-card').textContent).toContain('已保留原数据库')
+    const disconnect = store.disconnect()
+    await settle(400)
+    await disconnect
+    expect(button('geo-card').textContent).toContain('请重新连接')
+    vi.spyOn(backend, 'connect').mockResolvedValueOnce({ ...store.snapshot.value, failure: '内核仍未启动' })
+    await store.connect()
+    await settle()
+    expect(button('geo-card').textContent).toContain('请重新连接')
+    const reconnect = store.connect()
+    await settle(750)
+    expect((await reconnect)?.connected).toBe(true)
+    expect(button('geo-card').textContent).not.toContain('请重新连接')
+    expect(button('geo-card').textContent).not.toContain('同步或重载失败')
+    expect(button('geo-card').textContent).toContain('已保留原数据库')
+    expect(button('geo-card').textContent).toContain('连接失败或超时')
+    expect(useResources(store).failedGeo.value).toEqual(['geoip', 'asn'])
+  })
+
+  it('clears the old restart error without needing an intermediate offline poll or instance ID', async () => {
+    const { backend, store } = await setup()
+    const connect = store.connect()
+    await settle(750)
+    await connect
+    const files = await backend.geoFiles()
+    vi.spyOn(backend, 'upgradeGeo').mockResolvedValueOnce({
+      files, activation_failed: true,
+      results: files.map((file) => ({ file, error: null, mirror: null })),
+    })
+    await useResources(store).updateGeo()
+    vi.spyOn(backend, 'restartKernel').mockResolvedValueOnce({ ...store.snapshot.value, failure: '内核未重启' })
+    await store.restartKernel()
+    expect(store.lastActionError.value).toBe('内核未重启')
+    expect(button('geo-card').textContent).toContain('请重新连接')
+    const restart = store.restartKernel()
+    await settle(750)
+    expect((await restart)?.connected).toBe(true)
+    expect(store.lastActionError.value).toBeNull()
+    expect(button('geo-card').textContent).not.toContain('请重新连接')
+  })
+
+  it('keeps the final hot reload result when the panel reopens during a download', async () => {
+    const { backend, store } = await setup()
+    const resources = useResources(store)
+    const files = await backend.geoFiles()
+    const update = vi.spyOn(backend, 'upgradeGeo')
+      .mockResolvedValueOnce({
+        files, activation_failed: false,
+        results: [{ file: files.find((file) => file.key === 'geoip')!, error: null, mirror: null, sync: 'reconnect' }],
+      })
+      .mockImplementationOnce(async () => {
+        await new Promise((resolve) => setTimeout(resolve, 100))
+        return {
+          files, activation_failed: false,
+          results: [{ file: files.find((file) => file.key === 'geosite')!, error: null, mirror: null, sync: 'synced' }],
+        }
+      })
+    await resources.updateGeo(['geoip'])
+    expect(button('geo-card').textContent).toContain('重新连接后生效')
+    const pending = resources.updateGeo(['geosite'])
+    await resources.loadGeo()
+    await settle(150)
+    await pending
+    expect(update).toHaveBeenCalledTimes(2)
+    expect(button('geo-card').textContent).not.toContain('重新连接后生效')
+    expect(button('geo-files').textContent).toContain('已同步')
+    expect(button('geo-error')).toBeNull()
+  })
+
+  it('does not announce a successful activation when the final reply is lost after download progress', async () => {
+    const { backend, store } = await setup()
+    const file = (await backend.geoFiles()).find((row) => row.key === 'geoip')!
+    vi.spyOn(backend, 'upgradeGeo').mockImplementationOnce(async (_keys, _once, report) => {
+      report({ file, error: null, mirror: null })
+      throw new Error('private download details')
+    })
+    await useResources(store).updateGeo(['geoip'])
+    expect(button('geo-card').textContent).toContain('同步或重载失败')
+    expect(button('geo-card').textContent).not.toContain('private download details')
   })
 })
 

@@ -99,6 +99,33 @@ describe('updates across the two pages', () => {
 
 describe('custom sets', () => {
 
+  it('routes missing visual targets directly while keeping the originals and blank policies', async () => {
+    const backend = createDemoBackend()
+    const saved = await backend.saveVisualRules([{
+      id: 'vr1', enabled: true, scope: { kind: 'global' }, rule_type: 'DOMAIN-SUFFIX',
+      value: 'example.org', policy: 'Gone', no_resolve: false, note: '', position: 'before_match',
+    }])
+    const visual = await backend.previewVisualRules('p1', saved.visual_rules.rules)
+    expect(visual.before_match_lines).toEqual(['DOMAIN-SUFFIX,example.org,DIRECT'])
+    expect(visual.warnings[0]).toMatchObject({ rule_id: 'vr1', policy: 'Gone' })
+    expect(visual.warnings[0]?.reason).toContain('DIRECT')
+    expect(saved.visual_rules.rules[0]?.policy).toBe('Gone')
+
+    const providers = await backend.saveVisualProviders({
+      ...saved.visual_providers,
+      rule_providers: [
+        ruleSet({ policy: 'OldGroup', no_resolve: true }),
+        ruleSet({ name: 'manual', policy: '' }),
+      ],
+    })
+    expect(providers.visual_provider_warnings).toHaveLength(1)
+    expect(providers.visual_provider_warnings[0]?.reason).toContain('OldGroup')
+    expect(providers.visual_providers.rule_providers[0]?.policy).toBe('OldGroup')
+    const preview = await backend.previewFullOverridePipeline('p1')
+    expect(preview.final_yaml).toContain('RULE-SET,mine,DIRECT,no-resolve')
+    expect(preview.final_yaml).not.toContain('RULE-SET,manual,')
+  })
+
   it('builds on what is saved now, not on the page it was opened from', async () => {
     const { backend, store, resources } = await setup()
     await resources.saveCustom('rule', null, ruleSet())
