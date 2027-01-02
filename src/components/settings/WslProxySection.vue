@@ -103,13 +103,22 @@ async function refreshStatus() {
   }
 }
 
-async function saveWsl(patch: Partial<WslInboundConfig>) {
-  const next: WslInboundConfig = { ...wslConfig.value, ...patch }
-  const res = await store.setWslProxy(next)
-  if (res) void refreshStatus()
+function syncTargetDrafts() {
+  targetTypeDraft.value = wslConfig.value.target_type
+  targetDraft.value = wslConfig.value.target ?? ''
 }
 
-function commitPort() {
+async function saveWsl(patch: Partial<WslInboundConfig>): Promise<boolean> {
+  const next: WslInboundConfig = { ...wslConfig.value, ...patch }
+  const res = await store.setWslProxy(next)
+  if (res && !res.input_error) {
+    void refreshStatus()
+    return true
+  }
+  return false
+}
+
+async function commitPort() {
   const raw = portText.value.trim()
   const port = Number(raw)
   if (!/^\d+$/.test(raw) || !Number.isInteger(port) || port < 1 || port > 65535) {
@@ -125,30 +134,38 @@ function commitPort() {
     return
   }
   portError.value = null
-  if (port !== wslConfig.value.port) void saveWsl({ port })
+  if (port !== wslConfig.value.port) {
+    const ok = await saveWsl({ port })
+    if (!ok) portText.value = String(wslConfig.value.port)
+  }
 }
 
-function onTargetTypeChange(next: string) {
+async function onTargetTypeChange(next: string) {
+  if (busy.value) return
   targetTypeDraft.value = next
   if (next === 'default' || next === 'direct') {
     targetDraft.value = ''
     if (next !== wslConfig.value.target_type || wslConfig.value.target) {
-      void saveWsl({ target_type: next, target: null })
+      const ok = await saveWsl({ target_type: next, target: null })
+      if (!ok) syncTargetDrafts()
     }
     return
   }
   targetDraft.value = next === wslConfig.value.target_type ? (wslConfig.value.target ?? '') : ''
 }
 
-function onTargetSelect(nextTarget: string) {
+async function onTargetSelect(nextTarget: string) {
+  if (busy.value) return
   const trimmed = nextTarget.trim()
   if (!trimmed || (targetTypeDraft.value !== 'group' && targetTypeDraft.value !== 'node')) return
+  const nextType = targetTypeDraft.value
   targetDraft.value = trimmed
   if (
-    targetTypeDraft.value !== wslConfig.value.target_type ||
+    nextType !== wslConfig.value.target_type ||
     trimmed !== (wslConfig.value.target ?? '')
   ) {
-    void saveWsl({ target_type: targetTypeDraft.value, target: trimmed })
+    const ok = await saveWsl({ target_type: nextType, target: trimmed })
+    if (!ok) syncTargetDrafts()
   }
 }
 

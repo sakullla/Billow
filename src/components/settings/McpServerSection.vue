@@ -44,6 +44,23 @@ watch(
 )
 
 watch(
+  () => status.value.tokenMasked,
+  (nextMasked) => {
+    if (freshToken.value && nextMasked !== freshToken.value.tokenMasked) {
+      freshToken.value = null
+      tokenVisible.value = false
+    }
+  },
+)
+
+const activeFreshToken = computed<McpTokenResetView | null>(() => {
+  const ft = freshToken.value
+  if (!ft) return null
+  if (status.value.tokenMasked !== ft.tokenMasked) return null
+  return ft
+})
+
+watch(
   [stdioActive, httpActive],
   ([hasStdio, hasHttp]) => {
     if (configTransport.value === 'stdio' && !hasStdio && hasHttp) {
@@ -114,9 +131,51 @@ const presetTargetMeta = computed(() => {
   return 'mcp.json'
 })
 
+const liveHttpClientConfig = computed(() => {
+  const base = status.value.httpClientConfigMasked as {
+    mcpServers?: Record<
+      string,
+      {
+        type?: unknown
+        url?: unknown
+        headers?: Record<string, unknown>
+        [key: string]: unknown
+      }
+    >
+    [key: string]: unknown
+  }
+  const baseServers = base?.mcpServers
+  const baseBillow = baseServers?.billow
+  const liveUrl =
+    (typeof status.value.httpEndpointUrl === 'string' && status.value.httpEndpointUrl.trim()) ||
+    (typeof baseBillow?.url === 'string' && baseBillow.url.trim()) ||
+    `http://127.0.0.1:${status.value.httpPort}/mcp`
+  const token = activeFreshToken.value?.token
+  const authHeader = token
+    ? `Bearer ${token}`
+    : typeof baseBillow?.headers?.Authorization === 'string' && baseBillow.headers.Authorization.trim()
+      ? baseBillow.headers.Authorization.trim()
+      : `Bearer ${status.value.tokenMasked || '****'}`
+
+  return {
+    ...(base ?? {}),
+    mcpServers: {
+      ...(baseServers ?? {}),
+      billow: {
+        ...(baseBillow ?? {}),
+        url: liveUrl,
+        headers: {
+          ...(baseBillow?.headers ?? {}),
+          Authorization: authHeader,
+        },
+      },
+    },
+  }
+})
+
 const clientConfigSnippet = computed(() => {
   const transport = effectiveTransport.value
-  const httpConfigObj = freshToken.value?.httpClientConfig ?? status.value.httpClientConfigMasked
+  const httpConfigObj = liveHttpClientConfig.value
   if (clientPreset.value === 'cursor' || clientPreset.value === 'json') {
     return JSON.stringify(transport === 'http' ? httpConfigObj : status.value.stdioClientConfig, null, 2)
   }
@@ -141,20 +200,9 @@ const clientConfigSnippet = computed(() => {
     ].join('\n')
   }
 
-  const httpServers = (
-    httpConfigObj as {
-      mcpServers?: Record<string, { url?: unknown; headers?: Record<string, unknown> }>
-    }
-  )?.mcpServers
-  const httpBillow = httpServers?.billow
-  const url =
-    typeof httpBillow?.url === 'string' && httpBillow.url.trim()
-      ? httpBillow.url.trim()
-      : status.value.httpEndpointUrl
-  const authHeader =
-    typeof httpBillow?.headers?.Authorization === 'string' && httpBillow.headers.Authorization.trim()
-      ? httpBillow.headers.Authorization.trim()
-      : `Bearer ${freshToken.value?.token || status.value.tokenMasked || '****'}`
+  const httpBillow = httpConfigObj.mcpServers.billow
+  const url = httpBillow.url
+  const authHeader = httpBillow.headers.Authorization
 
   if (clientPreset.value === 'claude') {
     return `claude mcp add --transport http billow ${url} --header "Authorization: ${authHeader}"`
@@ -168,9 +216,18 @@ const clientConfigSnippet = computed(() => {
 
 function auditCategory(entry: McpAuditEntry): Exclude<McpAuditDecisionFilter, 'all'> {
   const d = (entry.decision || '').toLowerCase()
-  if (entry.error || d.includes('error') || d.includes('fail')) return 'error'
-  if (d.includes('deny') || d.includes('denied') || d.includes('reject') || d.includes('timeout') || d.includes('block')) {
+  if (
+    d.includes('deny') ||
+    d.includes('denied') ||
+    d.includes('reject') ||
+    d.includes('timeout') ||
+    d.includes('block') ||
+    d.includes('forbid')
+  ) {
     return 'denied'
+  }
+  if (d.includes('error') || d.includes('fail') || Boolean(entry.error)) {
+    return 'error'
   }
   return 'approved'
 }
@@ -221,7 +278,8 @@ async function commitHttpPort() {
   }
   portError.value = null
   if (port !== status.value.httpPort) {
-    await store.setMcpConfig({ httpPort: port })
+    const updated = await store.setMcpConfig({ httpPort: port })
+    if (!updated) portText.value = String(status.value.httpPort)
   }
 }
 
@@ -238,7 +296,7 @@ async function copyClientConfig() {
   if (effectiveTransport.value === 'http') {
     await store.copyText(
       text,
-      freshToken.value
+      activeFreshToken.value
         ? tr('已复制 MCP HTTP 客户端配置（含新令牌）')
         : tr('已复制 MCP HTTP 客户端配置（令牌已脱敏，如需明文请先重置令牌）'),
     )
@@ -248,8 +306,8 @@ async function copyClientConfig() {
 }
 
 async function copyFreshToken() {
-  if (!freshToken.value?.token) return
-  await store.copyText(freshToken.value.token, tr('已复制 MCP Bearer Token'))
+  if (!activeFreshToken.value?.token) return
+  await store.copyText(activeFreshToken.value.token, tr('已复制 MCP Bearer Token'))
 }
 
 async function openAuditLogs() {
@@ -301,6 +359,7 @@ onMounted(() => {
         :model-value="status.permissionTier"
         :options="TIERS"
         size="sm"
+        scrollable
         :disabled="busy"
         :label="tr('MCP 权限档位')"
         data-testid="mcp-tier-select"
@@ -384,12 +443,12 @@ onMounted(() => {
           <div class="mcp-token-meta min0">
             <span class="small muted">Bearer Token</span>
             <code class="mono small mcp-token-value" data-testid="mcp-token-display">
-              {{ freshToken && tokenVisible ? freshToken.token : (status.tokenMasked || '••••') }}
+              {{ activeFreshToken && tokenVisible ? activeFreshToken.token : (status.tokenMasked || '••••') }}
             </code>
           </div>
           <div class="mcp-inline-actions">
             <button
-              v-if="freshToken"
+              v-if="activeFreshToken"
               type="button"
               class="icon-btn sm"
               :title="tokenVisible ? tr('隐藏令牌') : tr('显示新令牌')"
@@ -400,7 +459,7 @@ onMounted(() => {
               <Icon :name="tokenVisible ? 'eye-off' : 'eye'" :size="14" />
             </button>
             <button
-              v-if="freshToken"
+              v-if="activeFreshToken"
               type="button"
               class="btn ghost sm"
               data-testid="mcp-copy-token"
@@ -428,6 +487,7 @@ onMounted(() => {
           v-model="clientPreset"
           :options="CLIENT_PRESETS"
           size="sm"
+          scrollable
           :label="tr('复制客户端配置')"
           data-testid="mcp-client-preset"
         />
@@ -436,6 +496,7 @@ onMounted(() => {
           v-model="configTransport"
           :options="TRANSPORT_OPTIONS"
           size="sm"
+          scrollable
           :label="tr('传输方式')"
           data-testid="mcp-client-transport"
         />
@@ -481,6 +542,7 @@ onMounted(() => {
             v-model="auditFilter"
             :options="AUDIT_FILTERS"
             size="sm"
+            scrollable
             :label="tr('全部决策')"
             data-testid="mcp-audit-filter"
           />
@@ -507,9 +569,13 @@ onMounted(() => {
                 {{ transportLabel(entry.transport) }} · {{ formatTime(entry.timestampMs) }} · {{ entry.durationMs }}ms
               </span>
             </div>
-            <div class="muted small">
+            <div class="muted small mcp-audit-meta">
               {{ entry.clientName || 'MCP Client' }} · {{ entry.tier }}
-              <span v-if="entry.error" class="field-error"> · {{ entry.error }}</span>
+              <span
+                v-if="entry.error"
+                class="mcp-audit-reason"
+                :class="decisionTone(entry)"
+              > · {{ entry.error }}</span>
             </div>
             <details class="mcp-audit-args-fold">
               <summary class="small muted">{{ tr('调用参数（已脱敏）') }}</summary>
@@ -541,6 +607,7 @@ onMounted(() => {
   flex-direction: column;
   align-items: stretch;
   gap: 10px;
+  min-width: 0;
 }
 .mcp-http-row,
 .mcp-token-row,
@@ -550,6 +617,7 @@ onMounted(() => {
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
+  min-width: 0;
 }
 .mcp-port-field {
   display: inline-flex;
@@ -576,6 +644,7 @@ onMounted(() => {
   display: flex;
   flex-direction: column;
   gap: 8px;
+  min-width: 0;
   padding: 10px 12px;
   border-radius: var(--radius-control);
   border: 1px solid var(--border);
@@ -601,6 +670,7 @@ onMounted(() => {
   display: flex;
   flex-direction: column;
   gap: 10px;
+  min-width: 0;
 }
 .mcp-audit-toolbar {
   display: flex;
@@ -608,6 +678,7 @@ onMounted(() => {
   justify-content: space-between;
   gap: 8px;
   flex-wrap: wrap;
+  min-width: 0;
 }
 .mcp-audit-empty {
   display: flex;
@@ -651,6 +722,15 @@ onMounted(() => {
   color: var(--fair-ink);
 }
 .mcp-decision.poor {
+  color: var(--poor-ink);
+}
+.mcp-audit-meta {
+  overflow-wrap: anywhere;
+}
+.mcp-audit-reason.warn {
+  color: var(--fair-ink);
+}
+.mcp-audit-reason.poor {
   color: var(--poor-ink);
 }
 .mcp-audit-args-fold {

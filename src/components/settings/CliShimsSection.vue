@@ -168,6 +168,23 @@ const doctorHasErrors = computed(() =>
   Boolean(doctorReport.value?.issues.some((i) => (i.severity || '').toLowerCase() === 'error')),
 )
 
+const doctorFailed = computed(() =>
+  Boolean(
+    doctorReport.value &&
+      doctorReport.value.available &&
+      !doctorReport.value.ok &&
+      !doctorReport.value.issues.length,
+  ),
+)
+
+const doctorTone = computed(() => {
+  const report = doctorReport.value
+  if (!report || !report.available) return 'warn'
+  if (report.ok && !report.issues.length) return 'ok'
+  if (doctorFailed.value || doctorHasErrors.value || !report.ok) return 'poor'
+  return 'warn'
+})
+
 // ── Editor dialog
 const editorOpen = ref(false)
 const editingName = ref<string | null>(null)
@@ -439,7 +456,8 @@ onMounted(() => {
           <div class="shim-feedback-head">
             <span
               class="shim-feedback-title"
-              :class="!doctorReport.available ? 'warn' : doctorReport.ok && !doctorReport.issues.length ? 'ok' : doctorHasErrors ? 'poor' : 'warn'"
+              :class="doctorTone"
+              data-testid="cli-shim-doctor-title"
             >
               <Icon
                 :name="!doctorReport.available ? 'alert' : doctorReport.ok && !doctorReport.issues.length ? 'check-circle' : 'alert'"
@@ -447,6 +465,7 @@ onMounted(() => {
               />
               <span v-if="!doctorReport.available">{{ tr('未检测到内置 billow CLI') }}</span>
               <span v-else-if="doctorReport.ok && !doctorReport.issues.length">{{ tr('环境体检通过') }}</span>
+              <span v-else-if="doctorFailed">{{ tr('检测失败') }}</span>
               <span v-else>{{ tr('发现 {0} 项异常', { 0: doctorReport.issues.length }) }}</span>
             </span>
             <div class="shim-feedback-actions">
@@ -470,13 +489,20 @@ onMounted(() => {
           </div>
 
           <template v-if="!doctorReport.available">
-            <p v-if="doctorReport.error" class="small muted shim-feedback-line">{{ doctorReport.error }}</p>
+            <p v-if="doctorReport.error" class="small muted shim-feedback-line" data-testid="cli-shim-doctor-error">{{ doctorReport.error }}</p>
             <p class="small muted shim-feedback-line">
               {{ tr('可在终端运行以下命令：') }} <code class="mono">billow shim doctor --json</code>
             </p>
           </template>
           <template v-else>
-            <div class="shim-doctor-meta small">
+            <p
+              v-if="doctorReport.error"
+              class="small shim-feedback-line shim-feedback-error"
+              data-testid="cli-shim-doctor-error"
+            >
+              {{ doctorReport.error }}
+            </p>
+            <div v-if="doctorReport.pathStatus || doctorReport.shimsDir" class="shim-doctor-meta small">
               <span
                 v-if="doctorReport.pathStatus"
                 class="shim-status"
@@ -502,6 +528,9 @@ onMounted(() => {
                 </span>
               </li>
             </ul>
+            <p v-if="doctorFailed" class="small muted shim-feedback-line">
+              {{ tr('可在终端运行以下命令：') }} <code class="mono">billow shim doctor --json</code>
+            </p>
           </template>
         </div>
       </div>
@@ -794,6 +823,9 @@ onMounted(() => {
   margin: 0;
   overflow-wrap: anywhere;
 }
+.shim-feedback-error {
+  color: var(--poor-ink);
+}
 .shim-doctor-meta {
   display: flex;
   align-items: center;
@@ -834,6 +866,9 @@ onMounted(() => {
 }
 .shim-item {
   gap: 10px;
+}
+.shim-item:has(.menu) {
+  z-index: var(--z-menu);
 }
 .shim-item-head {
   display: flex;

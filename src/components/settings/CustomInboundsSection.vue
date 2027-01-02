@@ -512,6 +512,7 @@ async function saveInbound() {
             v-model="form.protocol"
             :options="PROTOCOLS"
             size="sm"
+            scrollable
             :label="tr('代理协议')"
             data-testid="custom-inbound-protocol"
           />
@@ -647,8 +648,11 @@ async function saveInbound() {
 .ci-item {
   gap: 10px;
 }
-.ci-item.disabled {
-  opacity: 0.7;
+.ci-item:has(.menu) {
+  z-index: var(--z-menu);
+}
+.ci-item.disabled > .srow-main {
+  opacity: 0.68;
 }
 .ci-item-head {
   display: flex;
