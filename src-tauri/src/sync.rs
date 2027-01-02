@@ -30,6 +30,11 @@ use crate::shell::{ShellState, resolve_sync_interval_mins, resolve_sync_max_remo
 pub const SYNC_META_FILE: &str = "billow-sync-meta.json";
 pub const SYNC_FILE_PREFIX: &str = "billow-sync-";
 pub const SYNC_ENC_FILE_PREFIX: &str = "billow-sync-enc-";
+/// Schema version for `content_hash` stored in `billow-sync-meta.json` and
+/// local `sync-state.json`.
+/// - `0`/`1` (legacy): `backup::canonical_content_hash` over full `BackupFile`
+/// - `2`: `backup::sync_content_hash` over shared-content projection (Issue #16)
+pub const SYNC_META_SCHEMA: u32 = 2;
 pub const LOCAL_DEBOUNCE: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
@@ -67,6 +72,13 @@ pub struct RemoteSyncMeta {
     pub device: String,
     #[serde(default)]
     pub updated_ms: u64,
+    #[serde(default)]
+    pub schema: u32,
+    /// In-memory legacy full-backup hash captured when upgrading a schema < 2
+    /// remote snapshot so upgraded clients do not misclassify an unchanged
+    /// remote revision as dirty.
+    #[serde(skip)]
+    pub legacy_content_hash: Option<String>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -106,6 +118,7 @@ pub struct SyncCursor {
     pub last_error: Option<String>,
     pub consecutive_failures: u32,
     pub next_retry_after_ms: Option<u64>,
+    pub schema: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -298,7 +311,16 @@ fn discover_remote_meta(
     transport: &dyn SyncTransport,
     passphrase: Option<&str>,
 ) -> Result<Option<RemoteSyncMeta>, String> {
-    if let Some(meta) = transport.get_meta()? {
+    if let Some(mut meta) = transport.get_meta()? {
+        if meta.schema < SYNC_META_SCHEMA {
+            if let Some(text) = transport.get_revision(&meta.file)? {
+                if let Ok(file) = backup::parse_with_passphrase(&text, passphrase) {
+                    meta.legacy_content_hash = Some(backup::canonical_content_hash(&file));
+                    meta.content_hash = backup::sync_content_hash(&file);
+                    meta.schema = SYNC_META_SCHEMA;
+                }
+            }
+        }
         return Ok(Some(meta));
     }
     let mut revisions = transport.list_revisions()?;
@@ -306,10 +328,14 @@ fn discover_remote_meta(
     let Some(latest) = revisions.into_iter().next() else {
         return Ok(None);
     };
-    let content_hash = match transport.get_revision(&latest.file)? {
+    let (content_hash, schema, legacy_content_hash) = match transport.get_revision(&latest.file)? {
         Some(text) => match backup::parse_with_passphrase(&text, passphrase) {
-            Ok(file) => backup::canonical_content_hash(&file),
-            Err(_) => format!("file:{}", latest.file),
+            Ok(file) => (
+                backup::sync_content_hash(&file),
+                SYNC_META_SCHEMA,
+                Some(backup::canonical_content_hash(&file)),
+            ),
+            Err(_) => (format!("file:{}", latest.file), 0, None),
         },
         None => return Ok(None),
     };
@@ -320,6 +346,8 @@ fn discover_remote_meta(
         encrypted: latest.encrypted,
         device: latest.device,
         updated_ms: 0,
+        schema,
+        legacy_content_hash,
     }))
 }
 
@@ -380,7 +408,8 @@ fn upload_revision(
     next_rev: u64,
 ) -> Result<SyncOutcome, String> {
     let secret = resolve_upload_passphrase(ctx.encrypted, ctx.passphrase.as_deref())?;
-    let body = backup::to_text_with_passphrase(&ctx.local_file, secret)?;
+    let shared = backup::sync_shared_projection(&ctx.local_file);
+    let body = backup::to_text_with_passphrase(&shared, secret)?;
     let file_name = sync_file_name(next_rev, &ctx.local_file.device, ctx.now_ms, ctx.encrypted);
     transport.put_revision(&file_name, &body)?;
     let meta = RemoteSyncMeta {
@@ -390,6 +419,8 @@ fn upload_revision(
         encrypted: ctx.encrypted,
         device: ctx.local_file.device.clone(),
         updated_ms: ctx.now_ms,
+        schema: SYNC_META_SCHEMA,
+        legacy_content_hash: None,
     };
     transport.put_meta(&meta)?;
     let rotated = rotate_old_revisions(transport, &file_name, ctx.max_remote);
@@ -403,6 +434,7 @@ fn upload_revision(
     cursor.last_error = None;
     cursor.consecutive_failures = 0;
     cursor.next_retry_after_ms = None;
+    cursor.schema = SYNC_META_SCHEMA;
     let _ = write_cursor(ctx.cursor_path, cursor);
 
     Ok(SyncOutcome::Uploaded {
@@ -423,22 +455,25 @@ fn pull_revision(
         .get_revision(&remote.file)?
         .ok_or_else(|| i18n::tr(Key::WebdavUnknownBackup).to_string())?;
     let parsed = backup::parse_with_passphrase(&raw, ctx.passphrase.as_deref())?;
-    let remote_content_hash = backup::canonical_content_hash(&parsed);
+    let remote_content_hash = backup::sync_content_hash(&parsed);
     let post_apply_local_hash = apply_remote(parsed)?;
 
     cursor.last_synced_rev = remote.rev;
     cursor.last_synced_file = Some(remote.file.clone());
     cursor.last_synced_local_hash = Some(post_apply_local_hash);
-    cursor.last_synced_remote_hash = Some(if remote.content_hash.starts_with("file:") {
-        remote_content_hash
-    } else {
-        remote.content_hash.clone()
-    });
+    cursor.last_synced_remote_hash = Some(
+        if remote.content_hash.starts_with("file:") || remote.schema < SYNC_META_SCHEMA {
+            remote_content_hash
+        } else {
+            remote.content_hash.clone()
+        },
+    );
     cursor.last_synced_ms = Some(ctx.now_ms);
     cursor.conflict = None;
     cursor.last_error = None;
     cursor.consecutive_failures = 0;
     cursor.next_retry_after_ms = None;
+    cursor.schema = SYNC_META_SCHEMA;
     let _ = write_cursor(ctx.cursor_path, cursor);
 
     Ok(SyncOutcome::Pulled {
@@ -469,7 +504,7 @@ pub fn compute_conflict_diff(
         .get_revision(remote_file_name)?
         .ok_or_else(|| i18n::tr(Key::WebdavUnknownBackup).to_string())?;
     let parsed = backup::parse_with_passphrase(&raw, passphrase)?;
-    Ok(backup::diff_backups(local_file, &parsed))
+    Ok(backup::diff_sync_backups(local_file, &parsed))
 }
 
 fn try_compute_conflict_diff(
@@ -494,6 +529,7 @@ fn accept_matching_revision(
         last_synced_local_hash: Some(local_hash),
         last_synced_remote_hash: Some(meta.content_hash),
         last_synced_ms: Some(now_ms),
+        schema: SYNC_META_SCHEMA,
         ..SyncCursor::default()
     };
     write_cursor(path, &next)?;
@@ -541,7 +577,7 @@ pub fn reconcile_restore(
     ctx: &SyncContext<'_>,
     full_source_hash: Option<&str>,
 ) -> Result<(), String> {
-    let local_hash = backup::canonical_content_hash(&ctx.local_file);
+    let local_hash = backup::sync_content_hash(&ctx.local_file);
     if let Some(conflict) = &mut cursor.conflict {
         // Even if the server disappears now, don't offer a pre-restore merge preview.
         conflict.local_hash = local_hash.clone();
@@ -569,7 +605,7 @@ pub fn reconcile_restore(
 /// `apply_remote` is invoked ONLY after the remote payload has been downloaded,
 /// decrypted, and fully validated as a `BackupFile`. The caller MUST capture an
 /// R3 `AutoSyncPull` snapshot before applying and return the post-apply local
-/// `canonical_content_hash`.
+/// `sync_content_hash`.
 pub fn run_sync_cycle(
     transport: &dyn SyncTransport,
     cursor: &mut SyncCursor,
@@ -587,7 +623,7 @@ pub fn run_sync_cycle(
         }
     }
 
-    let local_hash = backup::canonical_content_hash(&ctx.local_file);
+    let local_hash = backup::sync_content_hash(&ctx.local_file);
     let remote = match discover_remote_meta(transport, ctx.passphrase.as_deref()) {
         Ok(meta) => meta,
         Err(err) => {
@@ -616,15 +652,27 @@ pub fn run_sync_cycle(
                     detect_conflict(transport, cursor, ctx, local_hash, meta)
                 }
             } else {
-                let local_dirty =
-                    cursor.last_synced_local_hash.as_deref() != Some(local_hash.as_str());
-                let remote_dirty = meta.rev != cursor.last_synced_rev
-                    || cursor.last_synced_remote_hash.as_deref()
-                        != Some(meta.content_hash.as_str());
+                let local_dirty = if cursor.schema < SYNC_META_SCHEMA {
+                    let legacy_local_hash = backup::canonical_content_hash(&ctx.local_file);
+                    cursor.last_synced_local_hash.as_deref() != Some(local_hash.as_str())
+                        && cursor.last_synced_local_hash.as_deref()
+                            != Some(legacy_local_hash.as_str())
+                } else {
+                    cursor.last_synced_local_hash.as_deref() != Some(local_hash.as_str())
+                };
+                let remote_matches_cursor = cursor.last_synced_remote_hash.as_deref()
+                    == Some(meta.content_hash.as_str())
+                    || meta.legacy_content_hash.as_deref().is_some_and(|legacy| {
+                        cursor.last_synced_remote_hash.as_deref() == Some(legacy)
+                    });
+                let remote_dirty = meta.rev != cursor.last_synced_rev || !remote_matches_cursor;
 
                 match (local_dirty, remote_dirty) {
                     (false, false) => {
                         cursor.last_synced_ms = Some(ctx.now_ms);
+                        cursor.last_synced_local_hash = Some(local_hash);
+                        cursor.last_synced_remote_hash = Some(meta.content_hash);
+                        cursor.schema = SYNC_META_SCHEMA;
                         cursor.last_error = None;
                         cursor.consecutive_failures = 0;
                         cursor.next_retry_after_ms = None;
@@ -659,7 +707,7 @@ pub fn resolve_conflict(
     ctx: &SyncContext<'_>,
     apply_remote: &mut dyn FnMut(BackupFile) -> Result<String, String>,
 ) -> Result<SyncOutcome, String> {
-    let local_hash = backup::canonical_content_hash(&ctx.local_file);
+    let local_hash = backup::sync_content_hash(&ctx.local_file);
     let latest_remote = discover_remote_meta(transport, ctx.passphrase.as_deref())?;
     match resolution {
         ConflictResolution::KeepLocal => {
@@ -680,6 +728,8 @@ pub fn resolve_conflict(
                     encrypted: c.remote_encrypted,
                     device: c.remote_device.clone(),
                     updated_ms: c.remote_updated_ms,
+                    schema: SYNC_META_SCHEMA,
+                    legacy_content_hash: None,
                 })
             });
             let Some(meta) = target else {
@@ -703,6 +753,8 @@ pub fn resolve_conflict(
                     encrypted: c.remote_encrypted,
                     device: c.remote_device.clone(),
                     updated_ms: c.remote_updated_ms,
+                    schema: SYNC_META_SCHEMA,
+                    legacy_content_hash: None,
                 })
             });
             let Some(meta) = target else {
@@ -715,22 +767,25 @@ pub fn resolve_conflict(
                 .get_revision(&meta.file)?
                 .ok_or_else(|| i18n::tr(Key::WebdavUnknownBackup).to_string())?;
             let remote_file = backup::parse_with_passphrase(&raw, ctx.passphrase.as_deref())?;
+            let local_shared = backup::sync_shared_projection(&ctx.local_file);
+            let remote_shared = backup::sync_shared_projection(&remote_file);
             let mut merged = backup::merge_conflict_backups(
-                &ctx.local_file,
-                &remote_file,
+                &local_shared,
+                &remote_shared,
                 &categories,
                 profile_conflict,
             );
             merged.created_ms = ctx.now_ms;
 
             let post_apply_local_hash = apply_remote(merged.clone())?;
-            let merged_hash = backup::canonical_content_hash(&merged);
+            let upload_shared = backup::sync_shared_projection(&merged);
+            let merged_hash = backup::canonical_content_hash(&upload_shared);
             let next_rev = meta
                 .rev
                 .max(cursor.last_synced_rev)
                 .max(cursor.conflict.as_ref().map(|c| c.remote_rev).unwrap_or(0))
                 .saturating_add(1);
-            let body = backup::to_text_with_passphrase(&merged, secret)?;
+            let body = backup::to_text_with_passphrase(&upload_shared, secret)?;
             let file_name = sync_file_name(next_rev, &merged.device, ctx.now_ms, ctx.encrypted);
             transport.put_revision(&file_name, &body)?;
             let new_meta = RemoteSyncMeta {
@@ -740,6 +795,8 @@ pub fn resolve_conflict(
                 encrypted: ctx.encrypted,
                 device: merged.device.clone(),
                 updated_ms: ctx.now_ms,
+                schema: SYNC_META_SCHEMA,
+                legacy_content_hash: None,
             };
             transport.put_meta(&new_meta)?;
             let rotated = rotate_old_revisions(transport, &file_name, ctx.max_remote);
@@ -753,6 +810,7 @@ pub fn resolve_conflict(
             cursor.last_error = None;
             cursor.consecutive_failures = 0;
             cursor.next_retry_after_ms = None;
+            cursor.schema = SYNC_META_SCHEMA;
             let _ = write_cursor(ctx.cursor_path, cursor);
 
             Ok(SyncOutcome::Uploaded {
@@ -1050,7 +1108,7 @@ mod tests {
         };
         let pulled = run_sync_cycle(&transport, &mut cursor_b, &ctx_b, &mut |file| {
             applied_theme = Some(file.shell.theme.clone());
-            Ok(backup::canonical_content_hash(&file))
+            Ok(backup::sync_content_hash(&file))
         })
         .unwrap();
         assert!(matches!(pulled, SyncOutcome::Pulled { rev: 5, .. }));
@@ -1142,7 +1200,7 @@ mod tests {
             &ctx_b_conflict,
             &mut |file| {
                 pulled_theme = file.shell.theme.clone();
-                Ok(backup::canonical_content_hash(&file))
+                Ok(backup::sync_content_hash(&file))
             },
         )
         .unwrap();
@@ -1201,7 +1259,7 @@ mod tests {
 
         ctx.local_file = make_backup("local", "dark", true);
         ctx.local_file.created_ms += 5000;
-        let source_hash = backup::canonical_content_hash(&ctx.local_file);
+        let source_hash = backup::sync_content_hash(&ctx.local_file);
         let mut old_install = read_cursor(&path);
         ctx.manual = true;
         assert_eq!(
@@ -1210,9 +1268,13 @@ mod tests {
         );
         assert!(old_install.conflict.is_none());
 
-        // Full cross-platform restore keeps the local tray preference.
+        // Full cross-platform restore keeps the local tray preference without
+        // altering the shared auto-sync hash; even if post-restore shared state
+        // differs slightly, passing source_hash still rebases the cursor cleanly.
         ctx.local_file.shell.close_to_tray = !ctx.local_file.shell.close_to_tray;
-        let post_hash = backup::canonical_content_hash(&ctx.local_file);
+        assert_eq!(backup::sync_content_hash(&ctx.local_file), source_hash);
+        ctx.local_file.shell.palette = "ocean".into();
+        let post_hash = backup::sync_content_hash(&ctx.local_file);
         assert_ne!(post_hash, source_hash);
         record_failure(&mut cursor, &path, ctx.now_ms, "offline");
         for manual in [true, false] {
@@ -1266,7 +1328,7 @@ mod tests {
         run_sync_cycle(&transport, &mut sender, &remote, &mut |_| unreachable!()).unwrap();
         let files = transport.files.lock().unwrap().clone();
         ctx.local_file = old;
-        let stale = backup::canonical_content_hash(&ctx.local_file);
+        let stale = backup::sync_content_hash(&ctx.local_file);
         reconcile_restore(&transport, &mut cursor, &ctx, Some(&stale)).unwrap();
         let conflict = cursor.conflict.as_ref().unwrap();
         assert_eq!(conflict.remote_rev, 2);
@@ -1531,7 +1593,7 @@ mod tests {
             &ctx_b2,
             &mut |merged| {
                 applied_file = Some(merged.clone());
-                Ok(backup::canonical_content_hash(&merged))
+                Ok(backup::sync_content_hash(&merged))
             },
         )
         .unwrap();
@@ -1615,5 +1677,239 @@ mod tests {
         assert!(err.is_err());
         assert!(!touched_local, "wrong passphrase must not mutate local state");
         assert!(cursor_enc_b.conflict.is_some(), "conflict must stay active after failed merge");
+    }
+
+    #[test]
+    fn issue_16_device_local_changes_never_overwrite_other_devices_or_cause_conflicts() {
+        let dir = tempfile::tempdir().unwrap();
+        let cursor_a_path = dir.path().join("a.json");
+        let cursor_b_path = dir.path().join("b.json");
+        let transport = MockTransport::new();
+
+        // Start with two subscriptions and one override on both devices.
+        let mut base = make_backup("dev-a", "light", true);
+        let mut sub_b = base.profiles.profiles[0].clone();
+        sub_b.id = "p2".into();
+        sub_b.name = "Sub B".into();
+        sub_b.source = "https://example.com/sub-b".into();
+        base.profiles.profiles.push(sub_b);
+        base.profiles.override_library.items.push(
+            crate::override_library::OverrideItem {
+                id: "ov1".into(),
+                name: "Shared DNS".into(),
+                content: "dns:\n  enable: true\n".into(),
+                enabled: false,
+                global: false,
+                ..Default::default()
+            },
+        );
+
+        let mut cursor_a = SyncCursor::default();
+        let ctx_a1 = SyncContext {
+            local_file: base.clone(),
+            local_is_empty: false,
+            encrypted: false,
+            passphrase: None,
+            max_remote: 10,
+            now_ms: 1_700_000_001_000,
+            manual: false,
+            cursor_path: &cursor_a_path,
+        };
+        assert!(matches!(
+            run_sync_cycle(&transport, &mut cursor_a, &ctx_a1, &mut |_| unreachable!()).unwrap(),
+            SyncOutcome::Uploaded { rev: 1, .. }
+        ));
+
+        let mut local_b = base.clone();
+        local_b.device = "dev-b".into();
+        local_b.profiles.active_id = Some("p2".into());
+        local_b.profiles.profiles[1]
+            .selected
+            .insert("Proxy".into(), "JP-01".into());
+        let mut cursor_b = SyncCursor::default();
+        let ctx_b1 = SyncContext {
+            local_file: local_b.clone(),
+            local_is_empty: false,
+            encrypted: false,
+            passphrase: None,
+            max_remote: 10,
+            now_ms: 1_700_000_002_000,
+            manual: false,
+            cursor_path: &cursor_b_path,
+        };
+        assert_eq!(
+            run_sync_cycle(&transport, &mut cursor_b, &ctx_b1, &mut |_| unreachable!()).unwrap(),
+            SyncOutcome::UpToDate
+        );
+
+        // Scenario 1 & 2: Device A switches active subscription, turns on global
+        // override, changes node selection & TUN -> must NOT upload a new revision.
+        let mut local_a = base.clone();
+        local_a.profiles.active_id = Some("p2".into());
+        local_a.profiles.tun_wanted = true;
+        local_a.profiles.profiles[1]
+            .selected
+            .insert("Proxy".into(), "US-01".into());
+        local_a.profiles.override_library.items[0].enabled = true;
+        local_a.profiles.override_library.items[0].global = true;
+        let ctx_a2 = SyncContext {
+            local_file: local_a.clone(),
+            local_is_empty: false,
+            encrypted: false,
+            passphrase: None,
+            max_remote: 10,
+            now_ms: 1_700_000_003_000,
+            manual: false,
+            cursor_path: &cursor_a_path,
+        };
+        assert_eq!(
+            run_sync_cycle(&transport, &mut cursor_a, &ctx_a2, &mut |_| unreachable!()).unwrap(),
+            SyncOutcome::UpToDate
+        );
+        assert_eq!(cursor_a.last_synced_rev, 1);
+
+        // Scenario 3: Device A edits shared override content (uploads rev 2) while
+        // Device B switches its local node selection -> ZERO conflict, Device B
+        // pulls rev 2 cleanly and keeps its active subscription, node & override off.
+        local_a.profiles.override_library.items[0].content =
+            "dns:\n  enable: true\n  enhanced-mode: fake-ip\n".into();
+        let ctx_a3 = SyncContext {
+            local_file: local_a,
+            local_is_empty: false,
+            encrypted: false,
+            passphrase: None,
+            max_remote: 10,
+            now_ms: 1_700_000_010_000,
+            manual: false,
+            cursor_path: &cursor_a_path,
+        };
+        assert!(matches!(
+            run_sync_cycle(&transport, &mut cursor_a, &ctx_a3, &mut |_| unreachable!()).unwrap(),
+            SyncOutcome::Uploaded { rev: 2, .. }
+        ));
+
+        local_b.profiles.profiles[1]
+            .selected
+            .insert("Proxy".into(), "SG-02".into());
+        let ctx_b2 = SyncContext {
+            local_file: local_b.clone(),
+            local_is_empty: false,
+            encrypted: false,
+            passphrase: None,
+            max_remote: 10,
+            now_ms: 1_700_000_020_000,
+            manual: false,
+            cursor_path: &cursor_b_path,
+        };
+        let mut merged_b: Option<BackupFile> = None;
+        let pull = run_sync_cycle(&transport, &mut cursor_b, &ctx_b2, &mut |remote| {
+            let res = backup::merge_remote_sync(
+                &remote,
+                &local_b.profiles,
+                &ShellState::default(),
+                "windows",
+            );
+            let hash = backup::sync_content_hash(&res.merged);
+            merged_b = Some(res.merged);
+            Ok(hash)
+        })
+        .unwrap();
+        assert!(matches!(pull, SyncOutcome::Pulled { rev: 2, .. }));
+        assert!(cursor_b.conflict.is_none());
+        let merged_b = merged_b.unwrap();
+        assert_eq!(merged_b.profiles.active_id.as_deref(), Some("p2"));
+        assert_eq!(
+            merged_b.profiles.profiles[1].selected.get("Proxy").map(String::as_str),
+            Some("SG-02")
+        );
+        assert!(!merged_b.profiles.override_library.items[0].enabled);
+        assert!(!merged_b.profiles.override_library.items[0].global);
+        assert!(merged_b.profiles.override_library.items[0]
+            .content
+            .contains("fake-ip"));
+    }
+
+    #[test]
+    fn legacy_schema_remote_meta_upgrades_cleanly_without_false_conflict() {
+        let dir = tempfile::tempdir().unwrap();
+        let transport = MockTransport::new();
+
+        // Simulate a legacy (pre-Issue #16) remote revision with schema = 0
+        // and canonical_content_hash over the full BackupFile.
+        let mut legacy_remote = make_backup("old-dev", "light", true);
+        legacy_remote.profiles.active_id = Some("p1".into());
+        legacy_remote.profiles.settings.mixed_port = Some(17890);
+        let legacy_hash = backup::canonical_content_hash(&legacy_remote);
+        let file_name = sync_file_name(3, "old-dev", 1_700_000_000_000, false);
+        transport
+            .put_revision(&file_name, &backup::to_text(&legacy_remote).unwrap())
+            .unwrap();
+        transport
+            .put_meta(&RemoteSyncMeta {
+                rev: 3,
+                file: file_name.clone(),
+                content_hash: legacy_hash.clone(),
+                encrypted: false,
+                device: "old-dev".into(),
+                updated_ms: 1_700_000_000_000,
+                schema: 0,
+                legacy_content_hash: None,
+            })
+            .unwrap();
+
+        // Upgraded client has same shared content, different local mixed_port,
+        // and a legacy cursor pointing at rev 3.
+        let mut local = make_backup("new-dev", "light", true);
+        local.profiles.settings.mixed_port = Some(7890);
+        let mut cursor = SyncCursor {
+            last_synced_rev: 3,
+            last_synced_file: Some(file_name.clone()),
+            last_synced_local_hash: Some(legacy_hash.clone()),
+            last_synced_remote_hash: Some(legacy_hash),
+            last_synced_ms: Some(1_700_000_000_000),
+            schema: 0,
+            ..SyncCursor::default()
+        };
+        let cursor_file = dir.path().join("upgraded.json");
+        let ctx_same = SyncContext {
+            local_file: local.clone(),
+            local_is_empty: false,
+            encrypted: false,
+            passphrase: None,
+            max_remote: 10,
+            now_ms: 1_700_000_010_000,
+            manual: false,
+            cursor_path: &cursor_file,
+        };
+        assert_eq!(
+            run_sync_cycle(&transport, &mut cursor, &ctx_same, &mut |_| unreachable!()).unwrap(),
+            SyncOutcome::UpToDate
+        );
+        assert_eq!(cursor.schema, SYNC_META_SCHEMA);
+
+        // Now test upgraded client making a local shared edit against legacy remote rev 3.
+        let mut cursor2 = SyncCursor {
+            last_synced_rev: 3,
+            last_synced_file: Some(file_name),
+            last_synced_local_hash: Some(backup::canonical_content_hash(&legacy_remote)),
+            last_synced_remote_hash: Some(backup::canonical_content_hash(&legacy_remote)),
+            last_synced_ms: Some(1_700_000_000_000),
+            schema: 0,
+            ..SyncCursor::default()
+        };
+        local.shell.theme = "dark".into();
+        let ctx_edit = SyncContext {
+            local_file: local,
+            local_is_empty: false,
+            encrypted: false,
+            passphrase: None,
+            max_remote: 10,
+            now_ms: 1_700_000_020_000,
+            manual: false,
+            cursor_path: &dir.path().join("upgraded2.json"),
+        };
+        let uploaded = run_sync_cycle(&transport, &mut cursor2, &ctx_edit, &mut |_| unreachable!()).unwrap();
+        assert!(matches!(uploaded, SyncOutcome::Uploaded { rev: 4, .. }));
+        assert_eq!(transport.get_meta().unwrap().unwrap().schema, SYNC_META_SCHEMA);
     }
 }

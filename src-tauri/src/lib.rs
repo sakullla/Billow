@@ -5832,7 +5832,7 @@ fn restore_remote_backup(
     let result = (|| {
         let reconcile = webdav_auto_sync_is_enabled(&app) || lock_mutex(&store.cursor).conflict.is_some();
         let source_hash = (reconcile && categories.is_none())
-            .then(|| backup::canonical_content_hash(&incoming));
+            .then(|| backup::sync_content_hash(&incoming));
         let restored = apply_manual_backup(app.clone(), incoming, categories, profile_conflict)?;
         if reconcile && account == webdav_account(&app) {
             let mut cursor = lock_mutex(&store.cursor).clone();
@@ -10192,7 +10192,7 @@ pub(crate) fn sync_status_snapshot(app: &AppHandle) -> sync::SyncStatus {
     };
     let local_hash = current_backup(app)
         .ok()
-        .map(|file| backup::canonical_content_hash(&file));
+        .map(|file| backup::sync_content_hash(&file));
     let Some(sync_store) = app.try_state::<SyncStore>() else {
         return sync::build_status(
             &shell,
@@ -10216,27 +10216,31 @@ pub(crate) fn sync_status_snapshot(app: &AppHandle) -> sync::SyncStatus {
 #[allow(dead_code)]
 fn apply_remote_sync_backup(
     app: &AppHandle,
-    mut file: backup::BackupFile,
+    file: backup::BackupFile,
 ) -> Result<String, String> {
     let sync_store = app.try_state::<SyncStore>();
     let _suppress = sync_store.as_deref().map(|s| {
         lock_mutex(&s.debouncer).set_suppressed(true);
         SyncSuppressGuard { store: s }
     });
-
-    let shell_before = {
-        let store = app.state::<Store>();
-        lock(&store.state).clone()
-    };
-    let profiles_before = with_profile(app, |session| session.book.backup_state());
-    backup::merge_platform(&mut file, &backup_platform(), &profiles_before, &shell_before);
-
+    let shell_before = lock(&app.state::<Store>().state).clone();
+    let local_before = current_backup(app)?;
+    let profiles_before = local_before.profiles.clone();
+    let mut merge = backup::merge_remote_sync(&file, &profiles_before, &shell_before, &backup_platform());
+    merge.merged.cli_shims = local_before.cli_shims;
+    merge.merged.exit_guard = local_before.exit_guard;
+    merge.merged.mcp_preferences = local_before.mcp_preferences;
     let (restored, _) =
-        apply_backup_file_internal(app, file, "remote-sync", &shell_before, &profiles_before)?;
+        apply_backup_file_internal(app, merge.merged, "remote-sync", &shell_before, &profiles_before)?;
+    if let Some(name) = merge.preserved_active_profile {
+        with_profile(app, |session| {
+            session.book.record_info_log(&format!(
+                "WebDAV 自动同步保留了当前正在使用的订阅「{name}」，避免中断本机代理流量"
+            ));
+        });
+    }
     let _ = app.emit("profile-changed", &restored);
-
-    let post_backup = current_backup(app)?;
-    Ok(backup::canonical_content_hash(&post_backup))
+    Ok(backup::sync_content_hash(&current_backup(app)?))
 }
 
 fn webdav_sync_context<'a>(

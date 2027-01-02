@@ -2723,7 +2723,7 @@ impl ServerState {
                 let st = self.shell.lock().unwrap_or_else(|p| p.into_inner()).clone();
                 let cursor = sync::read_cursor(&sync::cursor_path(&self.data_dir));
                 let local = self.current_backup_file();
-                let hash = backup::canonical_content_hash(&local);
+                let hash = backup::sync_content_hash(&local);
                 let secrets = self.secret_store();
                 to_json(sync::build_status(&st, &cursor, false, Some(&hash), &secrets))
             }
@@ -2787,25 +2787,33 @@ impl ServerState {
                         .unwrap_or_else(|p| p.into_inner())
                         .book
                         .backup_state();
-                    let mut merged = incoming;
-                    backup::merge_platform(&mut merged, "linux", &profiles_before, &shell_before);
-                    let shell_after = merged.shell.apply(&shell_before);
-                    let mcp_prefs_after = merged.mcp_preferences.clone();
+                    let merge = backup::merge_remote_sync(
+                        &incoming,
+                        &profiles_before,
+                        &shell_before,
+                        "linux",
+                    );
+                    let shell_after = merge.merged.shell.apply(&shell_before);
                     let client = HttpSubscriptionClient::new();
                     let snap = {
                         let mut s = self.session.lock().unwrap_or_else(|p| p.into_inner());
                         let _ = s.book.capture_auto_sync_snapshot();
                         let Session { book, runtime, .. } = &mut *s;
-                        book.restore_backup(merged.profiles, &client, runtime)?
+                        let snap = book.restore_backup(merge.merged.profiles, &client, runtime)?;
+                        if let Some(name) = merge.preserved_active_profile {
+                            book.record_info_log(&format!(
+                                "WebDAV 自动同步保留了当前正在使用的订阅「{name}」，避免中断本机代理流量"
+                            ));
+                        }
+                        snap
                     };
                     self.apply_restored_shell(shell_after);
-                    self.apply_restored_mcp_preferences(mcp_prefs_after.as_ref())?;
                     self.emit_snapshot(&snap);
-                    Ok(backup::canonical_content_hash(&self.current_backup_file()))
+                    Ok(backup::sync_content_hash(&self.current_backup_file()))
                 };
                 let _ = sync::run_sync_cycle(&transport as &dyn SyncTransport, &mut cursor, &ctx, &mut apply_remote)?;
                 let _ = sync::write_cursor(&cursor_file, &cursor);
-                let local_hash = backup::canonical_content_hash(&self.current_backup_file());
+                let local_hash = backup::sync_content_hash(&self.current_backup_file());
                 let status = sync::build_status(&st, &cursor, false, Some(&local_hash), &secrets);
                 if let Ok(v) = serde_json::to_value(&status) {
                     self.emit("sync-state-changed", v);
@@ -2845,21 +2853,29 @@ impl ServerState {
                         .unwrap_or_else(|p| p.into_inner())
                         .book
                         .backup_state();
-                    let mut merged = incoming;
-                    backup::merge_platform(&mut merged, "linux", &profiles_before, &shell_before);
-                    let shell_after = merged.shell.apply(&shell_before);
-                    let mcp_prefs_after = merged.mcp_preferences.clone();
+                    let merge = backup::merge_remote_sync(
+                        &incoming,
+                        &profiles_before,
+                        &shell_before,
+                        "linux",
+                    );
+                    let shell_after = merge.merged.shell.apply(&shell_before);
                     let client = HttpSubscriptionClient::new();
                     let snap = {
                         let mut s = self.session.lock().unwrap_or_else(|p| p.into_inner());
                         let _ = s.book.capture_auto_sync_snapshot();
                         let Session { book, runtime, .. } = &mut *s;
-                        book.restore_backup(merged.profiles, &client, runtime)?
+                        let snap = book.restore_backup(merge.merged.profiles, &client, runtime)?;
+                        if let Some(name) = merge.preserved_active_profile {
+                            book.record_info_log(&format!(
+                                "WebDAV 自动同步保留了当前正在使用的订阅「{name}」，避免中断本机代理流量"
+                            ));
+                        }
+                        snap
                     };
                     self.apply_restored_shell(shell_after);
-                    self.apply_restored_mcp_preferences(mcp_prefs_after.as_ref())?;
                     self.emit_snapshot(&snap);
-                    Ok(backup::canonical_content_hash(&self.current_backup_file()))
+                    Ok(backup::sync_content_hash(&self.current_backup_file()))
                 };
                 let _ = sync::resolve_conflict(
                     resolution,
@@ -2869,7 +2885,7 @@ impl ServerState {
                     &mut apply_remote,
                 )?;
                 let _ = sync::write_cursor(&cursor_file, &cursor);
-                let local_hash = backup::canonical_content_hash(&self.current_backup_file());
+                let local_hash = backup::sync_content_hash(&self.current_backup_file());
                 let status = sync::build_status(&st, &cursor, false, Some(&local_hash), &secrets);
                 if let Ok(v) = serde_json::to_value(&status) {
                     self.emit("sync-state-changed", v);

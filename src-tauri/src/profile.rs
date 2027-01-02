@@ -8678,6 +8678,22 @@ impl ProfileBook {
         let takeover_before = self.takeover;
         let endpoint_before = self.our_endpoint.clone();
         let release_before = self.pending_release.clone();
+        let effective_before = if was_connected {
+            previous_active.as_deref().and_then(|id| {
+                let mut warnings = Vec::new();
+                self.kernel_yaml_for_id(
+                    self.engine,
+                    self.tun_wanted,
+                    None,
+                    id,
+                    false,
+                    &mut warnings,
+                )
+                .ok()
+            })
+        } else {
+            None
+        };
         self.apply_backup_state(next);
         if let Err(error) = self.persist_checked() {
             self.rollback_backup(point, was_connected, &previous_active, source, kernel);
@@ -8687,11 +8703,50 @@ impl ProfileBook {
         if was_connected
             && let Some(id) = self.active_id.clone()
         {
-            let snapshot = self.activate(&id, source, kernel, false);
-            if let Some(reason) = activation_failure(&snapshot, &id) {
-                self.rollback_backup(point, was_connected, &previous_active, source, kernel);
-                self.restore_session(takeover_before, endpoint_before, release_before, was_connected);
-                return Err(reason);
+            let active_selections_unchanged = if id == custom_nodes::CUSTOM_PROFILE_ID {
+                true
+            } else {
+                match (
+                    point.profiles.iter().find(|p| p.id == id),
+                    self.profiles.iter().find(|p| p.id == id),
+                ) {
+                    (Some(before), Some(after)) => {
+                        before.selected == after.selected && before.fixed == after.fixed
+                    }
+                    _ => false,
+                }
+            };
+            let same_runtime_config = self.active_id == previous_active
+                && self.chosen_mode == point.chosen_mode
+                && self.settings == point.settings
+                && self.tun_wanted == point.tun_wanted
+                && self.excluded == point.excluded
+                && self.included == point.included
+                && self.app_mode == point.app_mode
+                && self.custom_selected == point.custom_selected
+                && self.custom_fixed == point.custom_fixed
+                && active_selections_unchanged
+                && effective_before.is_some()
+                && {
+                    let mut warnings = Vec::new();
+                    self.kernel_yaml_for_id(
+                        self.engine,
+                        self.tun_wanted,
+                        None,
+                        &id,
+                        false,
+                        &mut warnings,
+                    )
+                    .ok()
+                        == effective_before
+                };
+            if !same_runtime_config {
+                let snapshot = self.activate(&id, source, kernel, false);
+                if let Some(reason) = activation_failure(&snapshot, &id) {
+                    self.rollback_backup(point, was_connected, &previous_active, source, kernel);
+                    self.restore_session(takeover_before, endpoint_before, release_before, was_connected);
+                    return Err(reason);
+                }
             }
         }
         Ok(self.publish(kernel))
@@ -19984,6 +20039,52 @@ proxy-groups:
         assert_eq!(result.active_id.as_deref(), Some("p2"));
         assert!(result.connected);
         assert!(live_kernel.last.contains("mixed-port: 7891"), "{}", live_kernel.last);
+    }
+
+    #[test]
+    fn restore_backup_skips_kernel_reload_when_active_runtime_config_is_unchanged() {
+        let dir = temp_dir("backup-skip-unchanged-reload");
+        let mut book = ProfileBook::open(&dir.0);
+        book.set_platform(ClientPlatform::Desktop);
+        book.add_local("a.yaml", &config(7890));
+        book.add_local("b.yaml", &config(7891));
+        let mut kernel = ModeKernel {
+            alive: false,
+            fail_mode: false,
+            last: String::new(),
+            up: 0,
+            down: 0,
+        };
+        let mut proxy = MemoryProxy::default();
+        let mut tun = MemoryTun::default();
+        let mut vpn = MemoryVpn::default();
+        book.enable("p1", &RejectSource, &mut kernel);
+        assert!(book.connect(&mut kernel, &mut proxy, &mut tun, &mut vpn).connected);
+        kernel.last = "UNCHANGED_SENTINEL".to_string();
+
+        // Updating only the inactive profile (p2) must not reload the running kernel.
+        let mut updated = book.backup_state();
+        updated.profiles[1].content = config(7899);
+        let snap = book.restore_backup(updated, &RejectSource, &mut kernel).unwrap();
+        assert!(snap.connected);
+        assert_eq!(snap.active_id.as_deref(), Some("p1"));
+        assert_eq!(
+            kernel.last, "UNCHANGED_SENTINEL",
+            "unrelated sync pull must not reload the active kernel"
+        );
+
+        // Updating the active profile (p1) DOES reload the running kernel.
+        let mut active_changed = book.backup_state();
+        active_changed.profiles[0].content = config(7895);
+        let snap2 = book
+            .restore_backup(active_changed, &RejectSource, &mut kernel)
+            .unwrap();
+        assert!(snap2.connected);
+        assert!(
+            kernel.last.contains("mixed-port: 7895"),
+            "active profile change must reload the running kernel: {}",
+            kernel.last
+        );
     }
 
     #[test]

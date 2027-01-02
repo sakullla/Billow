@@ -713,6 +713,408 @@ pub fn canonical_content_hash(file: &BackupFile) -> String {
     hex
 }
 
+/// Result of merging a remote WebDAV auto-sync revision onto this device's
+/// local state while keeping device-local runtime/routing choices intact.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SyncMergeResult {
+    pub merged: BackupFile,
+    /// Set when the remote revision removed the subscription currently active
+    /// on this device, so auto-sync kept that profile locally to avoid dropping
+    /// live traffic.
+    pub preserved_active_profile: Option<String>,
+}
+
+/// Projects a [`BackupFile`] down to the **shared content** carried by WebDAV
+/// automatic bidirectional sync (Issue #16).
+///
+/// Device-local state — currently active subscription, routing mode, per-group
+/// node selections/pinned nodes, per-profile override bindings, override
+/// enable/global/script-confirmation toggles, rule/provider/node enable toggles,
+/// kernel/TUN/proxy/DNS/kill-switch/app-routing settings, desktop tray/hotkey/
+/// Wi-Fi/LAN-guard preferences, and CLI/ExitGuard/MCP extensions — is reset to
+/// canonical defaults so switching subscriptions, nodes, or toggles on one
+/// device never triggers sync uploads or overwrites another device.
+///
+/// Manual full backup export/restore (`to_text`, `upload`, `download`) keeps
+/// using the complete [`BackupFile`] unchanged for full device migration.
+pub fn sync_shared_projection(file: &BackupFile) -> BackupFile {
+    let mut out = file.clone();
+
+    out.profiles.next_id = 0;
+    out.profiles.active_id = None;
+    out.profiles.settings = crate::profile::KernelSettings::default();
+    out.profiles.tun_wanted = false;
+    out.profiles.excluded_packages.clear();
+    out.profiles.included_packages.clear();
+    out.profiles.app_mode = "all".to_string();
+    out.profiles.chosen_mode = None;
+    out.profiles.custom_selected.clear();
+    out.profiles.custom_fixed.clear();
+
+    for entry in &mut out.profiles.profiles {
+        entry.selected.clear();
+        entry.fixed.clear();
+        entry.override_ids.clear();
+        entry.timeout_streaks.clear();
+        entry.updated_ms = None;
+    }
+
+    out.profiles.override_library.next_id = 0;
+    for item in &mut out.profiles.override_library.items {
+        item.enabled = false;
+        item.global = false;
+        item.confirmed_script_sha256 = None;
+        item.updated_ms = None;
+        item.last_success_ms = None;
+        item.failure = None;
+    }
+
+    out.profiles.visual_rules.next_id = 0;
+    for rule in &mut out.profiles.visual_rules.rules {
+        rule.enabled = false;
+    }
+
+    out.profiles.visual_providers.next_rule_id = 0;
+    out.profiles.visual_providers.next_proxy_id = 0;
+    for provider in &mut out.profiles.visual_providers.rule_providers {
+        provider.enabled = false;
+    }
+    for provider in &mut out.profiles.visual_providers.proxy_providers {
+        provider.enabled = false;
+    }
+
+    out.profiles.custom_nodes.overlay_enabled = false;
+    out.profiles.custom_nodes.rules_enabled = false;
+    out.profiles.custom_nodes.next_node_id = 0;
+    out.profiles.custom_nodes.next_rule_id = 0;
+    for node in &mut out.profiles.custom_nodes.nodes {
+        node.enabled = false;
+    }
+    for rule in &mut out.profiles.custom_nodes.rules {
+        rule.enabled = false;
+    }
+
+    // Keep shared UX preferences in `shell`, reset device-local shell fields.
+    out.shell.close_to_tray = true;
+    out.shell.silent_start = false;
+    out.shell.release_ui_on_close = false;
+    out.shell.show_tray_speed = false;
+    out.shell.floating_window = false;
+    out.shell.hotkeys.clear();
+    out.shell.wifi_scene = crate::shell::WifiSceneSettings::default();
+    out.shell.lan_guard = crate::shell::LanGuardSettings::default();
+
+    // Machine-local extensions do not travel through auto-sync.
+    out.cli_shims = None;
+    out.exit_guard = None;
+    out.mcp_preferences = None;
+
+    out
+}
+
+/// Deterministic SHA-256 hash of the auto-sync shared content projection.
+pub fn sync_content_hash(file: &BackupFile) -> String {
+    canonical_content_hash(&sync_shared_projection(file))
+}
+
+/// Diffs two backups across the auto-sync shared content projection so
+/// device-local state never appears as a conflict.
+pub fn diff_sync_backups(local: &BackupFile, incoming: &BackupFile) -> BackupDiffSummary {
+    diff_backups(&sync_shared_projection(local), &sync_shared_projection(incoming))
+}
+
+/// Merges a pulled WebDAV auto-sync revision onto this device's local state.
+///
+/// Shared definitions (profiles/subscriptions, override library items, visual
+/// rules/providers, custom nodes/landing rules, and shared UI preferences) come
+/// from `remote`, while every device-local state field (active profile, routing
+/// mode, per-profile node selections/pinned nodes/override bindings, override
+/// enable/global/script-confirmation state, local rule/provider/node enable
+/// toggles, kernel/TUN/proxy/DNS/kill-switch/app-routing settings, and desktop
+/// tray/hotkey/Wi-Fi/LAN-guard preferences) is preserved on this device —
+/// regardless of whether the remote snapshot came from the same or another OS.
+pub fn merge_remote_sync(
+    remote: &BackupFile,
+    local_profiles: &ProfileBackup,
+    local_shell: &ShellState,
+    current_platform: &str,
+) -> SyncMergeResult {
+    let mut merged = remote.clone();
+    merged.platform = current_platform.to_string();
+
+    // 1) Override library: sync definitions, preserve local enabled/global and
+    //    script confirmation only when the script body is unchanged. Newly
+    //    synced overrides always arrive disabled and non-global.
+    let local_overrides: HashMap<&str, &crate::override_library::OverrideItem> = local_profiles
+        .override_library
+        .items
+        .iter()
+        .map(|item| (item.id.as_str(), item))
+        .collect();
+    for item in &mut merged.profiles.override_library.items {
+        if let Some(local_item) = local_overrides.get(item.id.as_str()) {
+            let remote_sha = item.content_sha256();
+            item.enabled = local_item.enabled;
+            item.global = local_item.global;
+            item.confirmed_script_sha256 = local_item
+                .confirmed_script_sha256
+                .clone()
+                .filter(|sha| sha == &remote_sha);
+            item.last_success_ms = local_item.last_success_ms;
+            item.failure = local_item.failure.clone();
+            if item.content == local_item.content {
+                item.updated_ms = local_item.updated_ms;
+            }
+        } else {
+            item.enabled = false;
+            item.global = false;
+            item.confirmed_script_sha256 = None;
+            item.last_success_ms = None;
+            item.failure = None;
+        }
+    }
+    merged.profiles.override_library.next_id = merged
+        .profiles
+        .override_library
+        .next_id
+        .max(local_profiles.override_library.next_id)
+        .max(1);
+    merged.profiles.override_library.normalize();
+
+    let valid_override_ids: HashSet<String> = merged
+        .profiles
+        .override_library
+        .items
+        .iter()
+        .map(|item| item.id.clone())
+        .collect();
+
+    // 2) Profiles: sync shared profile definitions, preserve per-device
+    //    selections, pinned nodes, override bindings, and timeout streaks.
+    let local_profile_map: HashMap<&str, &ProfileBackupEntry> = local_profiles
+        .profiles
+        .iter()
+        .map(|entry| (entry.id.as_str(), entry))
+        .collect();
+    for entry in &mut merged.profiles.profiles {
+        if let Some(local_entry) = local_profile_map.get(entry.id.as_str()) {
+            entry.selected = local_entry.selected.clone();
+            entry.fixed = local_entry.fixed.clone();
+            entry.override_ids = local_entry
+                .override_ids
+                .iter()
+                .filter(|id| valid_override_ids.contains(id.as_str()))
+                .cloned()
+                .collect();
+            entry.timeout_streaks = local_entry.timeout_streaks.clone();
+            if entry.content == local_entry.content {
+                entry.updated_ms = local_entry.updated_ms;
+            }
+        } else {
+            entry.selected.clear();
+            entry.fixed.clear();
+            entry.override_ids.clear();
+            entry.timeout_streaks.clear();
+        }
+    }
+
+    // 3) Visual rules & providers: sync definitions, preserve local enabled
+    //    flags for existing entries, default newly synced entries to enabled.
+    let local_rule_enabled: HashMap<&str, bool> = local_profiles
+        .visual_rules
+        .rules
+        .iter()
+        .map(|r| (r.id.as_str(), r.enabled))
+        .collect();
+    for rule in &mut merged.profiles.visual_rules.rules {
+        rule.enabled = local_rule_enabled.get(rule.id.as_str()).copied().unwrap_or(true);
+    }
+    merged.profiles.visual_rules.next_id = merged
+        .profiles
+        .visual_rules
+        .next_id
+        .max(local_profiles.visual_rules.next_id)
+        .max(1);
+    merged.profiles.visual_rules.normalize();
+
+    let local_rp_enabled: HashMap<&str, bool> = local_profiles
+        .visual_providers
+        .rule_providers
+        .iter()
+        .map(|p| (p.id.as_str(), p.enabled))
+        .collect();
+    for provider in &mut merged.profiles.visual_providers.rule_providers {
+        provider.enabled = local_rp_enabled
+            .get(provider.id.as_str())
+            .copied()
+            .unwrap_or(true);
+    }
+    let local_pp_enabled: HashMap<&str, bool> = local_profiles
+        .visual_providers
+        .proxy_providers
+        .iter()
+        .map(|p| (p.id.as_str(), p.enabled))
+        .collect();
+    for provider in &mut merged.profiles.visual_providers.proxy_providers {
+        provider.enabled = local_pp_enabled
+            .get(provider.id.as_str())
+            .copied()
+            .unwrap_or(true);
+    }
+    merged.profiles.visual_providers.next_rule_id = merged
+        .profiles
+        .visual_providers
+        .next_rule_id
+        .max(local_profiles.visual_providers.next_rule_id)
+        .max(1);
+    merged.profiles.visual_providers.next_proxy_id = merged
+        .profiles
+        .visual_providers
+        .next_proxy_id
+        .max(local_profiles.visual_providers.next_proxy_id)
+        .max(1);
+    merged.profiles.visual_providers.normalize();
+
+    // 4) Custom nodes: sync definitions, preserve local master switches and
+    //    per-item enabled flags.
+    let local_node_enabled: HashMap<&str, bool> = local_profiles
+        .custom_nodes
+        .nodes
+        .iter()
+        .map(|n| (n.id.as_str(), n.enabled))
+        .collect();
+    let local_landing_enabled: HashMap<&str, bool> = local_profiles
+        .custom_nodes
+        .rules
+        .iter()
+        .map(|r| (r.id.as_str(), r.enabled))
+        .collect();
+    merged.profiles.custom_nodes.overlay_enabled = local_profiles.custom_nodes.overlay_enabled;
+    merged.profiles.custom_nodes.rules_enabled = local_profiles.custom_nodes.rules_enabled;
+    for node in &mut merged.profiles.custom_nodes.nodes {
+        node.enabled = local_node_enabled
+            .get(node.id.as_str())
+            .copied()
+            .unwrap_or(true);
+    }
+    for rule in &mut merged.profiles.custom_nodes.rules {
+        rule.enabled = local_landing_enabled
+            .get(rule.id.as_str())
+            .copied()
+            .unwrap_or(true);
+    }
+    let max_cn = merged
+        .profiles
+        .custom_nodes
+        .nodes
+        .iter()
+        .filter_map(|n| n.id.strip_prefix("cn").and_then(|s| s.parse::<u64>().ok()))
+        .max()
+        .unwrap_or(0);
+    let max_lr = merged
+        .profiles
+        .custom_nodes
+        .rules
+        .iter()
+        .filter_map(|r| r.id.strip_prefix("lr").and_then(|s| s.parse::<u64>().ok()))
+        .max()
+        .unwrap_or(0);
+    merged.profiles.custom_nodes.next_node_id = merged
+        .profiles
+        .custom_nodes
+        .next_node_id
+        .max(local_profiles.custom_nodes.next_node_id)
+        .max(max_cn + 1)
+        .max(1);
+    merged.profiles.custom_nodes.next_rule_id = merged
+        .profiles
+        .custom_nodes
+        .next_rule_id
+        .max(local_profiles.custom_nodes.next_rule_id)
+        .max(max_lr + 1)
+        .max(1);
+
+    // 5) Preserve local active profile; if remote deleted the profile this
+    //    device is currently using, retain it locally so traffic never drops.
+    let mut preserved_active_profile = None;
+    merged.profiles.active_id = match local_profiles.active_id.as_deref() {
+        Some(active) if active == crate::custom_nodes::CUSTOM_PROFILE_ID => {
+            if !merged.profiles.custom_nodes.nodes.is_empty() {
+                Some(active.to_string())
+            } else {
+                merged.profiles.profiles.first().map(|p| p.id.clone())
+            }
+        }
+        Some(active) => {
+            if merged.profiles.profiles.iter().any(|p| p.id == active) {
+                Some(active.to_string())
+            } else if let Some(local_active) = local_profile_map.get(active) {
+                let mut kept = (*local_active).clone();
+                kept.override_ids
+                    .retain(|id| valid_override_ids.contains(id.as_str()));
+                preserved_active_profile = Some(kept.name.clone());
+                merged.profiles.profiles.push(kept);
+                Some(active.to_string())
+            } else {
+                None
+            }
+        }
+        None => remote
+            .profiles
+            .active_id
+            .as_ref()
+            .filter(|id| {
+                id.as_str() == crate::custom_nodes::CUSTOM_PROFILE_ID
+                    || merged.profiles.profiles.iter().any(|p| &p.id == *id)
+            })
+            .cloned(),
+    };
+
+    let max_profile_num = merged
+        .profiles
+        .profiles
+        .iter()
+        .filter_map(|p| p.id.strip_prefix('p').and_then(|s| s.parse::<u64>().ok()))
+        .max()
+        .unwrap_or(0);
+    merged.profiles.next_id = merged
+        .profiles
+        .next_id
+        .max(local_profiles.next_id)
+        .max(max_profile_num + 1)
+        .max(1);
+
+    // 6) Preserve ALL device-local runtime & routing settings on this device.
+    merged.profiles.settings = local_profiles.settings.clone();
+    merged.profiles.tun_wanted = local_profiles.tun_wanted;
+    merged.profiles.excluded_packages = local_profiles.excluded_packages.clone();
+    merged.profiles.included_packages = local_profiles.included_packages.clone();
+    merged.profiles.app_mode = local_profiles.app_mode.clone();
+    merged.profiles.chosen_mode = local_profiles.chosen_mode.clone();
+    merged.profiles.custom_selected = local_profiles.custom_selected.clone();
+    merged.profiles.custom_fixed = local_profiles.custom_fixed.clone();
+
+    // 7) Preserve device-local shell preferences while adopting shared ones.
+    merged.shell.close_to_tray = local_shell.close_to_tray;
+    merged.shell.silent_start = local_shell.silent_start;
+    merged.shell.release_ui_on_close = local_shell.release_ui_on_close;
+    merged.shell.show_tray_speed = local_shell.show_tray_speed;
+    merged.shell.floating_window = local_shell.floating_window;
+    merged.shell.hotkeys = local_shell.hotkeys.clone();
+    merged.shell.wifi_scene = local_shell.wifi_scene.clone();
+    merged.shell.lan_guard = local_shell.lan_guard.clone();
+
+    // Extensions are machine-local; callers keep their live local extensions.
+    merged.cli_shims = None;
+    merged.exit_guard = None;
+    merged.mcp_preferences = None;
+
+    SyncMergeResult {
+        merged,
+        preserved_active_profile,
+    }
+}
+
 fn civil_from_days(days: i64) -> (i64, u64, u64) {
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
@@ -4324,5 +4726,216 @@ mod tests {
         assert!(plain.contains("https://rules.example.com/list.yaml"));
         assert!(plain.contains("https://ov.example.com/rule.yaml"));
         assert!(plain.contains("https://sub.example.com/nodes"));
+    }
+
+    #[test]
+    fn sync_shared_projection_ignores_device_local_state_across_same_platform() {
+        let mut dev_a = sample_file();
+        dev_a.profiles.profiles.push(ProfileBackupEntry {
+            id: "p2".into(),
+            name: "Company".into(),
+            kind: ProfileKind::Subscription,
+            source: "https://corp.example.com/sub".into(),
+            user_agent: String::new(),
+            content: "mixed-port: 7891\nproxies: []\n".into(),
+            override_text: String::new(),
+            applied_override: String::new(),
+            override_ids: vec!["ov1".into()],
+            selected: BTreeMap::from([("Proxy".into(), "HK-01".into())]),
+            fixed: BTreeMap::from([("Proxy".into(), "HK-01".into())]),
+            interval_hours: 12,
+            age_key: String::new(),
+            updated_ms: Some(1_700_000_000_000),
+            auto_test: false,
+            auto_hide_timeouts: false,
+            hide_threshold: 3,
+            timeout_streaks: BTreeMap::from([("HK-01".into(), 2)]),
+            composite: None,
+        });
+        dev_a.profiles.override_library.items.push(
+            crate::override_library::OverrideItem {
+                id: "ov1".into(),
+                name: "DNS Patch".into(),
+                global: true,
+                enabled: true,
+                content: "dns:\n  enable: true\n".into(),
+                confirmed_script_sha256: Some("abc".into()),
+                ..Default::default()
+            },
+        );
+        dev_a.profiles.active_id = Some("p2".into());
+        dev_a.profiles.chosen_mode = Some("global".into());
+        dev_a.profiles.tun_wanted = true;
+        dev_a.profiles.settings.mixed_port = Some(17890);
+        dev_a.profiles.settings.system_proxy.guard = true;
+        dev_a.shell.close_to_tray = false;
+        dev_a.shell.floating_window = true;
+        dev_a.shell.hotkeys.insert("toggle".into(), "Ctrl+Alt+B".into());
+        dev_a.cli_shims = Some(serde_json::json!({"enabled": true}));
+        dev_a.exit_guard = Some(serde_json::json!({"enabled": true}));
+        dev_a.mcp_preferences = Some(serde_json::json!({"enabled": true}));
+
+        let mut dev_b = dev_a.clone();
+        // Device B is on the SAME platform but uses a different subscription,
+        // node selection, routing mode, override toggles, ports, TUN, tray, and extensions.
+        dev_b.profiles.active_id = Some("p1".into());
+        dev_b.profiles.chosen_mode = Some("rule".into());
+        dev_b.profiles.tun_wanted = false;
+        dev_b.profiles.settings.mixed_port = Some(7890);
+        dev_b.profiles.settings.system_proxy.guard = false;
+        dev_b.profiles.profiles[1].selected.insert("Proxy".into(), "JP-02".into());
+        dev_b.profiles.profiles[1].fixed.clear();
+        dev_b.profiles.profiles[1].override_ids.clear();
+        dev_b.profiles.profiles[1].timeout_streaks.clear();
+        dev_b.profiles.profiles[1].updated_ms = Some(1_700_000_999_999);
+        dev_b.profiles.override_library.items[0].global = false;
+        dev_b.profiles.override_library.items[0].enabled = false;
+        dev_b.profiles.override_library.items[0].confirmed_script_sha256 = None;
+        dev_b.shell.close_to_tray = true;
+        dev_b.shell.floating_window = false;
+        dev_b.shell.hotkeys.clear();
+        dev_b.cli_shims = None;
+        dev_b.exit_guard = None;
+        dev_b.mcp_preferences = None;
+
+        assert_eq!(
+            sync_content_hash(&dev_a),
+            sync_content_hash(&dev_b),
+            "device-local state differences must not change auto-sync content hash"
+        );
+        assert!(
+            !diff_sync_backups(&dev_a, &dev_b).has_changes,
+            "device-local state differences must not show up in auto-sync conflict diff"
+        );
+        // Full backup hash still distinguishes them for manual backup/restore.
+        assert_ne!(canonical_content_hash(&dev_a), canonical_content_hash(&dev_b));
+    }
+
+    #[test]
+    fn merge_remote_sync_preserves_device_state_and_protects_deleted_active_profile() {
+        let mut local_doc = sample_file();
+        local_doc.profiles.profiles.push(ProfileBackupEntry {
+            id: "p2".into(),
+            name: "Work".into(),
+            kind: ProfileKind::Subscription,
+            source: "https://work.example.com/sub".into(),
+            user_agent: String::new(),
+            content: "mixed-port: 7892\nproxies: []\n".into(),
+            override_text: String::new(),
+            applied_override: String::new(),
+            override_ids: vec!["ov1".into()],
+            selected: BTreeMap::from([("Proxy".into(), "SG-01".into())]),
+            fixed: BTreeMap::from([("Proxy".into(), "SG-01".into())]),
+            interval_hours: 12,
+            age_key: String::new(),
+            updated_ms: Some(12345),
+            auto_test: false,
+            auto_hide_timeouts: false,
+            hide_threshold: 3,
+            timeout_streaks: BTreeMap::new(),
+            composite: None,
+        });
+        let js_old = "function main(c) { return c; }";
+        let mut ov1 = crate::override_library::OverrideItem {
+            id: "ov1".into(),
+            name: "Corp Script".into(),
+            source_kind: crate::override_library::OverrideSourceKind::Remote,
+            global: false,
+            enabled: true,
+            content: js_old.into(),
+            ..Default::default()
+        };
+        ov1.confirmed_script_sha256 = Some(ov1.content_sha256());
+        local_doc.profiles.override_library.items.push(ov1);
+        local_doc.profiles.active_id = Some("p2".into());
+        local_doc.profiles.chosen_mode = Some("rule".into());
+        local_doc.profiles.tun_wanted = true;
+        local_doc.profiles.settings.mixed_port = Some(18888);
+        local_doc.profiles.profiles[0]
+            .selected
+            .insert("Auto".into(), "US-01".into());
+        let mut local_shell = ShellState::default();
+        local_shell.close_to_tray = false;
+        local_shell.floating_window = true;
+        local_shell.hotkeys.insert("connect".into(), "Alt+C".into());
+
+        // Remote updates p1 content, changes ov1 JS body, adds a brand-new ov2
+        // (even marked global+enabled in remote), deletes p2, and changes theme.
+        let mut remote = local_doc.clone();
+        remote.profiles.active_id = Some("p1".into());
+        remote.profiles.chosen_mode = Some("global".into());
+        remote.profiles.tun_wanted = false;
+        remote.profiles.settings.mixed_port = Some(7890);
+        remote.profiles.profiles.retain(|p| p.id == "p1");
+        remote.profiles.profiles[0].content = "mixed-port: 7899\nproxies: []\n".into();
+        remote.profiles.profiles[0].selected.clear();
+        remote.profiles.override_library.items[0].content =
+            "function main(c) { c.port = 1; return c; }".into();
+        remote.profiles.override_library.items[0].global = true;
+        remote.profiles.override_library.items.push(
+            crate::override_library::OverrideItem {
+                id: "ov2".into(),
+                name: "New Remote Override".into(),
+                global: true,
+                enabled: true,
+                content: "dns:\n  enable: true\n".into(),
+                ..Default::default()
+            },
+        );
+        remote.shell.theme = "dark".into();
+        remote.shell.close_to_tray = true;
+        remote.shell.floating_window = false;
+        remote.shell.hotkeys.clear();
+
+        let res = merge_remote_sync(&remote, &local_doc.profiles, &local_shell, "windows");
+        assert_eq!(res.preserved_active_profile.as_deref(), Some("Work"));
+        assert_eq!(res.merged.profiles.active_id.as_deref(), Some("p2"));
+        assert_eq!(res.merged.profiles.chosen_mode.as_deref(), Some("rule"));
+        assert!(res.merged.profiles.tun_wanted);
+        assert_eq!(res.merged.profiles.settings.mixed_port, Some(18888));
+
+        // p1 received updated shared content while keeping local node selection.
+        let p1 = res.merged.profiles.profiles.iter().find(|p| p.id == "p1").unwrap();
+        assert!(p1.content.contains("7899"));
+        assert_eq!(p1.selected.get("Auto").map(String::as_str), Some("US-01"));
+
+        // p2 was preserved locally with its selection & override binding.
+        let p2 = res.merged.profiles.profiles.iter().find(|p| p.id == "p2").unwrap();
+        assert_eq!(p2.selected.get("Proxy").map(String::as_str), Some("SG-01"));
+        assert_eq!(p2.override_ids, vec!["ov1".to_string()]);
+
+        // ov1 kept local enabled/global, but JS body changed so confirmation reset!
+        let ov1_merged = res
+            .merged
+            .profiles
+            .override_library
+            .items
+            .iter()
+            .find(|i| i.id == "ov1")
+            .unwrap();
+        assert!(ov1_merged.enabled);
+        assert!(!ov1_merged.global);
+        assert_eq!(ov1_merged.confirmed_script_sha256, None);
+
+        // Brand-new ov2 defaults to disabled & non-global.
+        let ov2_merged = res
+            .merged
+            .profiles
+            .override_library
+            .items
+            .iter()
+            .find(|i| i.id == "ov2")
+            .unwrap();
+        assert!(!ov2_merged.enabled);
+        assert!(!ov2_merged.global);
+
+        // Shared shell theme synced, device-local shell fields preserved.
+        assert_eq!(res.merged.shell.theme, "dark");
+        assert!(!res.merged.shell.close_to_tray);
+        assert!(res.merged.shell.floating_window);
+        assert_eq!(
+            res.merged.shell.hotkeys.get("connect").map(String::as_str),
+            Some("Alt+C")
+        );
     }
 }
