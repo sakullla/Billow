@@ -57,6 +57,13 @@ curl -fsSL https://raw.githubusercontent.com/sakullla/Billow/main/deploy/install
   sudo BILLOW_WEB_SECRET="your-strong-password" BILLOW_WEB_LISTEN="0.0.0.0:9090" sh
 ```
 
+无法直连 GitHub 时，可通过 `BILLOW_GITHUB_MIRROR`（或 `--mirror`）指定镜像前缀，并内置压缩 GEO 数据库（首次启动自动解压到 `<data-dir>/runtime`，不依赖外网）：
+
+```bash
+curl -fsSL https://your-mirror.example/raw.githubusercontent.com/sakullla/Billow/main/deploy/install-linux.sh | \
+  sudo BILLOW_GITHUB_MIRROR="https://your-mirror.example" BILLOW_WEB_SECRET="your-strong-password" sh
+```
+
 离线 / 内网软路由也可先下载 Release 压缩包，再本地安装：
 
 ```bash

@@ -22,17 +22,19 @@ ENGINE="${BILLOW_ENGINE:-}"
 AUTO_CONNECT="${BILLOW_AUTO_CONNECT:-1}"
 ENABLE_TUN="${BILLOW_TUN:-}"
 VERSION="${BILLOW_VERSION:-latest}"
+GITHUB_MIRROR="${BILLOW_GITHUB_MIRROR:-}"
 TARBALL_PATH=""
 
 while [ "$#" -gt 0 ]; do
     case "$1" in
         --tarball) TARBALL_PATH="$2"; shift 2 ;;
         --version) VERSION="$2"; shift 2 ;;
+        --mirror)  GITHUB_MIRROR="$2"; shift 2 ;;
         --listen)  LISTEN="$2"; shift 2 ;;
         --secret)  SECRET="$2"; shift 2 ;;
         --engine)  ENGINE="$2"; shift 2 ;;
         --help|-h)
-            echo "Usage: $0 [--tarball <file.tar.gz>] [--version <vX.Y.Z|latest>] [--listen 0.0.0.0:9090] [--secret <pass>] [--engine mihomo|rust]"
+            echo "Usage: $0 [--tarball <file.tar.gz>] [--version <vX.Y.Z|latest>] [--mirror <https://mirror>] [--listen 0.0.0.0:9090] [--secret <pass>] [--engine mihomo|rust]"
             exit 0
             ;;
         *) echo "Unknown option: $1" >&2; exit 2 ;;
@@ -69,6 +71,23 @@ download_file() {
     fi
 }
 
+rewrite_github_url() {
+    url="$1"
+    if [ -z "$GITHUB_MIRROR" ]; then
+        printf '%s\n' "$url"
+        return
+    fi
+    case "$GITHUB_MIRROR" in
+        *://)
+            printf '%s%s\n' "$GITHUB_MIRROR" "${url#https://}"
+            ;;
+        *)
+            prefix="${GITHUB_MIRROR%/}"
+            printf '%s/%s\n' "$prefix" "${url#https://}"
+            ;;
+    esac
+}
+
 TMP_DIR="$(mktemp -d)"
 trap 'rm -rf "$TMP_DIR"' EXIT
 
@@ -80,9 +99,10 @@ if [ -n "$TARBALL_PATH" ]; then
     ARCHIVE="$TARBALL_PATH"
 else
     if [ "$VERSION" = "latest" ]; then
-        TAG="$(download_file "https://api.github.com/repos/${REPO}/releases/latest" - | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+        API_URL="$(rewrite_github_url "https://api.github.com/repos/${REPO}/releases/latest")"
+        TAG="$(download_file "$API_URL" - | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1 || true)"
         if [ -z "$TAG" ]; then
-            echo "Failed to resolve latest release tag from GitHub." >&2
+            echo "Failed to resolve latest release tag from ${API_URL} (try passing --version vX.Y.Z)." >&2
             exit 1
         fi
     else
@@ -91,7 +111,7 @@ else
     VER_NUM="${TAG#v}"
     VER_NUM="${VER_NUM#rust-v}"
     ARCHIVE="${TMP_DIR}/billow-server.tar.gz"
-    URL="https://github.com/${REPO}/releases/download/${TAG}/billow-server_${VER_NUM}_linux_${ARCH}.tar.gz"
+    URL="$(rewrite_github_url "https://github.com/${REPO}/releases/download/${TAG}/billow-server_${VER_NUM}_linux_${ARCH}.tar.gz")"
     echo "Downloading ${URL}..."
     download_file "$URL" "$ARCHIVE"
 fi
@@ -118,6 +138,13 @@ if [ -f "${TMP_DIR}/mihomo" ]; then
 fi
 if [ -f "${TMP_DIR}/billow-kernel" ]; then
     install_file 0755 "${TMP_DIR}/billow-kernel" "${INSTALL_DIR}/billow-kernel"
+fi
+if [ -d "${TMP_DIR}/geo" ]; then
+    mkdir -p "${DATA_DIR}/geo"
+    for geo_file in "${TMP_DIR}/geo"/*; do
+        [ -f "$geo_file" ] || continue
+        install_file 0644 "$geo_file" "${DATA_DIR}/geo/$(basename "$geo_file")"
+    done
 fi
 
 if [ ! -f "$ENV_FILE" ]; then

@@ -158,10 +158,12 @@ impl ServerState {
             .or_else(|| find_binary(&init.data_dir, &["billow-kernel", "billow-rust-kernel"]));
 
         let work_dir = init.data_dir.join("runtime");
+        let geo_home = init.geo_dir.clone().unwrap_or_else(|| work_dir.clone());
         let mut runtime = ProcessRuntime::new(&work_dir);
+        runtime.set_home_dir(geo_home);
         runtime.set_kernel_path(mihomo_bin.clone());
         runtime.set_rust_kernel_path(rust_bin.clone());
-        if let Some(geo) = &init.geo_dir {
+        if let Some(geo) = init.geo_dir.as_ref().filter(|dir| dir.join("geo").is_dir()) {
             runtime.set_bundled_resources(geo.clone());
         } else if let Some(bundled) = find_bundled_resources(&init.data_dir) {
             runtime.set_bundled_resources(bundled);
@@ -3102,17 +3104,21 @@ fn find_binary(data_dir: &Path, names: &[&str]) -> Option<PathBuf> {
     None
 }
 
-/// The directory whose `geo` folder holds packaged GEO data. The router archives
-/// carry none: without this the kernel starts with whatever its home has.
+/// The directory whose `geo` folder holds packaged GEO data seeded into the
+/// kernel home on first launch (preserving user-updated files).
 fn find_bundled_resources(data_dir: &Path) -> Option<PathBuf> {
-    let mut dirs: Vec<PathBuf> = Vec::new();
+    let mut dirs: Vec<PathBuf> = vec![data_dir.to_path_buf()];
     if let Ok(exe) = std::env::current_exe() {
         if let Some(parent) = exe.parent() {
             dirs.push(parent.to_path_buf());
             dirs.push(parent.join("runtime"));
         }
     }
-    dirs.push(data_dir.to_path_buf());
+    #[cfg(unix)]
+    {
+        dirs.push(PathBuf::from("/usr/local/share/billow"));
+        dirs.push(PathBuf::from("/usr/share/billow"));
+    }
     dirs.into_iter().find(|dir| dir.join("geo").is_dir())
 }
 

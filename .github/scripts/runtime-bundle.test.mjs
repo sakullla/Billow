@@ -152,3 +152,15 @@ test('packed resources round trip exactly and repair a corrupted compression cac
     assert.throws(() => kernelBytes('kernel.zip', zipSync({ 'one.exe': raw, 'two.exe': raw })), /exactly one/)
   } finally { await rm(root, { recursive: true, force: true }) }
 })
+
+test('linux server release workflow, Dockerfile, and installer bundle GEO data and mirror support', async () => {
+  const workflow = await readFile(new URL('../../.github/workflows/release.yml', import.meta.url), 'utf8')
+  assert.match(workflow, /prepareGeo\(process\.argv\[1\]\)\)\" "\$STAGE\/geo"/)
+  const dockerfile = await readFile(new URL('../../deploy/Dockerfile', import.meta.url), 'utf8')
+  assert.match(dockerfile, /prepareGeo\(process\.argv\[1\]\)\)\" \/src\/geo/)
+  assert.match(dockerfile, /COPY --from=web-builder \/src\/geo \/usr\/local\/share\/billow\/geo/)
+  const installer = await readFile(new URL('../../deploy/install-linux.sh', import.meta.url), 'utf8')
+  assert.match(installer, /BILLOW_GITHUB_MIRROR/)
+  assert.match(installer, /if \[ -d "\$\{TMP_DIR\}\/geo" \]; then/)
+  assert.match(installer, /"\$\{DATA_DIR\}\/geo\/\$\(basename "\$geo_file"\)"/)
+})

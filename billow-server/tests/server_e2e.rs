@@ -976,3 +976,125 @@ fn cancelling_a_node_test_answers_at_once_and_stops_the_queue() {
     assert!(probes.lock().unwrap().len() < 60, "queued nodes are not probed");
     assert_eq!(rpc(addr, "cancel_node_test", Value::Null), false);
 }
+
+#[test]
+fn bundled_geo_seeds_into_data_dir_runtime_and_explicit_geo_dir() {
+    let bin = env!("CARGO_BIN_EXE_billow-server");
+    let seed_geo_fixture = |geo_dir: &std::path::Path| {
+        std::fs::create_dir_all(geo_dir).unwrap();
+        for name in ["ASN.mmdb", "Country.mmdb", "GeoIP.dat", "GeoSite.dat"] {
+            let mut content = name.as_bytes().to_vec();
+            if name.ends_with(".mmdb") {
+                content.extend_from_slice(b"\xab\xcd\xefMaxMind.commetadata");
+            }
+            std::fs::write(geo_dir.join(name), content).unwrap();
+        }
+    };
+    let profile_yaml = "mixed-port: 7890\nmode: rule\nproxies:\n  - { name: p1, type: socks5, server: 127.0.0.1, port: 1 }\nproxy-groups:\n  - { name: Proxy, type: select, proxies: [p1] }\nrules:\n  - MATCH,Proxy\n";
+
+    // Case 1: default home -> <data-dir>/runtime receives bundled <data-dir>/geo files.
+    let dir = tempfile::tempdir().unwrap();
+    seed_geo_fixture(&dir.path().join("geo"));
+    let fake_kernel = dir.path().join("fake-kernel");
+    std::fs::write(&fake_kernel, b"").unwrap();
+    let (_guard, addr) = spawn_server(Command::new(bin).args([
+        "--data-dir",
+        dir.path().to_str().unwrap(),
+        "--no-auth",
+        "--engine",
+        "rust",
+        "--rust-kernel-path",
+        fake_kernel.to_str().unwrap(),
+    ]));
+    let import_body = serde_json::json!({ "name": "geo-test", "content": profile_yaml }).to_string();
+    let (status, _, body) = http_request(
+        addr,
+        "POST",
+        "/api/rpc/add_local_profile",
+        &[("Content-Type", "application/json")],
+        &import_body,
+    );
+    assert_eq!(status, 200, "add_local_profile failed: {body}");
+    let added: Value = serde_json::from_str(&body).unwrap();
+    let enable_body = serde_json::json!({ "id": added["profiles"][0]["id"] }).to_string();
+    let (status, _, body) = http_request(
+        addr,
+        "POST",
+        "/api/rpc/enable_profile",
+        &[("Content-Type", "application/json")],
+        &enable_body,
+    );
+    assert_eq!(status, 200, "enable_profile failed: {body}");
+    // Connecting triggers seed_geodata before spawning the dummy kernel.
+    let _ = http_request(
+        addr,
+        "POST",
+        "/api/rpc/connect_session",
+        &[("Content-Type", "application/json")],
+        "{}",
+    );
+    let (status, _, body) = http_request(
+        addr,
+        "POST",
+        "/api/rpc/geo_files",
+        &[("Content-Type", "application/json")],
+        "{}",
+    );
+    assert_eq!(status, 200, "geo_files failed: {body}");
+    let files: Vec<Value> = serde_json::from_str(&body).unwrap();
+    assert_eq!(files.len(), 4);
+    assert!(
+        files.iter().all(|item| item["exists"] == true),
+        "all 4 GEO files must be seeded into <data-dir>/runtime: {files:?}"
+    );
+    for name in ["ASN.mmdb", "Country.mmdb", "GeoIP.dat", "GeoSite.dat"] {
+        assert!(dir.path().join("runtime").join(name).is_file(), "missing {name}");
+    }
+
+    // Case 2: explicit --geo-dir receives bundled <data-dir>/geo files.
+    let dir2 = tempfile::tempdir().unwrap();
+    let custom_geo = dir2.path().join("custom-geo");
+    std::fs::create_dir_all(&custom_geo).unwrap();
+    seed_geo_fixture(&dir2.path().join("geo"));
+    let fake_kernel2 = dir2.path().join("fake-kernel");
+    std::fs::write(&fake_kernel2, b"").unwrap();
+    let (_guard2, addr2) = spawn_server(Command::new(bin).args([
+        "--data-dir",
+        dir2.path().to_str().unwrap(),
+        "--geo-dir",
+        custom_geo.to_str().unwrap(),
+        "--no-auth",
+        "--engine",
+        "rust",
+        "--rust-kernel-path",
+        fake_kernel2.to_str().unwrap(),
+    ]));
+    let (status, _, body) = http_request(
+        addr2,
+        "POST",
+        "/api/rpc/add_local_profile",
+        &[("Content-Type", "application/json")],
+        &import_body,
+    );
+    assert_eq!(status, 200, "add_local_profile failed: {body}");
+    let added2: Value = serde_json::from_str(&body).unwrap();
+    let enable_body2 = serde_json::json!({ "id": added2["profiles"][0]["id"] }).to_string();
+    let (status, _, body) = http_request(
+        addr2,
+        "POST",
+        "/api/rpc/enable_profile",
+        &[("Content-Type", "application/json")],
+        &enable_body2,
+    );
+    assert_eq!(status, 200, "enable_profile failed: {body}");
+    let _ = http_request(
+        addr2,
+        "POST",
+        "/api/rpc/connect_session",
+        &[("Content-Type", "application/json")],
+        "{}",
+    );
+    for name in ["ASN.mmdb", "Country.mmdb", "GeoIP.dat", "GeoSite.dat"] {
+        assert!(custom_geo.join(name).is_file(), "missing {name} in --geo-dir");
+    }
+}

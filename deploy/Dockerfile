@@ -10,7 +10,9 @@ COPY src ./src
 COPY public ./public
 COPY tool ./tool
 COPY src-tauri/desktop-kernel.json src-tauri/android-geo.json src-tauri/
-RUN npx vue-tsc --noEmit && npx vite build
+ARG GITHUB_TOKEN=""
+RUN npx vue-tsc --noEmit && npx vite build \
+ && GITHUB_TOKEN="${GITHUB_TOKEN}" node -e "import('./tool/prepare_geo.mjs').then(m => m.prepareGeo(process.argv[1]))" /src/geo
 
 # ── Stage 2: Build billow-server (with embedded dist/) + Billow Rust kernel ──
 FROM rust:1.90-alpine AS rust-builder
@@ -48,6 +50,7 @@ RUN apk add --no-cache ca-certificates tzdata iproute2 iptables curl gzip \
 
 COPY --from=rust-builder /src/billow-server/target/release/billow-server /usr/local/bin/billow-server
 COPY --from=rust-builder /src/native-kernel/target/release/billow-kernel /usr/local/bin/billow-kernel
+COPY --from=web-builder /src/geo /usr/local/share/billow/geo
 
 ENV BILLOW_WEB_LISTEN=0.0.0.0:9090 \
     BILLOW_DATA_DIR=/var/lib/billow \

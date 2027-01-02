@@ -2248,8 +2248,8 @@ impl Geodata {
         for (kind, path) in files.remote {
             if let Err(local_error) = kind.read_into(&path, &mut data, false, requirements, previous) {
                 let Some(download) = &mut download else { return Err(local_error) };
-                let (stage, _) = download.caches.download_geo(
-                    path.clone(), kind.url(download.urls), download.tls, download.user_agent, download.transfer,
+                let (stage, _) = download_geo_with_fallback(
+                    download, &path, kind,
                 ).map_err(|e| ConfigError::Unsupported(format!("{}: {local_error}; download failed: {e}", path.display())))?;
                 kind.read_into(&stage, &mut data, false, requirements, None)
                     .map_err(|e| ConfigError::Unsupported(format!("invalid replacement for {}: {e}", path.display())))?;
@@ -2268,7 +2268,7 @@ impl Geodata {
         mode: GeoIpSource,
         selectors: &BTreeSet<live::Selector>,
         active: &[live::Selector],
-        download: GeoDownload<'_>,
+        mut download: GeoDownload<'_>,
     ) -> Result<Self, ConfigError> {
         let mut data = base.clone();
         data.mode = Some(mode);
@@ -2316,8 +2316,8 @@ impl Geodata {
             let new = match read(&path, false) {
                 Ok(new) => new,
                 Err(local) => {
-                    let (stage, _) = download.caches.download_geo(
-                        path.clone(), kind.url(download.urls), download.tls, download.user_agent, download.transfer,
+                    let (stage, _) = download_geo_with_fallback(
+                        &mut download, &path, kind,
                     ).map_err(|error| ConfigError::Unsupported(format!("{}: {local}; download failed: {error}", path.display())))?;
                     read(&stage, true).map_err(|error| ConfigError::Unsupported(format!("invalid replacement for {}: {error}", path.display())))?
                 }
@@ -2411,6 +2411,55 @@ pub(crate) struct GeoDownload<'a> {
     pub user_agent: &'a str,
     pub caches: &'a mut crate::provider::ReloadCaches,
     pub transfer: Option<&'a crate::provider::Transfer>,
+}
+
+const DEFAULT_META_GEO_PREFIX: &str = "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/";
+
+fn geo_download_candidates(primary: &str) -> Vec<String> {
+    let mut urls = vec![primary.to_string()];
+    if let Some(asset) = primary.strip_prefix(DEFAULT_META_GEO_PREFIX) {
+        if !asset.is_empty() && !asset.contains('/') {
+            urls.push(format!("https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/{asset}"));
+            urls.push(format!("https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/{asset}"));
+        }
+    }
+    urls
+}
+
+fn download_geo_with_fallback(
+    download: &mut GeoDownload<'_>,
+    path: &Path,
+    kind: GeoFile,
+) -> Result<(std::path::PathBuf, [u8; 32]), ConfigError> {
+    let candidates = geo_download_candidates(kind.url(download.urls));
+    let mut last_error = None;
+    for (index, url) in candidates.iter().enumerate() {
+        tracing::info!(file = %path.display(), url = %url, "downloading missing GEO database");
+        let deadline = if download.transfer.is_some() {
+            None
+        } else if index + 1 < candidates.len() {
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(10))
+        } else {
+            Some(std::time::Instant::now() + std::time::Duration::from_secs(20))
+        };
+        match download.caches.download_geo_with_deadline(
+            path.to_path_buf(),
+            url,
+            download.tls,
+            download.user_agent,
+            download.transfer,
+            deadline,
+        ) {
+            Ok(result) => return Ok(result),
+            Err(err) => {
+                if index + 1 < candidates.len() {
+                    tracing::warn!(file = %path.display(), url = %url, error = %err, "GEO download failed, trying mirror");
+                }
+                last_error = Some(err);
+            }
+        }
+    }
+    Err(last_error.expect("geo_download_candidates always returns at least one URL"))
 }
 
 fn extend_catalog<K: Ord + Clone, V: Clone>(base: &mut Arc<BTreeMap<K, V>>, extra: Arc<BTreeMap<K, V>>) {
@@ -2969,6 +3018,21 @@ mod tests {
         assert_eq!(current.country_codes(ip), ["cn"]);
         drop((previous, current));
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn default_geo_download_urls_include_cdn_mirror_fallbacks_while_custom_urls_stay_exact() {
+        let default_url = "https://github.com/MetaCubeX/meta-rules-dat/releases/download/latest/geoip.dat";
+        assert_eq!(
+            geo_download_candidates(default_url),
+            vec![
+                default_url.to_string(),
+                "https://cdn.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.dat".to_string(),
+                "https://testingcf.jsdelivr.net/gh/MetaCubeX/meta-rules-dat@release/geoip.dat".to_string(),
+            ]
+        );
+        let custom_url = "http://127.0.0.1:9/unavailable";
+        assert_eq!(geo_download_candidates(custom_url), vec![custom_url.to_string()]);
     }
 
     fn str_value(value: &str) -> Vec<u8> {

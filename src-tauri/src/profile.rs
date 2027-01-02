@@ -3521,6 +3521,10 @@ impl ProcessRuntime {
         }
     }
 
+    pub fn set_home_dir(&mut self, home_dir: PathBuf) {
+        self.home_dir = home_dir;
+    }
+
     pub fn set_bundled_resources(&mut self, resources: PathBuf) {
         self.bundled_resources = Some(resources);
     }
@@ -3835,6 +3839,23 @@ fn spawn_log_buffer(streams: Vec<LogReader>) -> CapturedLogs {
         });
     }
     CapturedLogs { lines, finished, readers }
+}
+
+fn startup_timeout_reason(logs: Option<&CapturedLogs>, fallback: &str) -> String {
+    let ignored = |msg: &str| {
+        msg.contains("'tun' is present but disabled; no device is created")
+            || msg.contains("'tun' is disabled; no device is created")
+            || msg.contains("dns.listen is recorded but DNS is disabled")
+    };
+    let found = logs.and_then(|logs| {
+        let guard = logs.lines.lock().ok()?;
+        guard.iter().rev().find_map(|line| {
+            let trimmed = line.message.trim();
+            let clean = trimmed.strip_prefix("message=").unwrap_or(trimmed).trim();
+            (!clean.is_empty() && !ignored(clean)).then(|| clean.to_string())
+        })
+    });
+    found.unwrap_or_else(|| fallback.to_string())
 }
 
 /// Parses the native kernel's identity line:
@@ -4480,8 +4501,11 @@ impl ProcessRuntime {
                     return Err(self.fail_start(None));
                 }
                 if Instant::now() >= deadline {
-                    let reason = self.log_buffer.as_ref().and_then(|logs| logs.lines.lock().ok()?.last().map(|line| line.message.clone()));
-                    let message = format!("内核初始化超时：{}", reason.as_deref().unwrap_or("请检查配置、端口占用和权限"));
+                    let reason = startup_timeout_reason(
+                        self.log_buffer.as_ref(),
+                        "请检查 GEO 数据库、远程规则集网络、端口占用和权限",
+                    );
+                    let message = format!("内核初始化超时：{reason}");
                     return Err(self.fail_start(Some(message)));
                 }
                 std::thread::sleep(Duration::from_millis(20));
@@ -4506,8 +4530,11 @@ impl ProcessRuntime {
             if let Some(endpoint) = self.controller.as_ref() {
                 if nodes::listeners_ready(endpoint, mixed, tun) { break; }
                 if Instant::now() >= deadline {
-                    let reason = self.log_buffer.as_ref().and_then(|logs| logs.lines.lock().ok()?.last().map(|line| line.message.clone()));
-                    let message = format!("内核初始化超时：{}", reason.as_deref().unwrap_or("请检查网络、端口占用和 TUN 权限"));
+                    let reason = startup_timeout_reason(
+                        self.log_buffer.as_ref(),
+                        "请检查 GEO 数据库、远程规则集网络、端口占用和 TUN 权限",
+                    );
+                    let message = format!("内核初始化超时：{reason}");
                     return Err(self.fail_start(Some(message)));
                 }
             } else if Instant::now() >= deadline { break; }
@@ -35261,5 +35288,48 @@ rules:
         assert_eq!(mihomo_doc["dns"]["ipv6"].as_bool(), Some(false));
         assert!(mihomo_doc["dns"].get("sync-nrpt").is_none());
         assert!(mihomo_doc["dns"].get("fail-closed").is_none());
+    }
+
+    #[test]
+    fn startup_timeout_reason_skips_benign_tun_disabled_warning_and_keeps_download_context() {
+        let make_logs = |messages: &[&str]| CapturedLogs {
+            lines: Arc::new(Mutex::new(
+                messages
+                    .iter()
+                    .map(|msg| LogView {
+                        level: "warning".to_string(),
+                        message: (*msg).to_string(),
+                        time_ms: 0,
+                        hint: None,
+                        hint_kind: None,
+                    })
+                    .collect(),
+            )),
+            finished: Arc::new(AtomicUsize::new(0)),
+            readers: 0,
+        };
+        let benign = make_logs(&["message='tun' is present but disabled; no device is created"]);
+        assert_eq!(
+            startup_timeout_reason(Some(&benign), "fallback"),
+            "fallback"
+        );
+
+        let with_download = make_logs(&[
+            "message='tun' is present but disabled; no device is created",
+            "message=downloading missing GEO database file=/var/lib/billow/runtime/GeoSite.dat",
+        ]);
+        assert_eq!(
+            startup_timeout_reason(Some(&with_download), "fallback"),
+            "downloading missing GEO database file=/var/lib/billow/runtime/GeoSite.dat"
+        );
+    }
+
+    #[test]
+    fn process_runtime_set_home_dir_overrides_default_kernel_home() {
+        let dir = std::env::temp_dir().join(format!("billow-runtime-home-{}", std::process::id()));
+        let custom = dir.join("custom-geo");
+        let mut runtime = ProcessRuntime::new(&dir);
+        runtime.set_home_dir(custom.clone());
+        assert_eq!(runtime.home_dir, custom);
     }
 }

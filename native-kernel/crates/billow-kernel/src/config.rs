@@ -1066,6 +1066,9 @@ pub struct TunConfig {
     /// only when it equals an entry, or when an entry is unspecified and the
     /// target port is 53 (pinned `ShouldHijackDns`).
     pub dns_hijack: Vec<SocketAddr>,
+    /// True when `tun.dns-hijack` includes port 853 (`any:853`, `tcp://any:853`,
+    /// etc.), instructing the TUN stack to block DoT/DoQ bypass attempts.
+    pub block_dot_doq_853: bool,
     /// Preserve the configured selectors (including transport prefixes) for controller readback.
     pub dns_hijack_entries: Vec<String>,
     /// `dns-mode`; an empty value uses the platform default.
@@ -1134,6 +1137,7 @@ impl Default for TunConfig {
             auto_detect_interface: true,
             strict_route: false,
             dns_hijack: vec![SocketAddr::from(([0, 0, 0, 0], 53))],
+            block_dot_doq_853: false,
             dns_hijack_entries: vec!["0.0.0.0:53".into()],
             dns_mode: TunDnsMode::Auto,
             inet6_address: vec!["fdfe:dcba:9876::1/126".to_string()],
@@ -1755,7 +1759,9 @@ fn apply_tun_fields(
             }
             "dns-hijack" => {
                 let mut entries = parse_tun_string_list(item, path, &label)?;
-                tun.dns_hijack = parse_dns_hijack_entries(&entries, path)?;
+                let (hijack_53, block_853) = parse_dns_hijack_entries(&entries, path)?;
+                tun.dns_hijack = hijack_53;
+                tun.block_dot_doq_853 = block_853;
                 entries.sort();
                 tun.dns_hijack_entries = entries;
             }
@@ -1837,8 +1843,9 @@ fn parse_tun_u32(
 fn parse_dns_hijack_entries(
     entries: &[String],
     path: &str,
-) -> Result<Vec<SocketAddr>, ConfigError> {
+) -> Result<(Vec<SocketAddr>, bool), ConfigError> {
     let mut parsed = Vec::with_capacity(entries.len());
+    let mut block_853 = false;
     for raw in entries {
         let text = raw.split_once("://").map(|(_, rest)| rest).unwrap_or(raw);
         // Pinned `parseTun` replaces the first "any" with 0.0.0.0.
@@ -1848,17 +1855,23 @@ fn parse_dns_hijack_entries(
                 "{path}: tun.dns-hijack '{raw}' is not an ip:port address: {error}"
             ))
         })?;
-        if target.port() != 53 {
-            return Err(ConfigError::Unsupported(format!(
-                "{path}: tun.dns-hijack '{raw}' targets port {}, but the userspace stack only answers port 53",
-                target.port()
-            )));
-        }
-        if !parsed.contains(&target) {
-            parsed.push(target);
+        match target.port() {
+            53 => {
+                if !parsed.contains(&target) {
+                    parsed.push(target);
+                }
+            }
+            853 => {
+                block_853 = true;
+            }
+            port => {
+                return Err(ConfigError::Unsupported(format!(
+                    "{path}: tun.dns-hijack '{raw}' targets port {port}, but the userspace stack only supports ports 53 and 853"
+                )));
+            }
         }
     }
-    Ok(parsed)
+    Ok((parsed, block_853))
 }
 
 fn parse_tun_string_list(
@@ -4745,5 +4758,19 @@ mod kill_switch_tests {
         )
         .unwrap();
         assert_eq!(disabled.config.tun.auto_exclude_vpn, Some(false));
+    }
+
+    #[test]
+    fn tun_dns_hijack_accepts_port_853_dot_doq_interception_and_rejects_other_ports() {
+        let yaml = "mixed-port: 1\ntun:\n  enable: true\n  dns-hijack:\n    - any:53\n    - tcp://any:53\n    - any:853\n    - tcp://any:853\n";
+        let loaded = load_profile_config(yaml, "t.yaml").unwrap();
+        assert_eq!(loaded.config.tun.dns_hijack, vec![SocketAddr::from(([0, 0, 0, 0], 53))]);
+        assert!(loaded.config.tun.block_dot_doq_853);
+        assert!(loaded.config.tun.dns_hijack_entries.contains(&"any:853".to_string()));
+        assert!(loaded.config.tun.dns_hijack_entries.contains(&"tcp://any:853".to_string()));
+
+        let bad_yaml = "mixed-port: 1\ntun:\n  enable: true\n  dns-hijack:\n    - any:5353\n";
+        let err = load_profile_config(bad_yaml, "t.yaml").unwrap_err().to_string();
+        assert!(err.contains("only supports ports 53 and 853"), "{err}");
     }
 }

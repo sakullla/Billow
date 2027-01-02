@@ -493,7 +493,19 @@ pub(crate) struct ReloadCaches {
 impl ReloadCaches {
     pub(crate) fn download_geo(&mut self, path: PathBuf, url: &str, tls: &Arc<ClientTls>, user_agent: &str,
         transfer: Option<&Transfer>) -> Result<(PathBuf, [u8; 32]), ConfigError> {
-        let (stage, source) = StagedCache::download_geo(path, url, tls, user_agent, transfer)
+        self.download_geo_with_deadline(path, url, tls, user_agent, transfer, None)
+    }
+
+    pub(crate) fn download_geo_with_deadline(
+        &mut self,
+        path: PathBuf,
+        url: &str,
+        tls: &Arc<ClientTls>,
+        user_agent: &str,
+        transfer: Option<&Transfer>,
+        deadline: Option<Instant>,
+    ) -> Result<(PathBuf, [u8; 32]), ConfigError> {
+        let (stage, source) = StagedCache::download_geo(path, url, tls, user_agent, transfer, deadline)
             .map_err(|e| ConfigError::Unsupported(format!("cannot prepare GEO database: {e}")))?;
         let hash = stage.digest;
         self.writes.push(stage);
@@ -1921,6 +1933,7 @@ fn read_vehicle(
                 }
             }
             let download = || {
+                tracing::info!(url = %url, "downloading remote provider");
                 let route = router.map(|get| get().map(|route| (route, None))).transpose()?;
                 let request = ResourceRequest {
                     headers, tls, size_limit, user_agent: &http.user_agent, transfer: None, route, force_full: false,
@@ -2090,10 +2103,11 @@ fn http_get_into(
     size_limit: Option<u64>,
     user_agent: &str,
     transfer: Option<&Transfer>,
+    deadline: Option<Instant>,
     destination: &mut dyn Write,
 ) -> Result<(), String> {
     ResourceRequest { headers, tls, size_limit, user_agent, transfer, route: None, force_full: false }
-        .get(url, None, None, destination).map(drop)
+        .get(url, None, deadline, destination).map(drop)
 }
 
 enum HttpResponse {
@@ -2840,9 +2854,10 @@ mod cache_io {
             tls: &std::sync::Arc<super::ClientTls>,
             user_agent: &str,
             transfer: Option<&super::Transfer>,
+            deadline: Option<std::time::Instant>,
         ) -> io::Result<(Self, PathBuf)> {
             let (temporary, mut file) = TemporaryCache::create(&path)?;
-            super::http_get_into(url, &[], tls, Some(128 * 1024 * 1024), user_agent, transfer, &mut file)
+            super::http_get_into(url, &[], tls, Some(128 * 1024 * 1024), user_agent, transfer, deadline, &mut file)
                 .map_err(io::Error::other)?;
             drop(file);
             let mut hash = Sha256::new();

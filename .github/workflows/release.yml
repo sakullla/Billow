@@ -501,6 +501,7 @@ jobs:
           cp deploy/billow-server.service "$STAGE/billow-server.service"
           cp deploy/openwrt/billow-server.init "$STAGE/billow-server.init"
           cp deploy/install-linux.sh "$STAGE/install-linux.sh"
+          node -e "import('./tool/prepare_geo.mjs').then(m => m.prepareGeo(process.argv[1]))" "$STAGE/geo"
 
           if [ "$RELEASE_EDITION" = "rust" ]; then
             cargo build --release --manifest-path native-kernel/Cargo.toml --locked --target "$TARGET_TRIPLE" -p billow-kernel-cli --bin billow-kernel --features desktop-tun
