@@ -781,13 +781,48 @@ async function pinSelectedNode() {
   const nodeName = pinNodeName.value.trim()
   if (!nodeName) return
   const alias = pinAlias.value.trim() || null
+  const desiredName = alias || nodeName
+  if (staticDraft.value.length >= 64) {
+    staticError.value = tr('跨订阅静态节点最多支持 64 个')
+    return
+  }
+  if (
+    staticDraft.value.some(
+      (sp) => sp.name.trim().toLowerCase() === desiredName.toLowerCase(),
+    )
+  ) {
+    staticError.value = tr('静态节点名称「{0}」已存在', { 0: desiredName })
+    return
+  }
+  const beforeIds = new Set((config.value.static_proxies ?? []).map((sp) => sp.id))
   const res = await store.snapshotStaticAppProxy(nodeName, alias, store.current.value?.name ?? null)
   if (!res) {
     staticError.value = store.lastRunError.value ?? tr('保存失败')
     return
   }
-  syncStaticDraftFromConfig()
-  const pinnedName = alias || nodeName
+  const afterList = res.settings?.app_routing?.static_proxies ?? config.value.static_proxies ?? []
+  const added =
+    afterList.find((sp) => !beforeIds.has(sp.id)) ??
+    afterList.find((sp) => sp.name.trim().toLowerCase() === desiredName.toLowerCase()) ??
+    afterList.at(-1)
+  if (added) {
+    const cloned: StaticAppProxy = {
+      id: added.id,
+      name: added.name,
+      source_profile: added.source_profile ?? '',
+      raw_yaml: added.raw_yaml,
+    }
+    const existingIdx = staticDraft.value.findIndex(
+      (sp) => sp.id === cloned.id || sp.name.trim().toLowerCase() === cloned.name.trim().toLowerCase(),
+    )
+    if (existingIdx >= 0) {
+      staticDraft.value.splice(existingIdx, 1, cloned)
+      if (editingStaticIndex.value === existingIdx) resetStaticForm()
+    } else {
+      staticDraft.value.push(cloned)
+    }
+  }
+  const pinnedName = added?.name || desiredName
   pinAlias.value = ''
   if (editorOpen.value && form.target_type === 'static_node' && !form.target.trim()) {
     form.target = pinnedName
@@ -819,7 +854,7 @@ function commitStaticProxy() {
     return
   }
   const dupIdx = staticDraft.value.findIndex(
-    (item, idx) => item.name === name && idx !== editingStaticIndex.value,
+    (item, idx) => item.name.trim().toLowerCase() === name.toLowerCase() && idx !== editingStaticIndex.value,
   )
   if (dupIdx >= 0) {
     staticError.value = tr('静态节点名称「{0}」已存在', { 0: name })
@@ -845,7 +880,11 @@ function commitStaticProxy() {
 
 function removeStaticProxy(idx: number) {
   staticDraft.value.splice(idx, 1)
-  if (editingStaticIndex.value === idx) resetStaticForm()
+  if (editingStaticIndex.value === idx) {
+    resetStaticForm()
+  } else if (editingStaticIndex.value !== null && editingStaticIndex.value > idx) {
+    editingStaticIndex.value -= 1
+  }
 }
 
 async function saveStaticProxies() {
@@ -2364,7 +2403,7 @@ watch(
       wide
       @close="pickerOpen = false"
     >
-      <div class="ar-picker" data-testid="app-rule-picker-modal">
+      <div class="ar-picker" :class="{ compact: props.compact }" data-testid="app-rule-picker-modal">
         <div class="ar-picker-toolbar">
           <Segmented
             :model-value="pickerTab"
@@ -2653,7 +2692,7 @@ watch(
       wide
       @close="staticModalOpen = false"
     >
-      <div class="ar-form" data-testid="static-proxies-modal">
+      <div class="ar-form" :class="{ compact: props.compact }" data-testid="static-proxies-modal">
         <p v-if="staticError" class="ar-error" role="alert">{{ staticError }}</p>
 
         <!-- Primary one-click pin from active subscription -->
@@ -2937,11 +2976,21 @@ watch(
   min-width: 0;
 }
 
-.ar-policy-select {
+.ar-bar:has(.menu),
+.ar-list-card:has(.menu),
+.ar-rule-row:has(.menu) {
+  position: relative;
+  z-index: var(--z-menu);
+  overflow: visible;
+}
+
+.ar-bar-policy :deep(.ar-policy-select) {
+  width: auto;
   min-width: 112px;
 }
 
-.ar-policy-target {
+.ar-bar-policy :deep(.ar-policy-target) {
+  width: auto;
   min-width: 132px;
   max-width: 210px;
 }
@@ -3166,25 +3215,26 @@ watch(
   min-width: 0;
 }
 
-.ar-inline-action {
+.ar-rule-controls :deep(.ar-inline-action) {
   min-width: 92px;
   width: auto;
   flex: none;
 }
 
-.ar-inline-action.proxy {
+.ar-rule-controls :deep(.ar-inline-action.proxy) {
   color: var(--accent-ink);
 }
 
-.ar-inline-action.direct {
+.ar-rule-controls :deep(.ar-inline-action.direct) {
   color: var(--good-ink);
 }
 
-.ar-inline-action.block {
+.ar-rule-controls :deep(.ar-inline-action.block) {
   color: var(--fair-ink);
 }
 
-.ar-inline-target {
+.ar-rule-controls :deep(.ar-inline-target) {
+  width: auto;
   min-width: 140px;
   max-width: 210px;
 }
@@ -3234,8 +3284,9 @@ watch(
   min-width: 0;
 }
 
-.ar-flex-select {
+.ar-inline-select :deep(.ar-flex-select) {
   flex: 1 1 auto;
+  width: auto;
   min-width: 0;
 }
 
@@ -3580,7 +3631,8 @@ watch(
   min-width: 0;
 }
 
-.ar-batch-target {
+.ar-batch-controls :deep(.ar-batch-target) {
+  width: auto;
   min-width: 150px;
   max-width: 220px;
 }
@@ -3613,8 +3665,9 @@ watch(
   min-width: 0;
 }
 
-.ar-pin-select {
+.ar-pin-row :deep(.ar-pin-select) {
   flex: 1 1 200px;
+  width: auto;
   min-width: 160px;
 }
 
@@ -3640,8 +3693,9 @@ watch(
     padding-left: 40px;
   }
 
-  .ar-inline-target {
+  .ar-rule-controls :deep(.ar-inline-target) {
     flex: 1 1 140px;
+    min-width: 0;
     max-width: none;
   }
 }
@@ -3659,6 +3713,11 @@ watch(
   width: auto;
 }
 
+.app-rules-panel.compact .ar-bar-policy :deep(.ar-policy-select),
+.app-rules-panel.compact .ar-bar-policy :deep(.ar-policy-target) {
+  min-height: var(--touch-min);
+}
+
 .app-rules-panel.compact .ar-rule-row {
   flex-wrap: wrap;
   row-gap: 10px;
@@ -3670,19 +3729,42 @@ watch(
   padding-left: 0;
 }
 
-.app-rules-panel.compact .ar-inline-action {
+.app-rules-panel.compact .ar-rule-controls :deep(.ar-inline-action) {
   min-height: var(--touch-min);
 }
 
-.app-rules-panel.compact .ar-inline-target {
+.app-rules-panel.compact .ar-rule-controls :deep(.ar-inline-target) {
   flex: 1 1 140px;
+  min-width: 0;
   max-width: none;
   min-height: var(--touch-min);
 }
 
 .app-rules-panel.compact .ar-quick-item,
-.app-rules-panel.compact .ar-picker-item,
-.app-rules-panel.compact .ar-rule-actions .icon-btn {
+.app-rules-panel.compact .ar-rule-actions .icon-btn,
+.app-rules-panel.compact .ar-bar-right .icon-btn {
+  min-height: var(--touch-min);
+}
+
+.app-rules-panel.compact .ar-rule-actions .icon-btn,
+.app-rules-panel.compact .ar-bar-right .icon-btn {
+  min-width: var(--touch-min);
+}
+
+.ar-picker.compact .ar-picker-item,
+.ar-picker.compact .ar-instance-item {
+  min-height: var(--touch-min);
+}
+
+.ar-picker.compact .ar-batch-controls :deep(.ar-batch-target) {
+  flex: 1 1 150px;
+  min-width: 0;
+  max-width: none;
+  min-height: var(--touch-min);
+}
+
+.ar-form.compact .ar-pin-row :deep(.ar-pin-select),
+.ar-form.compact .ar-pin-alias {
   min-height: var(--touch-min);
 }
 </style>
