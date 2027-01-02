@@ -5951,11 +5951,24 @@ fn request_wifi_scene_permission(
     #[cfg(target_os = "macos")]
     {
         let _ = force_settings;
-        use tauri_plugin_opener::OpenerExt;
-        let _ = app.opener().open_url(
-            "x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices",
-            None::<&str>,
-        );
+        let (tx, rx) = std::sync::mpsc::sync_channel(1);
+        let scheduled = app.run_on_main_thread(move || {
+            let action = wifi_scene::macos_request_location_permission_on_main_thread();
+            let _ = tx.send(action);
+        });
+        let action = if scheduled.is_ok() {
+            rx.recv_timeout(Duration::from_secs(2))
+                .unwrap_or(wifi_scene::MacosLocationPermissionAction::OpenSettings)
+        } else {
+            wifi_scene::MacosLocationPermissionAction::OpenSettings
+        };
+        if action == wifi_scene::MacosLocationPermissionAction::OpenSettings {
+            use tauri_plugin_opener::OpenerExt;
+            let _ = app.opener().open_url(
+                "x-apple.systempreferences:com.apple.preference.security?Privacy_LocationServices",
+                None::<&str>,
+            );
+        }
     }
     #[cfg(not(any(target_os = "android", target_os = "macos")))]
     let _ = force_settings;
@@ -9865,6 +9878,14 @@ pub(crate) fn wifi_scene_status_snapshot(app: &AppHandle) -> wifi_scene::WifiSce
     if !cfg!(target_os = "ios") && (current_enabled || probe_needed) {
         let ctx = wifi_scene::probe_network_context();
         let probe = wifi_scene::probe_wifi();
+        #[cfg(target_os = "macos")]
+        if probe.permission == wifi_scene::PermissionState::Granted
+            && wifi_scene::macos_location_updates_active()
+        {
+            let _ = app.run_on_main_thread(|| {
+                wifi_scene::macos_stop_location_updates_on_main_thread();
+            });
+        }
         // Side-effect-free display refresh: never advances state transitions or
         // discards WifiSceneEffect during a read-only status query.
         let mut rt = lock_mutex(&store.runtime);
@@ -10021,6 +10042,12 @@ fn poll_desktop_wifi_scene(app: &AppHandle) {
     }
     let ctx = wifi_scene::probe_network_context();
     let perm = wifi_scene::probe_wifi().permission;
+    #[cfg(target_os = "macos")]
+    if perm == wifi_scene::PermissionState::Granted && wifi_scene::macos_location_updates_active() {
+        let _ = app.run_on_main_thread(|| {
+            wifi_scene::macos_stop_location_updates_on_main_thread();
+        });
+    }
     with_profile(app, |session| {
         session
             .book
@@ -12240,6 +12267,15 @@ fn connection_diagnostics(
 }
 
 #[tauri::command(async)]
+fn clear_connection_diagnostics(app: AppHandle) -> Result<bool, String> {
+    let endpoint = with_profile(&app, |session| ProfileBook::controller_of(&mut session.runtime));
+    let Some(endpoint) = endpoint else {
+        return Ok(false);
+    };
+    diagnostics::clear_connection_diagnostics(&endpoint)
+}
+
+#[tauri::command(async)]
 fn process_tree(
     app: AppHandle,
     filter: Option<String>,
@@ -14337,6 +14373,7 @@ pub fn run() {
             exit_guard_resume,
             test_desktop_notification,
             connection_diagnostics,
+            clear_connection_diagnostics,
             process_tree,
             export_sanitized_plaintext,
             restore_journal_status,
@@ -15001,6 +15038,50 @@ mod tests {
         assert!(launch_storyboard.contains("LaunchMark"));
         assert!(serde_json::from_str::<serde_json::Value>(launch_bg).is_ok());
         assert!(serde_json::from_str::<serde_json::Value>(launch_mark).is_ok());
+        assert!(!info_plist.contains("NSLocationUsageDescription"));
+    }
+
+    #[test]
+    fn macos_info_plists_declare_location_usage_descriptions_for_both_editions_without_affecting_ios() {
+        let mihomo_plist = include_str!("../Info.plist");
+        let rust_macos_plist = include_str!("../Info.rust.macos.plist");
+        let rust_ios_plist = include_str!("../Info.rust.plist");
+        let rust_conf = include_str!("../tauri.rust.conf.json");
+
+        for plist in [mihomo_plist, rust_macos_plist] {
+            assert!(plist.contains("<key>NSLocationUsageDescription</key>"));
+            assert!(plist.contains("<key>NSLocationWhenInUseUsageDescription</key>"));
+            assert!(plist.contains("<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>"));
+            assert!(plist.contains("<key>NSLocalNetworkUsageDescription</key>"));
+        }
+        assert!(!rust_ios_plist.contains("NSLocation"));
+        assert!(rust_conf.contains("\"macOS\": { \"infoPlist\": \"Info.rust.macos.plist\" }"));
+        assert!(rust_conf.contains("\"iOS\": { \"infoPlist\": \"Info.rust.plist\" }"));
+
+        assert_eq!(
+            wifi_scene::macos_location_action_for_status(0, false),
+            wifi_scene::MacosLocationPermissionAction::Prompted
+        );
+        assert_eq!(
+            wifi_scene::macos_location_action_for_status(0, true),
+            wifi_scene::MacosLocationPermissionAction::OpenSettings
+        );
+        assert_eq!(
+            wifi_scene::macos_location_action_for_status(1, false),
+            wifi_scene::MacosLocationPermissionAction::OpenSettings
+        );
+        assert_eq!(
+            wifi_scene::macos_location_action_for_status(2, false),
+            wifi_scene::MacosLocationPermissionAction::OpenSettings
+        );
+        assert_eq!(
+            wifi_scene::macos_location_action_for_status(3, false),
+            wifi_scene::MacosLocationPermissionAction::AlreadyAuthorized
+        );
+        assert_eq!(
+            wifi_scene::macos_location_action_for_status(4, false),
+            wifi_scene::MacosLocationPermissionAction::AlreadyAuthorized
+        );
     }
 
     #[test]
@@ -16094,6 +16175,7 @@ rules:
             "exit_guard_resume",
             "test_desktop_notification",
             "connection_diagnostics",
+            "clear_connection_diagnostics",
             "process_tree",
             "export_sanitized_plaintext",
             "restore_journal_status",

@@ -773,6 +773,7 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
   const shellListeners = new Set<(shell: ShellState) => void>()
   const lanGuardListeners = new Set<(view: LanGuardView) => void>()
   const exitGuardListeners = new Set<(view: ExitGuardView) => void>()
+  let demoDiagnosticsCleared = false
   const cliShimsListeners = new Set<(config: CliShimsConfig) => void>()
   const mcpStatusListeners = new Set<(status: McpStatusView) => void>()
   const mcpConfirmListeners = new Set<(req: McpConfirmRequest) => void>()
@@ -7739,11 +7740,68 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
           circuitBreakers: [],
         }
       }
+      if (demoDiagnosticsCleared) {
+        return {
+          supported: true,
+          unsupportedReason: null,
+          events: [],
+          total: 0,
+          capacity: 512,
+          circuitBreakers: [],
+        }
+      }
       const readOnly = Boolean(query?.readOnly)
       return {
         supported: true,
         unsupportedReason: null,
         events: [
+          {
+            id: 2,
+            timestampMs: Date.now() - 4000,
+            diagnosticCode: 'udp_unsupported',
+            network: 'udp',
+            host: 'turn.example.com',
+            destinationPort: 3478,
+            sourcePort: 54322,
+            inboundName: 'tun',
+            processName: 'Cursor',
+            processPath: '/Applications/Cursor.app/Contents/MacOS/Cursor',
+            pid: 4120,
+            rule: 'APP-RULE',
+            target: 'Proxy',
+            matchOrigin: 'direct',
+            lineageChain: [
+              {
+                pid: 4120,
+                creation_time: Date.now() - 3600_000,
+                ppid: 1,
+                name: 'Cursor',
+                image_path: '/Applications/Cursor.app/Contents/MacOS/Cursor',
+                redacted_cmdline: null,
+                cwd: '/Users/dev/project',
+                msix_package_family: null,
+                tombstone: false,
+              },
+            ],
+            detail: 'selected proxy does not support UDP relay',
+            attribution: {
+              code: 'udp_unsupported',
+              severity: 'warning',
+              titleKey: 'connections.diag.udp_unsupported.title',
+              descriptionKey: 'connections.diag.udp_unsupported.desc',
+              readOnly,
+              fixActions: readOnly
+                ? []
+                : [
+                    {
+                      action: 'create_app_rule',
+                      labelKey: 'connections.fix.create_app_rule',
+                      primary: true,
+                      params: { processName: 'Cursor' },
+                    },
+                  ],
+            },
+          },
           {
             id: 1,
             timestampMs: Date.now() - 8000,
@@ -7792,10 +7850,15 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
             },
           },
         ],
-        total: 1,
+        total: 2,
         capacity: 512,
         circuitBreakers: [],
       }
+    },
+    async clearConnectionDiagnostics(): Promise<boolean> {
+      if (!state.kernel_running || state.engine !== 'rust') return false
+      demoDiagnosticsCleared = true
+      return true
     },
     async processTree(filter?: string | null, onlyWithConnections = false): Promise<ProcessTreeSnapshotView> {
       if (!state.kernel_running) {

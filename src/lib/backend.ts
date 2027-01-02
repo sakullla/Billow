@@ -696,6 +696,7 @@ export interface Backend {
 
   // --- R10: Connection Diagnostics & Process Tree ---
   connectionDiagnostics?(query?: ConnectionDiagnosticsQuery | null): Promise<ConnectionDiagnosticsSnapshotView>
+  clearConnectionDiagnostics?(): Promise<boolean>
   processTree?(filter?: string | null, onlyWithConnections?: boolean): Promise<ProcessTreeSnapshotView>
 
   // --- R12: Sanitized Plaintext Export & Restore Journal ---
@@ -1705,6 +1706,7 @@ function createRpcBackend(transport: RpcTransport): Backend {
       normalizeConnectionDiagnosticsSnapshot(
         await call<unknown>('connection_diagnostics', { query: query ?? null }),
       ),
+    clearConnectionDiagnostics: async () => Boolean(await call<unknown>('clear_connection_diagnostics')),
     processTree: async (filter, onlyWithConnections) =>
       normalizeProcessTreeSnapshot(
         await call<unknown>('process_tree', {

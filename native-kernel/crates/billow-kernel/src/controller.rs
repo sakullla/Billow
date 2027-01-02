@@ -1087,6 +1087,7 @@ enum Route {
     RuleProviders,
     RuleProviderPut(String),
     BillowDiagnosticsConnections,
+    BillowDiagnosticsConnectionsDelete,
     BillowProcessTree,
     BillowSessionsGet,
     BillowSessionsPost,
@@ -1519,6 +1520,7 @@ impl Route {
                 Response::json(200, "OK", json!({ "providers": rule_providers_map(&runtime) }))
             }
             Route::BillowDiagnosticsConnections => billow_diagnostics_connections(request, core),
+            Route::BillowDiagnosticsConnectionsDelete => billow_diagnostics_connections_delete(core),
             Route::BillowProcessTree => billow_process_tree(request, core),
             Route::BillowSessionsGet => Response::json(
                 200,
@@ -1707,7 +1709,11 @@ fn resolve_route(request: &Request, parts: &[String]) -> Result<Route, Response>
         [billow, diag, conns]
             if billow == "billow" && diag == "diagnostics" && conns == "connections" =>
         {
-            matched(Route::BillowDiagnosticsConnections, &["GET"])
+            match method {
+                "GET" => Ok(Route::BillowDiagnosticsConnections),
+                "DELETE" => Ok(Route::BillowDiagnosticsConnectionsDelete),
+                _ => Err(allow(&["GET", "DELETE"])),
+            }
         }
         [billow, tree] if billow == "billow" && tree == "process-tree" => {
             matched(Route::BillowProcessTree, &["GET"])
@@ -2791,6 +2797,19 @@ fn billow_diagnostics_connections(request: &Request, core: &ControlCore) -> Resp
             "total": core.diagnostics.len(),
             "capacity": crate::engine::MAX_DIAGNOSTIC_EVENTS,
             "circuitBreakers": core.circuit_breakers.list(),
+        }),
+    )
+}
+
+fn billow_diagnostics_connections_delete(core: &ControlCore) -> Response {
+    let cleared = core.diagnostics.len();
+    core.diagnostics.clear();
+    Response::json(
+        200,
+        "OK",
+        json!({
+            "cleared": cleared,
+            "total": core.diagnostics.len(),
         }),
     )
 }
@@ -4467,6 +4486,29 @@ rules:
         assert_eq!(events.len(), 1);
         assert_eq!(events[0]["diagnosticCode"], "exit_guard_blocked");
         assert_eq!(events[0]["host"], "jp.example.com");
+
+        // 7b. DELETE /billow/diagnostics/connections clears buffered anomalies.
+        let (status, cleared_json) = http_call(
+            ctrl_addr,
+            "DELETE",
+            "/billow/diagnostics/connections",
+            Some("top-secret"),
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(cleared_json["cleared"], 1);
+        assert_eq!(cleared_json["total"], 0);
+        let (status, diag_after) = http_call(
+            ctrl_addr,
+            "GET",
+            "/billow/diagnostics/connections",
+            Some("top-secret"),
+            None,
+        )
+        .await;
+        assert_eq!(status, 200);
+        assert_eq!(diag_after["events"].as_array().unwrap().len(), 0);
 
         // 8. DELETE /billow/circuit-break/:id clears breaker and restores routing.
         let (status, del_cb) = http_call(

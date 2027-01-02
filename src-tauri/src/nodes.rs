@@ -3612,6 +3612,37 @@ pub fn fetch_billow_diagnostics_json(
     call_billow_get(endpoint, "/billow/diagnostics/connections", query)
 }
 
+/// Clears buffered connection diagnostics on Billow Rust kernel
+/// (`DELETE /billow/diagnostics/connections`).
+/// Returns `BillowEndpointResponse::Unsupported` on Mihomo or older kernels (404/405/501).
+#[allow(dead_code)]
+pub fn clear_billow_diagnostics(
+    endpoint: &ControllerEndpoint,
+) -> Result<BillowEndpointResponse, String> {
+    if !loopback(&endpoint.host) || endpoint.port == 0 {
+        return Err(KERNEL_DOWN.to_string());
+    }
+    let url = format!(
+        "http://{}:{}/billow/diagnostics/connections",
+        endpoint.host, endpoint.port
+    );
+    let request = billow_authorize(agent(BILLOW_ENDPOINT_TIMEOUT).delete(&url), endpoint);
+    match request.call() {
+        Ok(response) => read_body(response)
+            .map(BillowEndpointResponse::Ok)
+            .map_err(|_| "控制器返回无法读取".to_string()),
+        Err(ureq::Error::Status(code, _)) if is_unsupported_http_status(code) => {
+            Ok(BillowEndpointResponse::Unsupported(
+                KERNEL_UNSUPPORTED_REASON.to_string(),
+            ))
+        }
+        Err(ureq::Error::Status(code, response)) => {
+            Err(with_reason(&format!("控制器请求失败（HTTP {code}）"), response))
+        }
+        Err(ureq::Error::Transport(_)) => Err(KERNEL_DOWN.to_string()),
+    }
+}
+
 /// Fetches raw JSON from `GET /billow/process-tree` (R10).
 /// Returns `BillowEndpointResponse::Unsupported` on Mihomo kernels (404/405/501).
 #[allow(dead_code)]

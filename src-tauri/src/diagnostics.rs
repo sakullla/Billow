@@ -6099,6 +6099,17 @@ pub fn fetch_connection_diagnostics(
     }
 }
 
+/// Clears buffered connection diagnostics on Billow Rust kernel
+/// (`DELETE /billow/diagnostics/connections`). Returns `Ok(false)` on Mihomo or
+/// older kernels that do not implement the DELETE endpoint.
+#[allow(dead_code)]
+pub fn clear_connection_diagnostics(endpoint: &ControllerEndpoint) -> Result<bool, String> {
+    match crate::nodes::clear_billow_diagnostics(endpoint)? {
+        crate::nodes::BillowEndpointResponse::Unsupported(_) => Ok(false),
+        crate::nodes::BillowEndpointResponse::Ok(_) => Ok(true),
+    }
+}
+
 /// One node in the bounded process-tree snapshot returned by
 /// `GET /billow/process-tree` (R10).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]

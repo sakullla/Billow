@@ -1814,23 +1814,176 @@ pub use platform::{
     android_open_settings, android_request_permission, android_wifi_event, start_android_monitor, stop_android_monitor,
 };
 
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MacosLocationPermissionAction {
+    Prompted,
+    OpenSettings,
+    AlreadyAuthorized,
+}
+
+/// Maps CoreLocation's `CLAuthorizationStatus` raw integer to the action
+/// `request_wifi_scene_permission` should take on macOS.
+///
+/// Raw values from `CoreLocation/CLLocationManager.h`:
+/// - `0`: `kCLAuthorizationStatusNotDetermined`
+/// - `1`: `kCLAuthorizationStatusRestricted`
+/// - `2`: `kCLAuthorizationStatusDenied`
+/// - `3`: `kCLAuthorizationStatusAuthorizedAlways`
+/// - `4`: `kCLAuthorizationStatusAuthorizedWhenInUse`
+#[allow(dead_code)]
+pub fn macos_location_action_for_status(
+    status: i32,
+    already_prompted: bool,
+) -> MacosLocationPermissionAction {
+    match status {
+        3 | 4 => MacosLocationPermissionAction::AlreadyAuthorized,
+        0 if !already_prompted => MacosLocationPermissionAction::Prompted,
+        _ => MacosLocationPermissionAction::OpenSettings,
+    }
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_request_location_permission_on_main_thread() -> MacosLocationPermissionAction {
+    platform::request_location_permission_on_main_thread()
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_stop_location_updates_on_main_thread() {
+    platform::stop_location_updates_on_main_thread();
+}
+
+#[cfg(target_os = "macos")]
+pub fn macos_location_updates_active() -> bool {
+    platform::location_updates_active()
+}
+
 #[cfg(target_os = "macos")]
 mod platform {
+    use std::cell::Cell;
     use std::io::Read;
     use std::process::{Command, Stdio};
     use std::sync::OnceLock;
+    use std::sync::atomic::{AtomicBool, Ordering};
     use std::time::{Duration, Instant};
 
-    use objc2::msg_send;
-    use objc2::runtime::{AnyClass, AnyObject};
+    use objc2::runtime::{AnyClass, AnyObject, Bool};
+    use objc2::{msg_send, sel};
     use objc2_foundation::NSString;
 
     use super::{
-        NetworkContext, PermissionState, SceneNetworkKind, WifiProbe, non_wifi_network_kind,
+        MacosLocationPermissionAction, NetworkContext, PermissionState, SceneNetworkKind,
+        WifiProbe, macos_location_action_for_status, non_wifi_network_kind,
         parse_macos_ifconfig_output, parse_macos_netstat_default_output,
         parse_macos_route_default_output, parse_macos_scutil_dns_suffixes,
         parse_resolv_conf_suffixes, sanitize_ssid,
     };
+
+    static LOCATION_PROMPTED_ONCE: AtomicBool = AtomicBool::new(false);
+    static LOCATION_UPDATES_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+    thread_local! {
+        static MAIN_LOCATION_MANAGER: Cell<*mut AnyObject> = const { Cell::new(std::ptr::null_mut()) };
+    }
+
+    fn ensure_core_location_loaded() -> bool {
+        static LIB: OnceLock<Option<libloading::Library>> = OnceLock::new();
+        LIB.get_or_init(|| unsafe {
+            libloading::Library::new(
+                "/System/Library/Frameworks/CoreLocation.framework/CoreLocation",
+            )
+            .ok()
+        })
+        .is_some()
+    }
+
+    unsafe fn main_location_manager() -> Option<*mut AnyObject> {
+        if !ensure_core_location_loaded() {
+            return None;
+        }
+        let existing = MAIN_LOCATION_MANAGER.with(|slot| slot.get());
+        if !existing.is_null() {
+            return Some(existing);
+        }
+        let cls = AnyClass::get(c"CLLocationManager")?;
+        let alloc: *mut AnyObject = msg_send![cls, alloc];
+        if alloc.is_null() {
+            return None;
+        }
+        let mgr: *mut AnyObject = msg_send![alloc, init];
+        if mgr.is_null() {
+            return None;
+        }
+        MAIN_LOCATION_MANAGER.with(|slot| slot.set(mgr));
+        Some(mgr)
+    }
+
+    unsafe fn location_authorization_status(mgr: *mut AnyObject) -> i32 {
+        let responds: Bool = msg_send![mgr, respondsToSelector: sel!(authorizationStatus)];
+        if responds.as_bool() {
+            return msg_send![mgr, authorizationStatus];
+        }
+        if let Some(cls) = AnyClass::get(c"CLLocationManager") {
+            return msg_send![cls, authorizationStatus];
+        }
+        2
+    }
+
+    pub fn location_updates_active() -> bool {
+        LOCATION_UPDATES_ACTIVE.load(Ordering::Acquire)
+    }
+
+    pub fn stop_location_updates_on_main_thread() {
+        if !LOCATION_UPDATES_ACTIVE.swap(false, Ordering::AcqRel) {
+            return;
+        }
+        let mgr = MAIN_LOCATION_MANAGER.with(|slot| slot.get());
+        if !mgr.is_null() {
+            unsafe {
+                let _: () = msg_send![mgr, stopUpdatingLocation];
+            }
+        }
+    }
+
+    /// Must be invoked on the macOS main thread (NSRunLoop).
+    /// Instantiating a retained `CLLocationManager` and requesting authorization
+    /// registers Billow in macOS System Settings -> Privacy & Security -> Location
+    /// Services and triggers the native authorization dialog on first request.
+    pub fn request_location_permission_on_main_thread() -> MacosLocationPermissionAction {
+        unsafe {
+            let Some(mgr) = main_location_manager() else {
+                return MacosLocationPermissionAction::OpenSettings;
+            };
+            let status = location_authorization_status(mgr);
+            if matches!(status, 3 | 4) {
+                stop_location_updates_on_main_thread();
+                return MacosLocationPermissionAction::AlreadyAuthorized;
+            }
+            let can_always: Bool =
+                msg_send![mgr, respondsToSelector: sel!(requestAlwaysAuthorization)];
+            if can_always.as_bool() {
+                let _: () = msg_send![mgr, requestAlwaysAuthorization];
+            } else {
+                let can_when_in_use: Bool =
+                    msg_send![mgr, respondsToSelector: sel!(requestWhenInUseAuthorization)];
+                if can_when_in_use.as_bool() {
+                    let _: () = msg_send![mgr, requestWhenInUseAuthorization];
+                }
+            }
+            if status == 0 {
+                // On macOS 14+, starting updates once while NotDetermined ensures
+                // `locationd` registers the app bundle in Location Services and
+                // presents the permission dialog. Stopped automatically once
+                // `probe_wifi` observes Granted.
+                let _: () = msg_send![mgr, startUpdatingLocation];
+                LOCATION_UPDATES_ACTIVE.store(true, Ordering::Release);
+                let already_prompted = LOCATION_PROMPTED_ONCE.swap(true, Ordering::AcqRel);
+                return macos_location_action_for_status(status, already_prompted);
+            }
+            stop_location_updates_on_main_thread();
+            macos_location_action_for_status(status, true)
+        }
+    }
 
     fn run_command_bounded(program: &str, args: &[&str], timeout: Duration) -> Option<String> {
         let mut child = Command::new(program)

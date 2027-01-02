@@ -3000,6 +3000,16 @@ impl ServerState {
                 };
                 to_json(diagnostics::fetch_connection_diagnostics(&endpoint, &query)?)
             }
+            "clear_connection_diagnostics" => {
+                let endpoint = {
+                    let mut s = self.session.lock().unwrap_or_else(|p| p.into_inner());
+                    ProfileBook::controller_of(&mut s.runtime)
+                };
+                let Some(endpoint) = endpoint else {
+                    return Ok(json!(false));
+                };
+                to_json(diagnostics::clear_connection_diagnostics(&endpoint)?)
+            }
             "process_tree" => {
                 let endpoint = {
                     let mut s = self.session.lock().unwrap_or_else(|p| p.into_inner());

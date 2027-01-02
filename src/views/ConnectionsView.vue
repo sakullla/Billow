@@ -506,10 +506,26 @@ const collapsedTreeKeys = ref<Set<string>>(new Set())
 const expandedTreeMetaKeys = ref<Set<string>>(new Set())
 const diagData = shallowRef<ConnectionDiagnosticsSnapshotView | null>(null)
 const diagLoading = ref(false)
+const diagClearing = ref(false)
+const diagClearedBeforeId = ref(0)
+const diagNowMs = ref(Date.now())
 const diagFixing = ref(false)
 const diagCodeFilter = ref<string | null>(null)
 const diagExpanded = ref(false)
 const diagPanelOpen = ref(false)
+
+// Routine policy outcomes (default direct routing, intentional IPv6 block,
+// explicit REJECT rules, and routine QUIC->TCP fallback) are not actionable
+// connection anomalies and must not spam the top banner.
+const ROUTINE_DIAG_CODES = new Set([
+  'quic_fallback',
+  'unmatched_direct',
+  'ipv6_blocked',
+  'rule_blocked',
+])
+// Automatically age out banner anomalies after 2 minutes so anomalies from
+// already-closed connections never accumulate forever.
+const DIAG_BANNER_TTL_MS = 2 * 60 * 1000
 let diagPollTimer: ReturnType<typeof setInterval> | null = null
 
 interface FlatProcessTreeRow {
@@ -645,16 +661,54 @@ function primaryFixIndex(actions: readonly DiagnosticFixAction[]): number {
   return explicit >= 0 ? explicit : 0
 }
 
+function collectConnTargetKeys(rows: readonly ConnectionRow[]): Set<string> {
+  const keys = new Set<string>()
+  for (const conn of rows) {
+    const host = (conn.host || '').trim().toLowerCase()
+    const dest = (conn.destination || '').trim().toLowerCase()
+    if (dest) keys.add(dest)
+    if (host) {
+      keys.add(host)
+      const portIdx = dest.lastIndexOf(':')
+      if (portIdx > 0 && !dest.slice(portIdx + 1).includes(']')) {
+        keys.add(`${host}${dest.slice(portIdx)}`)
+      }
+    }
+  }
+  return keys
+}
+
 const diagReadOnly = computed(() => tab.value === 'closed')
-const diagEvents = computed(() =>
-  (diagData.value?.events ?? []).filter((ev) => Boolean(ev.diagnosticCode)),
-)
-const diagIssueEvents = computed(() =>
-  diagEvents.value.filter((ev) => ev.diagnosticCode !== 'quic_fallback'),
-)
-const diagQuicCount = computed(() =>
-  diagEvents.value.filter((ev) => ev.diagnosticCode === 'quic_fallback').length,
-)
+const diagEvents = computed(() => {
+  if (tab.value !== 'active') return []
+  const cutoff = diagNowMs.value - DIAG_BANNER_TTL_MS
+  const activeTargets = collectConnTargetKeys(snap.value.connections)
+  const closedTargets = collectConnTargetKeys(store.closedConnections.value)
+  const seen = new Set<string>()
+  const out = []
+  for (const ev of diagData.value?.events ?? []) {
+    if (!ev.diagnosticCode || ev.id <= diagClearedBeforeId.value) continue
+    if (ROUTINE_DIAG_CODES.has(ev.diagnosticCode)) continue
+    if (ev.timestampMs > 0 && ev.timestampMs < cutoff) continue
+    const targetHost = (ev.sniffHost || ev.host || ev.destinationIp || '').trim().toLowerCase()
+    const targetKey = targetHost
+      ? ev.destinationPort > 0
+        ? `${targetHost}:${ev.destinationPort}`
+        : targetHost
+      : ''
+    // Skip events whose connection is already closed and no longer active.
+    const isClosed = (targetKey && closedTargets.has(targetKey)) || (targetHost && closedTargets.has(targetHost))
+    const isActive = (targetKey && activeTargets.has(targetKey)) || (targetHost && activeTargets.has(targetHost))
+    if (isClosed && !isActive) continue
+    const dedupKey = `${ev.diagnosticCode}|${targetKey}|${(ev.processName || '').toLowerCase()}|${ev.inboundName}`
+    if (seen.has(dedupKey)) continue
+    seen.add(dedupKey)
+    out.push(ev)
+  }
+  return out
+})
+const diagIssueEvents = computed(() => diagEvents.value)
+const diagQuicCount = computed(() => 0)
 const diagErrorCount = computed(() =>
   diagIssueEvents.value.filter((ev) => ev.attribution.severity === 'error').length,
 )
@@ -709,15 +763,48 @@ async function refreshProcessTree() {
 }
 
 async function refreshConnectionDiagnostics(readOnly = diagReadOnly.value) {
+  diagNowMs.value = Date.now()
   if (!snap.value.kernel_running) {
     diagData.value = null
     return
   }
   diagLoading.value = true
   try {
-    diagData.value = await store.fetchConnectionDiagnostics({ limit: 200, readOnly })
+    const next = await store.fetchConnectionDiagnostics({ limit: 200, readOnly })
+    diagNowMs.value = Date.now()
+    if (next && diagClearedBeforeId.value > 0) {
+      const maxId = next.events.reduce((max, ev) => Math.max(max, ev.id), 0)
+      if (maxId > 0 && maxId < diagClearedBeforeId.value) {
+        // Kernel restarted with fresh event IDs starting from 1.
+        diagClearedBeforeId.value = 0
+      }
+    }
+    diagData.value = next
   } finally {
     diagLoading.value = false
+  }
+}
+
+async function clearConnectionDiagnostics() {
+  if (diagClearing.value || !diagEvents.value.length) return
+  diagClearing.value = true
+  const maxId = diagEvents.value.reduce((max, ev) => Math.max(max, ev.id), diagClearedBeforeId.value)
+  diagClearedBeforeId.value = maxId
+  diagCodeFilter.value = null
+  diagExpanded.value = false
+  diagPanelOpen.value = false
+  if (diagData.value) {
+    diagData.value = {
+      ...diagData.value,
+      events: [],
+      total: 0,
+    }
+  }
+  try {
+    await store.clearConnectionDiagnostics()
+    store.toast(tr('已清理连接异常记录'), 'success')
+  } finally {
+    diagClearing.value = false
   }
 }
 
@@ -733,12 +820,21 @@ watch(
 )
 
 watch(
+  () => snap.value.connections,
+  () => {
+    diagNowMs.value = Date.now()
+  },
+)
+
+watch(
   [() => snap.value.kernel_running, tab],
   ([running, currentTab]) => {
     if (running) {
       void refreshConnectionDiagnostics(currentTab === 'closed')
     } else {
       diagData.value = null
+      diagClearedBeforeId.value = 0
+      diagPanelOpen.value = false
     }
   },
   { immediate: true },
@@ -4150,6 +4246,15 @@ function onMore(item: MenuItem) {
             @click="refreshConnectionDiagnostics(diagReadOnly)"
           >
             {{ diagLoading ? tr('刷新中…') : tr('刷新') }}
+          </button>
+          <button
+            type="button"
+            class="btn ghost sm"
+            :disabled="diagClearing"
+            data-testid="conn-diag-clear"
+            @click="clearConnectionDiagnostics"
+          >
+            {{ tr('清理') }}
           </button>
           <button
             type="button"

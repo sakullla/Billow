@@ -105,8 +105,8 @@ commands.allow = ["exit_guard_resume"]
 
 [[permission]]
 identifier = "allow-connection-diagnostics"
-description = "Fetches structured connection anomaly diagnostics and one-click fix suggestions."
-commands.allow = ["connection_diagnostics"]
+description = "Fetches and clears structured connection anomaly diagnostics and one-click fix suggestions."
+commands.allow = ["connection_diagnostics", "clear_connection_diagnostics"]
 
 [[permission]]
 identifier = "allow-process-tree"

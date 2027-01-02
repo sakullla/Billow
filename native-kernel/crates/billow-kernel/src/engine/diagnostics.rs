@@ -15,6 +15,9 @@ use super::OpenConnection;
 
 /// Fixed upper bound on retained connection diagnostic events (R10).
 pub const MAX_DIAGNOSTIC_EVENTS: usize = 512;
+/// Automatically expire diagnostic events older than 5 minutes so stale
+/// anomalies from already-closed connections never accumulate forever.
+pub const DIAGNOSTIC_EVENT_TTL_MS: u64 = 5 * 60 * 1000;
 
 /// Structured diagnostic attribution codes emitted by the kernel (R10).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -133,13 +136,33 @@ impl DiagnosticsBuffer {
         }
     }
 
+    fn prune_expired_locked(guard: &mut VecDeque<ConnectionDiagnosticEvent>, now_ms: u64) {
+        let cutoff = now_ms.saturating_sub(DIAGNOSTIC_EVENT_TTL_MS);
+        guard.retain(|ev| ev.timestamp_ms >= cutoff);
+    }
+
+    fn same_dedup_key(a: &ConnectionDiagnosticEvent, b: &ConnectionDiagnosticEvent) -> bool {
+        a.diagnostic_code == b.diagnostic_code
+            && a.network == b.network
+            && a.destination_port == b.destination_port
+            && a.host.eq_ignore_ascii_case(&b.host)
+            && a.destination_ip == b.destination_ip
+            && a.inbound_name == b.inbound_name
+            && a.process_name == b.process_name
+    }
+
     pub fn push(&self, mut event: ConnectionDiagnosticEvent) -> u64 {
         let id = self.next_id.fetch_add(1, Ordering::Relaxed);
         event.id = id;
+        let now = now_unix_ms();
         if event.timestamp_ms == 0 {
-            event.timestamp_ms = now_unix_ms();
+            event.timestamp_ms = now;
         }
         let mut guard = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_expired_locked(&mut guard, now.max(event.timestamp_ms));
+        if let Some(pos) = guard.iter().position(|existing| Self::same_dedup_key(existing, &event)) {
+            guard.remove(pos);
+        }
         if guard.len() >= MAX_DIAGNOSTIC_EVENTS {
             guard.pop_front();
         }
@@ -243,7 +266,8 @@ impl DiagnosticsBuffer {
             .map(|s| s.to_ascii_lowercase());
         let inbound_trimmed = inbound_filter.map(str::trim).filter(|s| !s.is_empty());
 
-        let guard = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guard = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_expired_locked(&mut guard, now_unix_ms());
         guard
             .iter()
             .rev()
@@ -279,7 +303,9 @@ impl DiagnosticsBuffer {
     }
 
     pub fn len(&self) -> usize {
-        self.events.lock().unwrap_or_else(|e| e.into_inner()).len()
+        let mut guard = self.events.lock().unwrap_or_else(|e| e.into_inner());
+        Self::prune_expired_locked(&mut guard, now_unix_ms());
+        guard.len()
     }
 
     pub fn clear(&self) {
@@ -492,6 +518,56 @@ mod tests {
                 && e.inbound_name == "WSL 代理"
                 && e.process_name.as_deref() == Some("cursor.exe")
         }));
+    }
+
+    #[test]
+    fn diagnostics_buffer_deduplicates_repeats_and_prunes_expired_events() {
+        let buf = DiagnosticsBuffer::new();
+        let target = Target::new("dup.example.com", None).with_port(443);
+        for i in 0..5 {
+            buf.record_target(
+                DiagnosticCode::UdpUnsupported,
+                &target,
+                "MATCH",
+                Some("Proxy".into()),
+                format!("attempt-{i}"),
+            );
+        }
+        let snap = buf.snapshot(None, None, None, None);
+        assert_eq!(snap.len(), 1, "repeated anomalies for the same target must collapse");
+        assert_eq!(snap[0].detail, "attempt-4");
+
+        // Push an already-expired historical event and verify snapshot prunes it.
+        let stale_ts = now_unix_ms().saturating_sub(DIAGNOSTIC_EVENT_TTL_MS + 10_000);
+        buf.push(ConnectionDiagnosticEvent {
+            id: 0,
+            timestamp_ms: stale_ts,
+            diagnostic_code: DiagnosticCode::DnsFailClosed,
+            network: "udp".into(),
+            host: "stale.example.com".into(),
+            sniff_host: None,
+            destination_ip: None,
+            destination_port: 53,
+            source_ip: None,
+            source_port: 0,
+            inbound_name: "DEFAULT-TUN".into(),
+            process_name: None,
+            process_path: None,
+            pid: None,
+            rule_id: None,
+            split_lane_id: None,
+            session_id: None,
+            rule: String::new(),
+            target: None,
+            match_origin: None,
+            lineage_chain: Vec::new(),
+            detail: "expired".into(),
+        });
+        let after = buf.snapshot(None, None, None, None);
+        assert!(
+            after.iter().all(|e| e.host != "stale.example.com"),
+            "expired diagnostic events must be pruned automatically"
+        );
     }
 
     #[test]

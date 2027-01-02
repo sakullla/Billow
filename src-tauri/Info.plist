@@ -11,5 +11,11 @@
 	</dict>
 	<key>NSLocalNetworkUsageDescription</key>
 	<string>Billow connects to the proxies, Headscale servers, and download sources you choose on your local network.</string>
+	<key>NSLocationUsageDescription</key>
+	<string>Billow uses Location Services only to read the current Wi-Fi name (SSID) for network scene automation.</string>
+	<key>NSLocationWhenInUseUsageDescription</key>
+	<string>Billow uses Location Services only to read the current Wi-Fi name (SSID) for network scene automation.</string>
+	<key>NSLocationAlwaysAndWhenInUseUsageDescription</key>
+	<string>Billow uses Location Services only to read the current Wi-Fi name (SSID) for network scene automation even while running in the menu bar.</string>
 </dict>
 </plist>

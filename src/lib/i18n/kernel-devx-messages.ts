@@ -836,6 +836,8 @@ export default {
   '自由补充其他地区代码': 'Add other country codes',
   '查看详情': 'View details',
   '收起详情': 'Hide details',
+  '清理': 'Clear',
+  '已清理连接异常记录': 'Connection anomaly records cleared',
   '发现 {0} 条连接异常': '{0} connection issues detected',
   '含 {0} 条 QUIC 自动回退': 'includes {0} QUIC fallbacks',
   '{0} 条常规 QUIC 自动回退': '{0} routine QUIC fallbacks',

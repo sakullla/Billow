@@ -782,7 +782,9 @@ describe('RulesView & ConnectionsView linkage, overview bar & batch disconnect (
     })
     await flushPromises()
 
-    // Diagnostics summary bar starts collapsed (low interference) and expands on click with reason filters (R6).
+    // Diagnostics summary bar shows only recent actionable anomalies (filtering routine
+    // quic_fallback / unmatched_direct / ipv6_blocked / rule_blocked), expands on click,
+    // and disappears immediately when cleared.
     await vi.waitFor(() => {
       expect(rustWrapper.find('[data-testid="conn-diagnostics-panel"]').exists()).toBe(true)
     })
@@ -790,6 +792,13 @@ describe('RulesView & ConnectionsView linkage, overview bar & batch disconnect (
     await rustWrapper.get('[data-testid="conn-diag-toggle"]').trigger('click')
     await flushPromises()
     expect(rustWrapper.find('[data-testid="conn-diag-drawer"]').exists()).toBe(true)
+    expect(rustWrapper.find('[data-testid="conn-diag-event-2"]').exists()).toBe(true)
+    expect(rustWrapper.find('[data-testid="conn-diag-event-1"]').exists()).toBe(false)
+
+    // Clearing anomalies dismisses the banner immediately and clears backend buffer.
+    await rustWrapper.get('[data-testid="conn-diag-clear"]').trigger('click')
+    await flushPromises()
+    expect(rustWrapper.find('[data-testid="conn-diagnostics-panel"]').exists()).toBe(false)
 
     // Open filter drawer and switch to Process Tree view: verify true tree expand/collapse, natural-language labels & ··· menu.
     await rustWrapper.get('[data-testid="toggle-conn-filters"]').trigger('click')

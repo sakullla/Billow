@@ -5652,6 +5652,15 @@ export function createStore(backend: Backend) {
         return null
       }
     },
+    async clearConnectionDiagnostics(): Promise<boolean> {
+      if (!backend.clearConnectionDiagnostics) return false
+      try {
+        return await backend.clearConnectionDiagnostics()
+      } catch (error) {
+        console.error(error)
+        return false
+      }
+    },
     async fetchProcessTree(
       filter?: string | null,
       onlyWithConnections = false,
