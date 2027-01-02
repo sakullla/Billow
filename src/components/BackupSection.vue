@@ -76,6 +76,7 @@ const exported = ref<string | null>(null)
 const copiedPath = ref(false)
 const localError = ref<string | null>(null)
 const restoreJournal = ref<RestoreJournal | null>(null)
+const dismissedJournalKey = ref<string | null>(null)
 let copiedPathTimer: ReturnType<typeof setTimeout> | null = null
 
 // Optional passphrase encryption for local export and WebDAV upload (R9); never persisted.
@@ -270,14 +271,59 @@ function appSettingsDiffItemLabel(key: string): string {
 function restorePhaseLabel(phase: RestorePhase): string {
   switch (phase) {
     case 'snapshot_taken':
-      return tr('阶段 1/3 · 已创建保护快照')
+      return tr('步骤 1/3 · 已创建保护快照')
     case 'staged_write':
-      return tr('阶段 2/3 · 暂存写入中')
+      return tr('步骤 2/3 · 正在写入并校验配置')
     case 'verified_commit':
-      return tr('阶段 3/3 · 已校验提交')
+      return tr('步骤 3/3 · 恢复已完成')
     case 'rolled_back':
       return tr('已自动回滚至保护快照')
   }
+}
+
+const restoreJournalKey = computed(() => {
+  const j = restoreJournal.value
+  return j ? `${j.restore_id}:${j.phase}:${j.updated_ms}` : null
+})
+const showRestoreJournal = computed(
+  () => Boolean(restoreJournal.value && dismissedJournalKey.value !== restoreJournalKey.value),
+)
+const canDismissRestoreJournal = computed(
+  () => restoreJournal.value?.phase === 'verified_commit' || restoreJournal.value?.phase === 'rolled_back',
+)
+
+interface RestoreStepItem {
+  id: string
+  label: string
+  state: 'done' | 'active' | 'warn' | 'pending'
+}
+const restoreSteps = computed<RestoreStepItem[]>(() => {
+  const phase = restoreJournal.value?.phase
+  if (!phase) return []
+  if (phase === 'rolled_back') {
+    return [
+      { id: 'snapshot', label: tr('备份已校验'), state: 'done' },
+      { id: 'write', label: tr('配置已写入'), state: 'warn' },
+      { id: 'rollback', label: tr('已自动回滚至恢复前状态'), state: 'warn' },
+    ]
+  }
+  return [
+    { id: 'snapshot', label: tr('备份已校验'), state: 'done' },
+    {
+      id: 'write',
+      label: tr('配置已写入'),
+      state: phase === 'snapshot_taken' ? 'pending' : phase === 'staged_write' ? 'active' : 'done',
+    },
+    {
+      id: 'commit',
+      label: tr('恢复已完成'),
+      state: phase === 'verified_commit' ? 'done' : 'pending',
+    },
+  ]
+})
+
+function dismissRestoreJournal() {
+  dismissedJournalKey.value = restoreJournalKey.value
 }
 
 async function refreshRestoreJournal() {
@@ -1451,7 +1497,7 @@ function backupTitle(item: RemoteBackup): string {
       </button>
     </SettingsRow>
     <div
-      v-if="restoreJournal"
+      v-if="showRestoreJournal && restoreJournal"
       class="srow srow-info backup-feedback-row"
       data-testid="restore-journal-status"
       :data-restore-phase="restoreJournal.phase"
@@ -1461,15 +1507,37 @@ function backupTitle(item: RemoteBackup): string {
         :class="{ warn: restoreJournal.phase === 'rolled_back', ok: restoreJournal.phase === 'verified_commit' }"
         role="status"
       >
-        <Icon :name="restoreJournal.phase === 'rolled_back' ? 'alert' : 'shield'" :size="14" />
-        <div class="grow min0">
+        <Icon :name="restoreJournal.phase === 'rolled_back' ? 'alert' : restoreJournal.phase === 'verified_commit' ? 'check' : 'shield'" :size="14" />
+        <div class="grow min0 backup-journal-body">
           <div class="strong">{{ restorePhaseLabel(restoreJournal.phase) }}</div>
+          <ol class="backup-journal-steps" :aria-label="tr('恢复阶段进度')" data-testid="restore-journal-steps">
+            <li
+              v-for="(step, idx) in restoreSteps"
+              :key="step.id"
+              class="backup-journal-step"
+              :class="step.state"
+            >
+              <span class="backup-step-dot" aria-hidden="true">{{ idx + 1 }}</span>
+              <span>{{ step.label }}</span>
+            </li>
+          </ol>
           <div class="muted">
             {{ restoreJournal.backup_label || restoreJournal.restore_id }}
             <span v-if="restoreJournal.protection_snapshot_id"> · {{ tr('保护快照：{0}', { 0: restoreJournal.protection_snapshot_id }) }}</span>
             <span v-if="restoreJournal.error"> · {{ restoreJournal.error }}</span>
           </div>
         </div>
+        <button
+          v-if="canDismissRestoreJournal"
+          type="button"
+          class="icon-btn xs"
+          :title="tr('关闭')"
+          :aria-label="tr('关闭')"
+          data-testid="restore-journal-dismiss"
+          @click="dismissRestoreJournal"
+        >
+          <Icon name="x" :size="13" />
+        </button>
       </div>
     </div>
     <SettingsRow
@@ -2656,16 +2724,16 @@ function backupTitle(item: RemoteBackup): string {
               class="backup-diff-row"
               :data-testid="`backup-restore-cat-${cat}`"
             >
-              <label v-if="restoreMode === 'selective'" class="backup-cat-check">
-                <input
-                  type="checkbox"
+              <div v-if="restoreMode === 'selective'" class="backup-cat-check">
+                <Toggle
+                  :model-value="restoreCategories.includes(cat)"
                   :disabled="restoring"
-                  :checked="restoreCategories.includes(cat)"
+                  :label="categoryLabel(cat)"
                   :data-testid="`restore-category-${cat}`"
-                  @change="toggleRestoreCategory(cat)"
+                  @update:model-value="toggleRestoreCategory(cat)"
                 />
                 <span class="small strong">{{ categoryLabel(cat) }}</span>
-              </label>
+              </div>
               <span v-else class="small strong">{{ categoryLabel(cat) }}</span>
               <div v-if="diff" class="backup-diff-main">
                 <span class="muted small">
@@ -2835,9 +2903,64 @@ function backupTitle(item: RemoteBackup): string {
   align-items: flex-start;
   gap: 8px;
   width: 100%;
-  padding: 8px 10px;
+  padding: 10px 12px;
   border-radius: var(--radius-control);
   background: var(--sunken);
+}
+.backup-journal-body {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.backup-journal-steps {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px 12px;
+  list-style: none;
+  margin: 0;
+  padding: 0;
+}
+.backup-journal-step {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--text-xs);
+  color: var(--text-3);
+}
+.backup-journal-step.done {
+  color: var(--good-ink);
+}
+.backup-journal-step.active {
+  color: var(--accent-ink);
+  font-weight: 560;
+}
+.backup-journal-step.warn {
+  color: var(--fair-ink);
+}
+.backup-step-dot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 16px;
+  height: 16px;
+  border-radius: 999px;
+  background: var(--surface-2);
+  font-size: 10px;
+  font-weight: 600;
+  font-variant-numeric: tabular-nums;
+}
+.backup-journal-step.done .backup-step-dot {
+  background: var(--good-soft);
+  color: var(--good-ink);
+}
+.backup-journal-step.active .backup-step-dot {
+  background: var(--accent-soft);
+  color: var(--accent-ink);
+}
+.backup-journal-step.warn .backup-step-dot {
+  background: var(--fair-soft);
+  color: var(--fair-ink);
 }
 .backup-journal-banner.ok > svg {
   color: var(--good-ink);

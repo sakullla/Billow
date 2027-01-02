@@ -851,4 +851,37 @@ export default {
   '配置已写入': 'Settings applied',
   '恢复已完成': 'Restore complete',
   '已自动回滚至恢复前状态': 'Automatically rolled back to previous state',
+  '步骤 1/3 · 已创建保护快照': 'Step 1/3 · Protection snapshot created',
+  '步骤 2/3 · 正在写入并校验配置': 'Step 2/3 · Writing and verifying settings',
+  '步骤 3/3 · 恢复已完成': 'Step 3/3 · Restore complete',
+  '在「规则 › 应用」管理逐应用代理、直连与阻止规则':
+    'Manage per-app proxy, direct, and block rules in Rules › Apps',
+  '自动绕过 Tailscale、WireGuard 等虚拟网卡路由':
+    'Automatically bypass active Tailscale, WireGuard, and VPN adapter routes',
+  '仅 Billow Rust 内核原生支持，Mihomo 请使用下方排除网段':
+    'Native to Billow Rust only; use custom exclude CIDRs below on Mihomo',
+  '{0} 项告警': '{0} alerts',
+  '自动同步企业 VPN 或 Tailscale 等系统分流 DNS 规则':
+    'Automatically sync system split-DNS rules from corporate VPNs or Tailscale',
+  '仅 Billow Rust 内核支持系统 NRPT 分流同步':
+    'System NRPT split-DNS sync is supported on Billow Rust only',
+  '在 TUN 层拦截 853 加密 DNS 旁路，确保 53/853 永不直连':
+    'Intercept port 853 encrypted DNS bypasses in TUN; ports 53/853 never bypass Direct',
+  '仅 Billow Rust 内核支持 853 端口透明拦截':
+    'Transparent port 853 interception is supported on Billow Rust only',
+  '严格 DNS 异常阻断': 'Strict DNS failure blocking',
+  '上游 DNS 不可达时直接阻断，绝不回退直连解析':
+    'Block requests when upstream DNS is unreachable instead of falling back to Direct',
+  '仅 Billow Rust 内核支持上游异常严格阻断':
+    'Strict upstream DNS failure blocking is supported on Billow Rust only',
+  '数据面阻断、屏蔽 AAAA 与 Windows WFP 联动，优先于 IPv6 白名单':
+    'Data-plane block, AAAA suppression, and Windows WFP together; takes precedence over IPv6 whitelists',
+  '数据面阻断与屏蔽 AAAA 联动，优先于 IPv6 白名单':
+    'Data-plane block and AAAA suppression together; takes precedence over IPv6 whitelists',
+  'Mihomo 下通过禁用 IPv6、屏蔽 AAAA 与 Windows WFP 降级防护':
+    'Degraded on Mihomo via IPv6 disable, AAAA suppression, and Windows WFP',
+  'Mihomo 下通过禁用 IPv6 与屏蔽 AAAA 降级防护':
+    'Degraded on Mihomo via IPv6 disable and AAAA suppression',
+  '网络类别': 'Network category',
+  '暂未检测到可用网络上下文': 'No live network context detected yet',
 } satisfies Record<string, string>

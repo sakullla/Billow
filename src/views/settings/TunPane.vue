@@ -4,7 +4,6 @@ import Icon from '../../components/Icon.vue'
 import Menu, { type MenuItem } from '../../components/Menu.vue'
 import Segmented from '../../components/Segmented.vue'
 import Toggle from '../../components/Toggle.vue'
-import DesktopAppSplitDialog from '../../components/settings/DesktopAppSplitDialog.vue'
 import ListEditorDialog from '../../components/settings/ListEditorDialog.vue'
 import SettingsRow from '../../components/settings/SettingsRow.vue'
 import SettingsSection from '../../components/settings/SettingsSection.vue'
@@ -15,10 +14,8 @@ import { serviceFailure, serviceFailureText, serviceProgressText } from '../../l
 import { listSummary, useSettingsSave } from '../../lib/settings/save'
 import { useStore } from '../../lib/store'
 import {
-  defaultDesktopAppSplit,
   defaultTun,
   isCidrEntry,
-  type DesktopAppSplit,
   type LinuxTunStatus,
   type TunSettings,
 } from '../../lib/types'
@@ -29,7 +26,7 @@ const { current, save } = useSettingsSave()
 const snap = computed(() => store.snapshot.value)
 const tun = computed(() => current.value.tun)
 const isAppleTunnel = computed(() => store.isIos.value || snap.value.packet_tunnel)
-const showDesktopAppSplit = computed(() => !store.isAndroid.value && !store.isIos.value)
+const showAppRouting = computed(() => !store.isAndroid.value && !store.isIos.value)
 const rustKernel = computed(() => store.displayedKernel.value.id === 'rust')
 const busy = computed(() => Boolean(store.busy.settings))
 
@@ -37,53 +34,12 @@ function saveTun(patch: Partial<TunSettings>) {
   return save({ tun: { ...tun.value, ...patch } })
 }
 
-// ── Desktop per-app / per-process split routing (managed in place via modal from TUN settings)
-const desktopSplit = computed<DesktopAppSplit>(() => current.value.desktop_app_split ?? defaultDesktopAppSplit())
-const desktopSplitBusy = computed(() => Boolean(store.busy.desktopAppSplit) || busy.value)
-const appSplitOpen = ref(false)
-
-const splitSupported = computed(() => {
-  if (!showDesktopAppSplit.value) return false
-  if (snap.value.packet_tunnel) return false
-  return true
-})
-
-const splitUnsupportedMessage = computed(() => {
-  if (snap.value.packet_tunnel) {
-    return tr('当前模式（macOS Packet Tunnel 沙盒）不支持按进程识别与分流')
-  }
-  return tr('当前平台不支持桌面进程分流')
-})
-
-const splitSummaryValue = computed(() => {
-  if (!desktopSplit.value.enabled) return tr('已关闭')
-  const count = desktopSplit.value.processes.length
-  if (!count) return desktopSplit.value.mode === 'include' ? tr('仅代理（未选）') : tr('绕过（未选）')
-  return desktopSplit.value.mode === 'include'
-    ? tr('仅代理 {0} 项', { 0: count })
-    : tr('绕过 {0} 项', { 0: count })
-})
-
-async function updateDesktopSplit(patch: Partial<DesktopAppSplit>) {
-  if (!splitSupported.value) return
-  const next: DesktopAppSplit = {
-    enabled: desktopSplit.value.enabled,
-    mode: desktopSplit.value.mode,
-    processes: [...desktopSplit.value.processes],
-    ...patch,
-  }
-  await store.setDesktopAppSplit(next)
-}
-
-function toggleDesktopSplitEnabled(enabled: boolean) {
-  if (!splitSupported.value) return
-  void updateDesktopSplit({ enabled })
-}
-
-function openDesktopAppSplitDialog() {
-  if (!splitSupported.value) return
-  appSplitOpen.value = true
-}
+const appRoutingSupported = computed(() => showAppRouting.value && !snap.value.packet_tunnel)
+const appRoutingUnsupportedMessage = computed(() =>
+  snap.value.packet_tunnel
+    ? tr('当前模式（macOS Packet Tunnel 沙盒）不支持按进程识别与分流')
+    : tr('当前平台不支持桌面进程分流'),
+)
 
 const STACKS = computed(() => [
   { id: '' as TunSettings['stack'], label: tr('默认') },
@@ -256,7 +212,7 @@ const resetScope = computed(() =>
   isAppleTunnel.value
     ? {
         resets: [tr('不走 TUN 的地址'), 'MTU', tr('DNS 劫持')],
-        keeps: [tr('VPN 断开时阻断网络'), ...(showDesktopAppSplit.value ? [tr('分应用 / 分进程分流')] : [])],
+        keeps: [tr('VPN 断开时阻断网络'), ...(showAppRouting.value ? [tr('应用分流')] : [])],
       }
     : {
         resets: [
@@ -271,7 +227,7 @@ const resetScope = computed(() =>
           'MTU',
           tr('网卡名称'),
         ],
-        keeps: [tr('TUN 开关'), 'Kill Switch', tr('分应用 / 分进程分流')],
+        keeps: [tr('TUN 开关'), 'Kill Switch', tr('应用分流')],
       },
 )
 async function resetTun() {
@@ -767,51 +723,24 @@ watch(
           <KillSwitchRow setting="kill-switch" />
         </div>
       </template>
-      <!-- Desktop per-app / per-process split routing (managed in place via modal) -->
-      <div v-if="showDesktopAppSplit" class="sgroup-part" data-testid="desktop-app-split-section">
+      <!-- Unified per-app routing entry: points directly to Rules › Apps (R2, R3). -->
+      <div v-if="showAppRouting" class="sgroup-part" data-testid="app-routing-entry-section">
         <SettingsRow
+          v-if="appRoutingSupported"
+          nav
           :title="tr('应用分流')"
-          setting="desktop-app-split"
-          data-testid="desktop-app-split-row"
-        >
-          <template #below>
-            <p
-              v-if="!splitSupported"
-              class="small app-split-note"
-              role="status"
-              data-testid="desktop-app-split-unsupported"
-            >
-              <Icon name="info" :size="13" />
-              <span>{{ splitUnsupportedMessage }}</span>
-            </p>
-          </template>
-          <Toggle
-            :model-value="splitSupported && desktopSplit.enabled"
-            :disabled="!splitSupported || desktopSplitBusy"
-            :label="tr('应用分流')"
-            data-testid="desktop-app-split-toggle"
-            @update:model-value="toggleDesktopSplitEnabled"
-          />
-        </SettingsRow>
-        <SettingsRow
-          v-if="splitSupported && desktopSplit.enabled"
-          nav
-          nested
-          :title="tr('管理应用分流')"
-          :value="splitSummaryValue"
-          data-testid="desktop-app-split-open"
-          @open="openDesktopAppSplitDialog"
-        />
-        <SettingsRow
-          v-if="splitSupported"
-          nav
-          nested
-          :title="tr('按应用分流规则')"
-          :description="tr('在「规则 › 应用」按应用指定代理或直连')"
+          :description="tr('在「规则 › 应用」管理逐应用代理、直连与阻止规则')"
+          :badge="store.appRouting.value.enabled ? tr('已开启') : undefined"
           :value="appRoutingSummary"
           setting="app-routing-entry"
           data-testid="open-app-rules-page"
           @open="openAppRulesPage"
+        />
+        <SettingsRow
+          v-else
+          :title="tr('应用分流')"
+          :description="appRoutingUnsupportedMessage"
+          data-testid="desktop-app-split-unsupported"
         />
       </div>
       <ResetSection v-if="isAppleTunnel" name="tun" :title="tr('恢复 TUN 默认设置')" :resets="resetScope.resets" :keeps="resetScope.keeps" @confirm="resetTun" />
@@ -852,12 +781,12 @@ watch(
         <SettingsRow
           :title="tr('自动排除活跃 VPN 虚拟网卡')"
           :description="rustKernel
-            ? tr('自动识别并绕过 Tailscale / WireGuard / 企业 VPN 虚拟网卡路由，降低并存冲突')
-            : tr('仅 Billow Rust 版原生支持自动识别 VPN 虚拟网卡；Mihomo 版请使用下方排除网段')"
-          :badge="!rustKernel ? tr('Rust 专属') : undefined"
+            ? tr('自动绕过 Tailscale、WireGuard 等虚拟网卡路由')
+            : tr('仅 Billow Rust 内核原生支持，Mihomo 请使用下方排除网段')"
           setting="tun-auto-exclude-vpn"
           data-testid="tun-auto-exclude-vpn-row"
         >
+          <span v-if="!rustKernel" class="small muted">{{ tr('Rust 专属') }}</span>
           <Toggle
             :model-value="rustKernel && Boolean(tun.auto_exclude_vpn)"
             :label="tr('自动排除活跃 VPN 虚拟网卡')"
@@ -955,8 +884,6 @@ watch(
       <ResetSection name="tun" :title="tr('恢复 TUN 默认设置')" :resets="resetScope.resets" :keeps="resetScope.keeps" @confirm="resetTun" />
     </SettingsSection>
 
-    <DesktopAppSplitDialog :open="appSplitOpen" @close="appSplitOpen = false" />
-
     <ListEditorDialog
       :open="Boolean(editor)"
       :title="editor?.title ?? ''"
@@ -1004,16 +931,5 @@ watch(
 .win-service-meta {
   margin-top: 6px;
   user-select: text;
-}
-.app-split-note {
-  display: inline-flex;
-  align-items: flex-start;
-  gap: 6px;
-  margin-top: 6px;
-  color: var(--fair-ink);
-}
-.app-split-note > svg {
-  flex: none;
-  margin-top: 2px;
 }
 </style>

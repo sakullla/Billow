@@ -7,11 +7,9 @@ import Segmented from '../../components/Segmented.vue'
 import SelectField from '../../components/SelectField.vue'
 import Toggle from '../../components/Toggle.vue'
 import EditorDialog from '../../components/settings/EditorDialog.vue'
-import CustomInboundsSection from '../../components/settings/CustomInboundsSection.vue'
 import LanGuardSection from '../../components/settings/LanGuardSection.vue'
 import SettingsRow from '../../components/settings/SettingsRow.vue'
 import SettingsSection from '../../components/settings/SettingsSection.vue'
-import WslProxySection from '../../components/settings/WslProxySection.vue'
 import TailscaleGuide from './TailscaleGuide.vue'
 import KillSwitchRow from './KillSwitchRow.vue'
 import WifiSceneSection from './WifiSceneSection.vue'
@@ -141,9 +139,28 @@ watch(
   { immediate: true },
 )
 const isMobile = computed(() => store.isAndroid.value || store.isIos.value)
-const showCustomInbounds = computed(() => !isMobile.value)
-const showWslProxy = computed(() => store.isWindows.value && !snap.value.packet_tunnel && !serverMode.value)
-const showLanGuard = computed(() => !isMobile.value && !serverMode.value)
+const lanGuardRevealed = ref(false)
+watch(
+  () => store.settingsFocus.value,
+  (focus) => {
+    if (focus === 'lan-guard') lanGuardRevealed.value = true
+  },
+  { immediate: true },
+)
+const hasLanInbound = computed(() =>
+  (settings.value.custom_inbounds ?? []).some((item) => {
+    if (!item.enabled) return false
+    if (item.allow_lan) return true
+    const listen = item.listen?.trim()
+    return Boolean(listen && listen !== '127.0.0.1' && listen !== '::1' && listen !== 'localhost')
+  }),
+)
+const showLanGuard = computed(
+  () =>
+    !isMobile.value &&
+    !serverMode.value &&
+    (lanOn.value || hasLanInbound.value || store.lanGuard.value.settings.enabled || store.lanGuard.value.status.narrowed || lanGuardRevealed.value),
+)
 /** SOCKS / HTTP listeners other devices can also use, with the value the kernel would bind (R34). */
 const lanExtraPorts = computed(() => {
   if (isMobile.value) return []
@@ -551,8 +568,6 @@ void props
     <WifiSceneSection v-if="!serverMode" :compact="compact" />
     <TailscaleGuide v-if="store.tailscaleFeatureEnabled.value" />
   </SettingsSection>
-  <CustomInboundsSection v-if="showCustomInbounds" :compact="compact" />
-  <WslProxySection v-if="showWslProxy" :compact="compact" />
   <SettingsSection
     collapsible
     :open="clashCount > 0"

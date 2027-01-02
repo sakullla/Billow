@@ -835,12 +835,12 @@ async function resetDns() {
           v-if="isWindowsTakeover"
           :title="tr('同步 Windows NRPT 分流 DNS')"
           :description="rustKernel
-            ? tr('自动同步系统 NRPT 规则（如 Tailscale MagicDNS / 企业 VPN），优先级：自定义 > NRPT > 内置')
-            : tr('仅 Billow Rust 版原生支持 Windows NRPT 同步与系统 DNS 缓存联动')"
-          :badge="!rustKernel ? tr('Rust 专属') : undefined"
+            ? tr('自动同步企业 VPN 或 Tailscale 等系统分流 DNS 规则')
+            : tr('仅 Billow Rust 内核支持系统 NRPT 分流同步')"
           setting="dns-sync-nrpt"
           data-testid="dns-sync-nrpt-row"
         >
+          <span v-if="!rustKernel" class="small muted">{{ tr('Rust 专属') }}</span>
           <Toggle
             :model-value="rustKernel && Boolean(dns.sync_nrpt)"
             :label="tr('同步 Windows NRPT 分流 DNS')"
@@ -852,12 +852,12 @@ async function resetDns() {
         <SettingsRow
           :title="tr('拦截 853 端口加密 DNS 旁路')"
           :description="rustKernel
-            ? tr('在 TUN 数据面拦截 UDP/TCP 853（DoT / DoQ）旁路查询并刷新系统 DNS 缓存；53/853 永不直连')
-            : tr('仅 Billow Rust 版原生支持 TUN 数据面 853 拦截')"
-          :badge="!rustKernel ? tr('Rust 专属') : undefined"
+            ? tr('在 TUN 层拦截 853 加密 DNS 旁路，确保 53/853 永不直连')
+            : tr('仅 Billow Rust 内核支持 853 端口透明拦截')"
           setting="dns-intercept-853"
           data-testid="dns-intercept-853-row"
         >
+          <span v-if="!rustKernel" class="small muted">{{ tr('Rust 专属') }}</span>
           <Toggle
             :model-value="rustKernel && Boolean(dns.intercept_dot_doq_853)"
             :label="tr('拦截 853 端口加密 DNS 旁路')"
@@ -867,17 +867,17 @@ async function resetDns() {
           />
         </SettingsRow>
         <SettingsRow
-          :title="tr('严格 DNS Fail-Closed')"
+          :title="tr('严格 DNS 异常阻断')"
           :description="rustKernel
-            ? tr('上游 DNS 异常或不可达时严格阻断请求，绝不回退直连解析')
-            : tr('仅 Billow Rust 版原生支持严格 DNS Fail-Closed')"
-          :badge="!rustKernel ? tr('Rust 专属') : undefined"
+            ? tr('上游 DNS 不可达时直接阻断，绝不回退直连解析')
+            : tr('仅 Billow Rust 内核支持上游异常严格阻断')"
           setting="dns-fail-closed"
           data-testid="dns-fail-closed-row"
         >
+          <span v-if="!rustKernel" class="small muted">{{ tr('Rust 专属') }}</span>
           <Toggle
             :model-value="rustKernel && Boolean(dns.fail_closed)"
-            :label="tr('严格 DNS Fail-Closed')"
+            :label="tr('严格 DNS 异常阻断')"
             :disabled="!rustKernel || busy"
             data-testid="dns-fail-closed"
             @update:model-value="(on) => rustKernel && saveDns({ fail_closed: on })"
@@ -887,15 +887,15 @@ async function resetDns() {
           :title="isWindowsTakeover ? tr('三层 IPv6 防泄漏阻断') : tr('IPv6 防泄漏阻断')"
           :description="rustKernel
             ? (isWindowsTakeover
-              ? tr('TUN 数据面阻断 + DNS AAAA 抑制 + 原生 WFP 规则三层联动，优先于任何 IPv6 直连白名单')
-              : tr('TUN 数据面阻断 + DNS AAAA 抑制双层联动，优先于任何 IPv6 直连白名单'))
+              ? tr('数据面阻断、屏蔽 AAAA 与 Windows WFP 联动，优先于 IPv6 白名单')
+              : tr('数据面阻断与屏蔽 AAAA 联动，优先于 IPv6 白名单'))
             : (isWindowsTakeover
-              ? tr('Mihomo 版降级生效（禁用 IPv6、DNS AAAA 抑制与 Windows WFP）；完整 TUN 数据面阻断需 Billow Rust 内核')
-              : tr('Mihomo 版降级生效（禁用 IPv6 与 DNS AAAA 抑制）；完整 TUN 数据面阻断需 Billow Rust 内核'))"
-          :badge="!rustKernel ? tr('降级生效') : undefined"
+              ? tr('Mihomo 下通过禁用 IPv6、屏蔽 AAAA 与 Windows WFP 降级防护')
+              : tr('Mihomo 下通过禁用 IPv6 与屏蔽 AAAA 降级防护'))"
           setting="dns-block-ipv6"
           data-testid="dns-block-ipv6-row"
         >
+          <span v-if="!rustKernel" class="small muted">{{ tr('降级生效') }}</span>
           <Toggle
             :model-value="Boolean(dns.block_ipv6)"
             :label="isWindowsTakeover ? tr('三层 IPv6 防泄漏阻断') : tr('IPv6 防泄漏阻断')"

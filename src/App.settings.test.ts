@@ -41,7 +41,7 @@ describe('settings catalog', () => {
   it('indexes every row under a pane that exists, and shows every pane on some page', () => {
     const ids = new Set(SETTINGS_PANES.map((pane) => pane.id))
     expect(SETTINGS_CATEGORIES.map((category) => category.id)).toEqual([
-      'general', 'appearance', 'proxy', 'tun', 'network', 'dns', 'nodes', 'tailscale', 'kernel', 'backup', 'about',
+      'general', 'appearance', 'proxy', 'tun', 'network', 'dns', 'nodes', 'tailscale', 'developer', 'kernel', 'backup', 'about',
     ])
     expect(new Set(SETTINGS_CATEGORIES.flatMap((category) => category.panes))).toEqual(ids)
     for (const entry of SETTINGS_INDEX) expect(ids.has(entry.tab)).toBe(true)
@@ -74,12 +74,12 @@ describe('settings page', () => {
     expect(wrapper.get('[data-testid="reset-tun"]').text()).toBe('恢复默认')
     // It is the last row of the group whose options it resets.
     expect(before('[data-testid="tun-advanced"]', '[data-testid="reset-tun"]')).toBe(true)
-    expect(before('[data-setting="kill-switch"]', '[data-setting="desktop-app-split"]')).toBe(true)
+    expect(before('[data-setting="kill-switch"]', '[data-setting="app-routing-entry"]')).toBe(true)
     let [resets, keeps] = await scope('tun')
     expect(resets).toContain('网卡名称')
     expect(resets).toContain('协议栈')
     expect(keeps).toContain('Kill Switch')
-    expect(keeps).toContain('分应用 / 分进程分流')
+    expect(keeps).toContain('应用分流')
     expect((await confirm('tun')).tun).toEqual(defaultTun())
 
     store.openSettings('proxy')

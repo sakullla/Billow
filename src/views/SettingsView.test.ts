@@ -16,8 +16,8 @@ afterEach(() => {
 
 describe('settings after the site-wide reduction (2026-12-28, R7)', () => {
 
-  it('finds, opens and highlights every one of the 128 indexed settings from search on some platform', async () => {
-    expect(SETTINGS_INDEX).toHaveLength(128)
+  it('finds, opens and highlights every one of the 127 indexed settings from search on some platform', async () => {
+    expect(SETTINGS_INDEX).toHaveLength(127)
     const reached = new Set<string>()
     for (const [name, options, compact] of [
       ['Windows', { os: 'windows' }, false],
@@ -461,16 +461,36 @@ describe('T9 settings integration, platform/kernel gating & R1–R12 workflows',
       expect(macStore.mcpStatus.value.httpEnabled).toBe(false)
       expect(macStore.mcpStatus.value.permissionTier).toBe('readonly')
 
-      // NetworkPane: WSL 2 hidden on macOS; Custom Inbounds & LAN Guard visible.
+      // NetworkPane: Custom Inbounds & WSL 2 moved to DeveloperPane; LAN Guard stays hidden until allow_lan / LAN inbound / enabled.
       macStore.settingsTab.value = 'network'
       await flushPromises()
       expect(macWrapper.find('[data-testid="wsl-proxy-section"]').exists()).toBe(false)
-      expect(macWrapper.find('[data-testid="custom-inbounds-section"]').exists()).toBe(true)
-      expect(macWrapper.find('[data-testid="lan-guard-section"]').exists()).toBe(true)
+      expect(macWrapper.find('[data-testid="custom-inbounds-section"]').exists()).toBe(false)
+      expect(macWrapper.find('[data-testid="lan-guard-section"]').exists()).toBe(false)
 
-      // TunPane: Windows persistent WFP & emergency unlock hidden on macOS; VPN auto-exclude marked Rust-only & disabled on Mihomo.
+      // DeveloperPane: MCP, CLI Shims & Custom Inbounds visible on macOS; WSL 2 hidden on macOS.
+      macStore.settingsTab.value = 'developer'
+      await flushPromises()
+      expect(macWrapper.find('[data-testid="wsl-proxy-section"]').exists()).toBe(false)
+      expect(macWrapper.find('[data-testid="custom-inbounds-section"]').exists()).toBe(true)
+      expect(macWrapper.find('[data-testid="cli-shims-section"]').exists()).toBe(true)
+      expect(macWrapper.find('[data-testid="mcp-server-section"]').exists()).toBe(true)
+
+      // GeneralPane: removed redundant bottom developer fold.
+      macStore.settingsTab.value = 'general'
+      await flushPromises()
+      expect(macWrapper.find('[data-testid="general-dev-tools"]').exists()).toBe(false)
+
+      // NodesPane: single-row Exit Guard summary entry instead of duplicate full panel.
+      macStore.settingsTab.value = 'nodes'
+      await flushPromises()
+      expect(macWrapper.find('[data-testid="nodes-exit-guard-entry"]').exists()).toBe(true)
+      expect(macWrapper.find('[data-testid="exit-guard-panel"]').exists()).toBe(false)
+
+      // TunPane: legacy DesktopAppSplit removed; single unified app-routing entry; Windows persistent WFP & emergency unlock hidden on macOS.
       macStore.settingsTab.value = 'tun'
       await flushPromises()
+      expect(macWrapper.find('[data-testid="desktop-app-split-row"]').exists()).toBe(false)
       expect(macWrapper.find('[data-testid="persistent-kill-switch-row"]').exists()).toBe(false)
       expect(macWrapper.find('[data-testid="emergency-unlock-all-row"]').exists()).toBe(false)
       expect(macWrapper.find('[data-testid="open-app-rules-page"]').exists()).toBe(true)
@@ -543,13 +563,18 @@ describe('T9 settings integration, platform/kernel gating & R1–R12 workflows',
       winStore.start()
       await flushPromises()
 
-      winStore.settingsTab.value = 'network'
+      winStore.settingsTab.value = 'developer'
       await flushPromises()
       expect(winWrapper.find('[data-testid="wsl-proxy-section"]').exists()).toBe(true)
 
       winStore.settingsTab.value = 'tun'
       await flushPromises()
       expect(winWrapper.find('[data-testid="persistent-kill-switch-row"]').exists()).toBe(true)
+      // Emergency unlock stays hidden in main TUN flow while persistent lock is off and no WFP filter is active.
+      expect(winWrapper.find('[data-testid="emergency-unlock-all-row"]').exists()).toBe(false)
+      // Searching / focusing emergency-unlock-all always reveals the fallback row.
+      winStore.settingsFocus.value = 'emergency-unlock-all'
+      await flushPromises()
       expect(winWrapper.find('[data-testid="emergency-unlock-all-row"]').exists()).toBe(true)
       expect(winWrapper.get('[data-testid="tun-auto-exclude-vpn-row"]').text()).not.toContain('Rust 专属')
 
@@ -564,7 +589,7 @@ describe('T9 settings integration, platform/kernel gating & R1–R12 workflows',
     }
   })
 
-  it('manages custom local inbounds, WSL 2 proxy, LAN exposure guard and multi-condition network scenes in NetworkPane (R4, R5, R7)', async () => {
+  it('manages custom local inbounds & WSL 2 in DeveloperPane and LAN exposure guard & per-item scene context in NetworkPane (R4, R5, R7)', async () => {
     const backend = createDemoBackend({ os: 'windows', smart: true })
     const store = createStore(backend)
     const copySpy = vi.spyOn(store, 'copyText').mockResolvedValue(true)
@@ -576,7 +601,7 @@ describe('T9 settings integration, platform/kernel gating & R1–R12 workflows',
     try {
       store.start()
       await flushPromises()
-      store.settingsTab.value = 'network'
+      store.settingsTab.value = 'developer'
       await flushPromises()
 
       // Custom Local Inbounds: port conflict validation & valid creation.
@@ -607,7 +632,16 @@ describe('T9 settings integration, platform/kernel gating & R1–R12 workflows',
       await wrapper.get('[data-testid="wsl-copy-env"]').trigger('click')
       expect(copySpy).toHaveBeenCalledWith(expect.stringContaining('socks5h://'), expect.any(String))
 
-      // LAN Exposure Guard: enable & switch policy to trusted_only without modifying saved allow_lan.
+      // NetworkPane: LAN Exposure Guard appears on demand when allow_lan is enabled.
+      store.settingsTab.value = 'network'
+      await flushPromises()
+      expect(wrapper.find('[data-testid="lan-guard-section"]').exists()).toBe(false)
+      await wrapper.get('[data-setting="allow-lan"] [role="switch"]').trigger('click')
+      await vi.waitFor(() => {
+        expect(wrapper.find('[data-testid="lan-guard-section"]').exists()).toBe(true)
+      })
+
+      // LAN Exposure Guard: enable, switch policy to trusted_only without altering allow_lan, and click a single context chip.
       const savedAllowLanBefore = store.snapshot.value.settings.allow_lan
       await wrapper.get('[data-testid="lan-guard-toggle"]').trigger('click')
       await vi.waitFor(() => {
@@ -619,23 +653,50 @@ describe('T9 settings integration, platform/kernel gating & R1–R12 workflows',
       })
       expect(store.snapshot.value.settings.allow_lan).toBe(savedAllowLanBefore)
 
-      // Multi-condition network scene: enable, open editor, pick ipv4_gateway, fill live context & save.
+      await wrapper.get('[data-testid="lan-guard-trusted-open"]').trigger('click')
+      await vi.waitFor(() => {
+        expect(document.body.querySelector('[data-testid="lan-guard-trusted-dialog"]')).not.toBeNull()
+        expect(document.body.querySelectorAll('[data-testid="lan-guard-ctx-chip"]').length).toBeGreaterThan(0)
+      })
+      const lgDialog = document.body.querySelector('[data-testid="lan-guard-trusted-dialog"]')!
+      // Zero native checkboxes (Windows private/domain uses Toggle).
+      expect(lgDialog.querySelectorAll('input[type="checkbox"]')).toHaveLength(0)
+      expect(lgDialog.querySelector('[data-testid="lan-guard-win-private"]')?.getAttribute('role')).toBe('switch')
+      // Clicking ONLY the gateway chip fills gateways textarea without polluting ssids/cidrs/interfaces/dns.
+      const gwChip = lgDialog.querySelector<HTMLElement>('[data-testid="lan-guard-ctx-chip"][data-ctx-field="gateways"]')!
+      gwChip.click()
+      await flushPromises()
+      expect(lgDialog.querySelector<HTMLTextAreaElement>('[data-testid="lan-guard-gateways"]')!.value).toContain('192.168.10.1')
+      expect(lgDialog.querySelector<HTMLTextAreaElement>('[data-testid="lan-guard-ssids"]')!.value).toBe('')
+      expect(lgDialog.querySelector<HTMLTextAreaElement>('[data-testid="lan-guard-cidrs"]')!.value).toBe('')
+      document.body.querySelector<HTMLElement>('[data-testid="editor-cancel"]')!.click()
+      await flushPromises()
+      document.body.querySelector<HTMLElement>('[data-testid="discard-edits"]')?.click()
+      await flushPromises()
+
+      // Multi-condition network scene: enable, open editor, click single gateway chip without polluting other fields.
       await wrapper.get('[data-testid="wifi-scene-toggle"]').trigger('click')
       await flushPromises()
       expect(wrapper.get('[data-testid="wifi-live-context"]').text()).toContain('192.168.10.1')
       await wrapper.get('[data-testid="wifi-scene-rule-add"]').trigger('click')
       await flushPromises()
       expect(document.body.querySelector('[data-testid="scene-rule-live-context"]')?.textContent).toContain('192.168.10.1')
+      const sceneGwChip = document.body.querySelector<HTMLElement>('[data-testid="scene-ctx-chip"][data-ctx-kind="ipv4_gateway"]')!
+      sceneGwChip.click()
+      await flushPromises()
+      expect(document.body.querySelector('[data-testid="scene-rule-values"]')?.textContent).toContain('192.168.10.1')
     } finally {
       wrapper.unmount()
       store.stop()
     }
   })
 
-  it('supports Windows persistent WFP Kill Switch confirmation, offline LAN whitelist, emergency unlock-all, and DNS/Nodes/General panels (R2, R6, R8, R9, R11)', async () => {
+  it('supports Windows persistent WFP Kill Switch confirmation, offline LAN whitelist, emergency unlock-all, DNS, Nodes jump and DeveloperPane workflows (R2, R4, R7, R8)', async () => {
     const backend = createDemoBackend({ os: 'windows', smart: true })
     const store = createStore(backend)
-    const notifSpy = vi.spyOn(backend, 'testDesktopNotification')
+    const syncSpy = vi.spyOn(backend, 'runCliShimSync')
+    const doctorSpy = vi.spyOn(backend, 'runCliShimDoctor')
+    const copySpy = vi.spyOn(store, 'copyText').mockResolvedValue(true)
     const wrapper = mount(SettingsView, {
       attachTo: document.body,
       props: { compact: false },
@@ -645,9 +706,12 @@ describe('T9 settings integration, platform/kernel gating & R1–R12 workflows',
       store.start()
       await flushPromises()
 
-      // TunPane: persistent WFP Kill Switch confirm -> offline LAN whitelist -> emergency unlock-all report.
+      // TunPane: persistent WFP Kill Switch confirm -> reveals offline LAN whitelist & emergency unlock -> unlock report stays visible.
       store.settingsTab.value = 'tun'
       await flushPromises()
+      expect(wrapper.find('[data-testid="kill-switch-offline-lan-row"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="emergency-unlock-all-row"]').exists()).toBe(false)
+
       await wrapper.get('[data-testid="persistent-kill-switch-toggle"]').trigger('click')
       await flushPromises()
       expect(document.body.querySelector('[data-testid="persistent-kill-switch-confirm"]')).not.toBeNull()
@@ -655,6 +719,7 @@ describe('T9 settings integration, platform/kernel gating & R1–R12 workflows',
       await vi.waitFor(() => {
         expect(store.snapshot.value.settings.persistent_kill_switch).toBe(true)
         expect(wrapper.find('[data-testid="kill-switch-offline-lan-row"]').exists()).toBe(true)
+        expect(wrapper.find('[data-testid="emergency-unlock-all-row"]').exists()).toBe(true)
       })
 
       await wrapper.get('[data-testid="kill-switch-offline-lan-toggle"]').trigger('click')
@@ -695,27 +760,45 @@ describe('T9 settings integration, platform/kernel gating & R1–R12 workflows',
         expect(store.busy.settings).toBeFalsy()
       })
 
-      // NodesPane: Exit Guard default OFF (collapsed) -> enabling reveals notification test button.
+      // NodesPane: Exit Guard is a single summary row jumping to Diagnostics (no duplicate embedded panel).
       store.settingsTab.value = 'nodes'
       await flushPromises()
-      expect(wrapper.find('[data-testid="nodes-exit-guard-section"]').exists()).toBe(true)
-      expect(wrapper.find('[data-testid="exit-guard-test-notif"]').exists()).toBe(false)
-      await wrapper.get('[data-testid="exit-guard-master-toggle"]').trigger('click')
-      await vi.waitFor(() => {
-        expect(wrapper.find('[data-testid="exit-guard-test-notif"]').exists()).toBe(true)
-      })
-      await wrapper.get('[data-testid="exit-guard-test-notif"]').trigger('click')
+      expect(wrapper.find('[data-testid="nodes-exit-guard-entry"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="exit-guard-panel"]').exists()).toBe(false)
+      await wrapper.get('[data-testid="nodes-exit-guard-entry"]').trigger('click')
       await flushPromises()
-      expect(notifSpy).toHaveBeenCalledTimes(1)
+      expect(store.page.value).toBe('diagnostics')
 
-      // GeneralPane: CLI Shims default collapsed -> enabling reveals quick-add chips; MCP Server tier & audit appear once enabled.
-      store.settingsTab.value = 'general'
+      // DeveloperPane: CLI Shims default collapsed -> enabling reveals sync/doctor buttons & collapsible discover bar.
+      store.go('settings')
+      store.settingsTab.value = 'developer'
       await flushPromises()
       expect(wrapper.find('[data-testid="cli-shims-discover"]').exists()).toBe(false)
       await wrapper.get('[data-testid="cli-shims-path-toggle"]').trigger('click')
       await vi.waitFor(() => {
-        expect(wrapper.find('[data-testid="cli-shim-quick-claude"]').exists()).toBe(true)
+        expect(wrapper.find('[data-testid="cli-shim-sync"]').exists()).toBe(true)
+        expect(wrapper.find('[data-testid="cli-shim-doctor"]').exists()).toBe(true)
       })
+
+      // In-UI CLI shim sync & doctor produce structured feedback.
+      await wrapper.get('[data-testid="cli-shim-sync"]').trigger('click')
+      await vi.waitFor(() => {
+        expect(syncSpy).toHaveBeenCalledTimes(1)
+        expect(wrapper.find('[data-testid="cli-shim-sync-result"]').exists()).toBe(true)
+      })
+      await wrapper.get('[data-testid="cli-shim-doctor"]').trigger('click')
+      await vi.waitFor(() => {
+        expect(doctorSpy).toHaveBeenCalledTimes(1)
+        expect(wrapper.find('[data-testid="cli-shim-doctor-result"]').exists()).toBe(true)
+      })
+
+      // Popular CLI recommendation strip can be toggled closed and reopened, and quick-adds claude.
+      expect(wrapper.find('[data-testid="cli-shims-discover"]').exists()).toBe(true)
+      await wrapper.get('[data-testid="cli-shims-discover-toggle"]').trigger('click')
+      await flushPromises()
+      expect(wrapper.find('[data-testid="cli-shims-discover"]').exists()).toBe(false)
+      await wrapper.get('[data-testid="cli-shims-discover-toggle"]').trigger('click')
+      await flushPromises()
       await wrapper.get('[data-testid="cli-shim-quick-claude"]').trigger('click')
       await vi.waitFor(() => {
         expect(wrapper.find('[data-testid="cli-shim-item"][data-shim-name="claude"]').exists()).toBe(true)
@@ -725,10 +808,17 @@ describe('T9 settings integration, platform/kernel gating & R1–R12 workflows',
         expect(wrapper.get('[data-testid="cli-shim-item"]').text()).toContain('直通模式')
       })
 
+      // MCP Server: HTTP toggle, client presets (Claude Code / Cursor / Codex / Generic JSON), token reset & audit filter.
       await wrapper.get('[data-testid="mcp-http-toggle"]').trigger('click')
       await vi.waitFor(() => {
         expect(wrapper.get('[data-testid="mcp-http-url"]').text()).toContain('http://127.0.0.1:')
+        expect(wrapper.find('[data-testid="mcp-client-presets"]').exists()).toBe(true)
       })
+      await wrapper.get('[data-testid="mcp-client-preset"] [data-value="cursor"]').trigger('click')
+      await flushPromises()
+      await wrapper.get('[data-testid="mcp-copy-client-config"]').trigger('click')
+      expect(copySpy).toHaveBeenCalled()
+
       await wrapper.get('[data-testid="mcp-reset-token"]').trigger('click')
       await vi.waitFor(() => {
         expect(wrapper.get('[data-testid="mcp-token-display"]').text()).toContain('blw_****')
@@ -736,13 +826,14 @@ describe('T9 settings integration, platform/kernel gating & R1–R12 workflows',
       await wrapper.get('[data-testid="mcp-audit-open"]').trigger('click')
       await flushPromises()
       expect(document.body.querySelector('[data-testid="mcp-audit-modal"]')).not.toBeNull()
+      expect(document.body.querySelector('[data-testid="mcp-audit-filter"]')).not.toBeNull()
     } finally {
       wrapper.unmount()
       store.stop()
     }
   })
 
-  it('binds WSL 2 proxy to group/node using local draft before saving and mirrors backend target validation (R5)', async () => {
+  it('binds WSL 2 proxy to group/node via native SelectField auto-save in DeveloperPane and mirrors backend target validation (R4)', async () => {
     const backend = createDemoBackend({ os: 'windows', smart: true })
     await expect(
       backend.setWslProxy!({
@@ -766,7 +857,7 @@ describe('T9 settings integration, platform/kernel gating & R1–R12 workflows',
     try {
       store.start()
       await flushPromises()
-      store.settingsTab.value = 'network'
+      store.settingsTab.value = 'developer'
       await flushPromises()
 
       await wrapper.get('[data-testid="wsl-proxy-toggle"]').trigger('click')
@@ -775,7 +866,7 @@ describe('T9 settings integration, platform/kernel gating & R1–R12 workflows',
       })
       setWslSpy.mockClear()
 
-      // Selecting 'group' renders the target input & save button without sending an invalid null target.
+      // Selecting 'group' renders native SelectField without sending an invalid null target.
       await wrapper.get('[data-testid="wsl-target-type"]').trigger('click')
       await flushPromises()
       const groupOption = Array.from(document.body.querySelectorAll<HTMLElement>('[role="option"]')).find((el) =>
@@ -786,23 +877,23 @@ describe('T9 settings integration, platform/kernel gating & R1–R12 workflows',
       await flushPromises()
 
       expect(setWslSpy).not.toHaveBeenCalled()
-      expect(wrapper.find('[data-testid="wsl-target-input"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="wsl-target-select"]').exists()).toBe(true)
+      expect(wrapper.find('datalist').exists()).toBe(false)
 
-      // Submitting empty target shows inline validation error and never calls backend.
-      await wrapper.get('[data-testid="wsl-target-save"]').trigger('click')
+      // Picking a group option saves immediately without an extra Save button.
+      await wrapper.get('[data-testid="wsl-target-select"]').trigger('click')
       await flushPromises()
-      expect(wrapper.find('[data-testid="wsl-target-error"]').exists()).toBe(true)
-      expect(setWslSpy).not.toHaveBeenCalled()
-
-      // Filling a group target and saving commits both target_type and target atomically.
-      await wrapper.get('[data-testid="wsl-target-input"]').setValue('节点选择')
-      await wrapper.get('[data-testid="wsl-target-save"]').trigger('click')
+      const nodeSelectOption = Array.from(document.body.querySelectorAll<HTMLElement>('[role="option"]')).find((el) =>
+        el.textContent?.includes('节点选择'),
+      )
+      expect(nodeSelectOption).toBeTruthy()
+      nodeSelectOption!.click()
       await vi.waitFor(() => {
         expect(store.snapshot.value.settings.wsl_proxy?.target_type).toBe('group')
         expect(store.snapshot.value.settings.wsl_proxy?.target).toBe('节点选择')
       })
 
-      // Switching back to 'direct' commits immediately with target=null and hides the input.
+      // Switching back to 'direct' commits immediately with target=null and hides the target selector.
       await wrapper.get('[data-testid="wsl-target-type"]').trigger('click')
       await flushPromises()
       const directOption = Array.from(document.body.querySelectorAll<HTMLElement>('[role="option"]')).find((el) =>
@@ -813,7 +904,7 @@ describe('T9 settings integration, platform/kernel gating & R1–R12 workflows',
       await vi.waitFor(() => {
         expect(store.snapshot.value.settings.wsl_proxy?.target_type).toBe('direct')
         expect(store.snapshot.value.settings.wsl_proxy?.target).toBeNull()
-        expect(wrapper.find('[data-testid="wsl-target-input"]').exists()).toBe(false)
+        expect(wrapper.find('[data-testid="wsl-target-select"]').exists()).toBe(false)
       })
     } finally {
       wrapper.unmount()
@@ -908,14 +999,34 @@ describe('T9 settings integration, platform/kernel gating & R1–R12 workflows',
       expect(wrapper.find('[data-testid="persistent-kill-switch-row"]').exists()).toBe(false)
       expect(wrapper.find('[data-testid="emergency-unlock-all-row"]').exists()).toBe(false)
 
-      store.settingsTab.value = 'general'
+      store.settingsTab.value = 'developer'
       await flushPromises()
       expect(wrapper.find('[data-testid="cli-shims-section"]').exists()).toBe(false)
+      expect(wrapper.find('[data-testid="wsl-proxy-section"]').exists()).toBe(false)
       expect(wrapper.find('[data-testid="mcp-stdio-row"]').exists()).toBe(false)
       expect(wrapper.find('[data-testid="mcp-http-row"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="custom-inbounds-section"]').exists()).toBe(true)
     } finally {
       wrapper.unmount()
       store.stop()
+    }
+
+    // Mobile platforms (Android & iOS) never render the Developer category.
+    for (const mobileOpts of [{ platform: 'android' as const }, { os: 'ios' as const }]) {
+      const mobileStore = createStore(createDemoBackend(mobileOpts))
+      const mobileWrapper = mount(SettingsView, {
+        attachTo: document.body,
+        props: { compact: true },
+        global: { provide: { [STORE]: mobileStore } },
+      })
+      try {
+        mobileStore.start()
+        await flushPromises()
+        expect(mobileWrapper.find('[data-testid="open-developer"]').exists()).toBe(false)
+      } finally {
+        mobileWrapper.unmount()
+        mobileStore.stop()
+      }
     }
   })
 
@@ -970,7 +1081,7 @@ describe('T9 settings integration, platform/kernel gating & R1–R12 workflows',
     try {
       store.start()
       await flushPromises()
-      store.settingsTab.value = 'network'
+      store.settingsTab.value = 'developer'
       await flushPromises()
 
       // CustomInboundsSection: cancelling an untouched dialog closes immediately without discard confirmation.
@@ -995,7 +1106,9 @@ describe('T9 settings integration, platform/kernel gating & R1–R12 workflows',
       document.body.querySelector<HTMLElement>('[data-testid="discard-edits"]')!.click()
       await flushPromises()
 
-      // WifiSceneSection: untouched close skips discard confirm, and composite interface_name renders match mode switcher.
+      // WifiSceneSection (in NetworkPane): untouched close skips discard confirm, and composite interface_name renders match mode switcher.
+      store.settingsTab.value = 'network'
+      await flushPromises()
       await wrapper.get('[data-testid="wifi-scene-toggle"]').trigger('click')
       await flushPromises()
       await wrapper.get('[data-testid="wifi-scene-rule-add"]').trigger('click')

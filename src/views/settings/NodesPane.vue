@@ -1,7 +1,6 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, ref, watch } from 'vue'
 import { parseHttpUrl } from '../../lib/httpUrl'
-import ExitGuardPanel from '../../components/ExitGuardPanel.vue'
 import Icon from '../../components/Icon.vue'
 import Segmented from '../../components/Segmented.vue'
 import Toggle from '../../components/Toggle.vue'
@@ -19,6 +18,23 @@ defineProps<{ compact?: boolean }>()
 const store = useStore()
 const serverMode = useServerMode()
 const showExitGuard = computed(() => !store.isAndroid.value && !store.isIos.value && !serverMode.value)
+const exitGuardBadge = computed(() => {
+  const eg = store.exitGuard.value
+  if (eg.status.bannerAlerts.length > 0) return tr('告警')
+  if (eg.config.enabled) return tr('已开启')
+  return undefined
+})
+const exitGuardValue = computed(() => {
+  const eg = store.exitGuard.value
+  const alerts = eg.status.bannerAlerts.length
+  if (alerts > 0) return tr('{0} 项告警', { 0: alerts })
+  if (!eg.config.enabled) return tr('前往诊断')
+  const count = eg.config.rules.length
+  return count > 0 ? tr('{0} 条规则', { 0: count }) : tr('前往诊断')
+})
+function openExitGuardDiagnostics() {
+  store.go({ page: 'diagnostics' })
+}
 const { current, save } = useSettingsSave()
 const snap = computed(() => store.snapshot.value)
 const settings = computed(() => snap.value.settings)
@@ -450,13 +466,17 @@ const nodesAdvancedSummary = computed(() => tr('测速细节与节点检测'))
     </SettingsRow>
   </SettingsSection>
 
-  <SettingsSection
-    v-if="showExitGuard"
-    :title="tr('AI 与出口风控守护')"
-    data-setting="exit-guard"
-    data-testid="nodes-exit-guard-section"
-  >
-    <ExitGuardPanel :compact="compact" />
+  <SettingsSection v-if="showExitGuard" data-testid="nodes-exit-guard-section">
+    <SettingsRow
+      nav
+      :title="tr('AI 与出口风控守护')"
+      :description="tr('在「诊断」页管理风控守护规则')"
+      :badge="exitGuardBadge"
+      :value="exitGuardValue"
+      setting="exit-guard"
+      data-testid="nodes-exit-guard-entry"
+      @open="openExitGuardDiagnostics"
+    />
   </SettingsSection>
 
   <EditorDialog

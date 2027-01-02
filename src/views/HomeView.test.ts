@@ -764,13 +764,48 @@ describe('HomeView quick actions: speed area, retest, pin and the group menu', (
     // Default off: no Exit Guard banner rendered.
     expect(wrapper.find('[data-testid="exit-guard-banner"]').exists()).toBe(false)
 
-    // Inject an active banner alert from Exit Guard.
+    // Pure drift violation (drift_country_changed + canAdoptBaseline): shows Adopt Baseline + View Details.
     store.exitGuard.value = {
       ...store.exitGuard.value,
       config: { ...store.exitGuard.value.config, enabled: true },
       status: {
         ...store.exitGuard.value.status,
         enabled: true,
+        bannerAlerts: [
+          {
+            ruleId: 'guard-ai',
+            ruleName: 'AI 出口守卫',
+            phase: 'alerting',
+            severity: 'warning',
+            summary: '出口国家已漂移至 SG（基线 JP）',
+            violations: [{ kind: 'drift_country_changed', expected: 'JP', actual: 'SG' }],
+            currentNode: '新加坡 01',
+            currentIp: '203.0.113.12',
+            currentCountry: 'SG',
+            canAdoptBaseline: true,
+            circuitBroken: false,
+            circuitBreakDegraded: false,
+            timestampMs: Date.now(),
+          },
+        ],
+      },
+    }
+    await flushPromises()
+
+    const banner = wrapper.get('[data-testid="exit-guard-banner"]')
+    expect(banner.text()).toContain('AI 出口守卫')
+    expect(wrapper.find('[data-testid="exit-guard-adopt-baseline"]').exists()).toBe(true)
+    expect(wrapper.find('[data-testid="exit-guard-pause-30m"]').exists()).toBe(false)
+
+    await wrapper.get('[data-testid="exit-guard-adopt-baseline"]').trigger('click')
+    await flushPromises()
+    expect(adoptSpy).toHaveBeenCalledWith('guard-ai')
+
+    // Non-drift violation (country_not_allowed) or mixed violation: primary action is Pause 30m + View Details.
+    store.exitGuard.value = {
+      ...store.exitGuard.value,
+      status: {
+        ...store.exitGuard.value.status,
         bannerAlerts: [
           {
             ruleId: 'guard-ai',
@@ -791,35 +826,16 @@ describe('HomeView quick actions: speed area, retest, pin and the group menu', (
       },
     }
     await flushPromises()
+    expect(wrapper.find('[data-testid="exit-guard-adopt-baseline"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="exit-guard-pause-30m"]').exists()).toBe(true)
 
-    const banner = wrapper.get('[data-testid="exit-guard-banner"]')
-    expect(banner.text()).toContain('AI 出口守卫')
-
-    await wrapper.get('[data-testid="exit-guard-adopt-baseline"]').trigger('click')
+    // Secondary action navigates straight to Diagnostics exit guard panel.
+    await wrapper.get('[data-testid="exit-guard-open"]').trigger('click')
     await flushPromises()
-    expect(adoptSpy).toHaveBeenCalledWith('guard-ai')
+    expect(store.page.value).toBe('diagnostics')
 
-    // Re-seed alert and test Pause 30m.
-    store.exitGuard.value = {
-      ...store.exitGuard.value,
-      status: {
-        ...store.exitGuard.value.status,
-        bannerAlerts: [
-          {
-            ruleId: 'guard-ai',
-            ruleName: 'AI 出口守卫',
-            phase: 'alerting',
-            severity: 'warning',
-            summary: '出口漂移',
-            violations: [],
-            canAdoptBaseline: true,
-            circuitBroken: false,
-            circuitBreakDegraded: false,
-            timestampMs: Date.now(),
-          },
-        ],
-      },
-    }
+    // Primary pause 30m action pauses the rule.
+    store.go('home')
     await flushPromises()
     await wrapper.get('[data-testid="exit-guard-pause-30m"]').trigger('click')
     await flushPromises()

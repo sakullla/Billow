@@ -7,7 +7,7 @@ import EditorDialog from './EditorDialog.vue'
 import SettingsRow from './SettingsRow.vue'
 import { tr } from '../../lib/i18n'
 import { useStore } from '../../lib/store'
-import type { LanGuardPolicy, LanGuardSettings } from '../../lib/types'
+import type { LanGuardPolicy, LanGuardSettings, NetworkContext } from '../../lib/types'
 
 defineProps<{ compact?: boolean }>()
 const store = useStore()
@@ -65,6 +65,7 @@ const trustedSummary = computed(() => {
 
 const editorOpen = ref(false)
 const fillingCtx = ref(false)
+const liveContext = ref<NetworkContext | null>(null)
 const initialFormSnapshot = ref('')
 const form = reactive({
   ssids: '',
@@ -80,6 +81,84 @@ const formDirty = computed(() => snapshotForm() !== initialFormSnapshot.value)
 const splitTokens = (raw: string) =>
   Array.from(new Set(raw.split(/[\n,，;；]+/).map((item) => item.trim()).filter(Boolean)))
 
+type TextFieldKey = 'ssids' | 'gateways' | 'cidrs' | 'interfaces' | 'dnsSuffixes'
+interface LiveContextChip {
+  field: TextFieldKey | 'winCategory'
+  label: string
+  value: string
+  display: string
+  clickable: boolean
+}
+
+function winCategoryLabel(cat: string): string {
+  if (cat === 'public') return tr('公用网络')
+  if (cat === 'private') return tr('专用网络')
+  if (cat === 'domain') return tr('域网络')
+  return cat
+}
+
+const liveContextItems = computed<LiveContextChip[]>(() => {
+  const ctx = liveContext.value
+  if (!ctx) return []
+  const items: LiveContextChip[] = []
+  if (ctx.ssid) {
+    items.push({ field: 'ssids', label: 'Wi-Fi', value: ctx.ssid, display: ctx.ssid, clickable: true })
+  }
+  for (const gw of ctx.ipv4_gateways) {
+    items.push({ field: 'gateways', label: tr('网关'), value: gw, display: gw, clickable: true })
+  }
+  for (const cidr of ctx.local_cidrs) {
+    items.push({ field: 'cidrs', label: 'CIDR', value: cidr, display: cidr, clickable: true })
+  }
+  for (const iface of ctx.interface_names) {
+    items.push({ field: 'interfaces', label: tr('网卡'), value: iface, display: iface, clickable: true })
+  }
+  for (const suffix of ctx.dns_suffixes) {
+    items.push({ field: 'dnsSuffixes', label: 'DNS', value: suffix, display: suffix, clickable: true })
+  }
+  if (isWindows.value && ctx.windows_network_category) {
+    const cat = ctx.windows_network_category
+    items.push({
+      field: 'winCategory',
+      label: tr('网络类别'),
+      value: cat,
+      display: winCategoryLabel(cat),
+      clickable: cat === 'private' || cat === 'domain',
+    })
+  }
+  return items
+})
+
+function isContextItemFilled(item: LiveContextChip): boolean {
+  if (item.field === 'winCategory') return item.clickable && form.allowPrivateAndDomain
+  return splitTokens(form[item.field]).includes(item.value)
+}
+
+function toggleContextItem(item: LiveContextChip) {
+  if (!item.clickable) return
+  if (item.field === 'winCategory') {
+    form.allowPrivateAndDomain = !form.allowPrivateAndDomain
+    return
+  }
+  const existing = splitTokens(form[item.field])
+  const next = existing.includes(item.value)
+    ? existing.filter((v) => v !== item.value)
+    : [...existing, item.value]
+  form[item.field] = next.join('\n')
+}
+
+async function refreshLiveContext() {
+  if (fillingCtx.value) return
+  fillingCtx.value = true
+  try {
+    liveContext.value = await store.fetchNetworkContext()
+  } catch {
+    liveContext.value = null
+  } finally {
+    fillingCtx.value = false
+  }
+}
+
 function openEditor() {
   const s = settings.value
   form.ssids = s.trusted_ssids.join('\n')
@@ -90,27 +169,7 @@ function openEditor() {
   form.allowPrivateAndDomain = s.allow_private_and_domain
   initialFormSnapshot.value = snapshotForm()
   editorOpen.value = true
-}
-
-function appendUnique(existing: string, items: string[]): string {
-  const merged = Array.from(new Set([...splitTokens(existing), ...items.filter(Boolean)]))
-  return merged.join('\n')
-}
-
-async function fillCurrentNetwork() {
-  if (fillingCtx.value) return
-  fillingCtx.value = true
-  try {
-    const ctx = await store.fetchNetworkContext()
-    if (!ctx) return
-    if (ctx.ssid) form.ssids = appendUnique(form.ssids, [ctx.ssid])
-    if (ctx.ipv4_gateways.length) form.gateways = appendUnique(form.gateways, ctx.ipv4_gateways)
-    if (ctx.local_cidrs.length) form.cidrs = appendUnique(form.cidrs, ctx.local_cidrs)
-    if (ctx.interface_names.length) form.interfaces = appendUnique(form.interfaces, ctx.interface_names)
-    if (ctx.dns_suffixes.length) form.dnsSuffixes = appendUnique(form.dnsSuffixes, ctx.dns_suffixes)
-  } finally {
-    fillingCtx.value = false
-  }
+  void refreshLiveContext()
 }
 
 async function saveTrustedList() {
@@ -192,17 +251,41 @@ onMounted(() => {
       @close="editorOpen = false"
     >
       <div class="form-stack" data-testid="lan-guard-trusted-dialog">
-        <div class="lg-ctx-bar">
-          <span class="muted small">{{ tr('可一键填入当前实时网络上下文') }}</span>
-          <button
-            type="button"
-            class="btn sm tonal"
-            :disabled="fillingCtx"
-            data-testid="lan-guard-fill-current"
-            @click="fillCurrentNetwork"
-          >
-            <Icon name="plus" :size="13" />{{ tr('填入当前网络') }}
-          </button>
+        <div class="lg-ctx-box small" data-testid="lan-guard-live-context">
+          <div class="lg-ctx-bar">
+            <span class="muted">
+              {{ liveContextItems.length ? tr('点击下方任意检测项即可精准填入') : tr('暂未检测到可用网络上下文') }}
+            </span>
+            <button
+              type="button"
+              class="icon-btn xs"
+              :disabled="fillingCtx"
+              :title="tr('刷新当前网络状态')"
+              :aria-label="tr('刷新当前网络状态')"
+              data-testid="lan-guard-refresh-ctx"
+              @click="refreshLiveContext"
+            >
+              <Icon name="refresh" :size="13" :class="{ spin: fillingCtx }" />
+            </button>
+          </div>
+          <div v-if="liveContextItems.length" class="lg-ctx-chips">
+            <button
+              v-for="item in liveContextItems"
+              :key="`${item.field}:${item.value}`"
+              type="button"
+              class="chip-btn lg-ctx-chip"
+              :class="{ active: isContextItemFilled(item) }"
+              :disabled="!item.clickable"
+              :aria-pressed="item.clickable ? isContextItemFilled(item) : undefined"
+              data-testid="lan-guard-ctx-chip"
+              :data-ctx-field="item.field"
+              :data-ctx-value="item.value"
+              @click="toggleContextItem(item)"
+            >
+              <span class="muted">{{ item.label }}</span>
+              <span class="mono">{{ item.display }}</span>
+            </button>
+          </div>
         </div>
 
         <label class="field">
@@ -229,29 +312,51 @@ onMounted(() => {
             <textarea v-model="form.dnsSuffixes" class="input mono" rows="2" placeholder="home.local" data-testid="lan-guard-dns-suffixes" />
           </label>
         </div>
-        <label v-if="isWindows" class="lg-check">
-          <input v-model="form.allowPrivateAndDomain" type="checkbox" data-testid="lan-guard-win-private" />
-          <span>{{ tr('自动信任 Windows 专用网络与域网络') }}</span>
-        </label>
+        <div v-if="isWindows" class="lg-toggle-row">
+          <div class="grow">
+            <div class="small strong">{{ tr('自动信任 Windows 专用网络与域网络') }}</div>
+          </div>
+          <Toggle
+            :model-value="form.allowPrivateAndDomain"
+            :label="tr('自动信任 Windows 专用网络与域网络')"
+            data-testid="lan-guard-win-private"
+            @update:model-value="(on) => { form.allowPrivateAndDomain = on }"
+          />
+        </div>
       </div>
     </EditorDialog>
   </div>
 </template>
 
 <style scoped>
+.lg-ctx-box {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  background: var(--sunken);
+}
 .lg-ctx-bar {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 8px;
-  flex-wrap: wrap;
 }
-.lg-check {
+.lg-ctx-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+.lg-ctx-chip {
   display: inline-flex;
   align-items: center;
-  gap: 8px;
-  font-size: var(--text-sm);
-  color: var(--text);
-  cursor: pointer;
+  gap: 6px;
+}
+.lg-toggle-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 4px 0;
 }
 </style>

@@ -38,7 +38,7 @@ describe('R42 language setting', () => {
       await settle(80)
       expectEnglish(`page ${page}`)
     }
-    for (const tab of ['general', 'appearance', 'proxy', 'kernel', 'tun', 'network', 'nodes', 'behavior', 'backup', 'about', 'dns']) {
+    for (const tab of ['general', 'appearance', 'proxy', 'developer', 'kernel', 'tun', 'network', 'nodes', 'behavior', 'backup', 'about', 'dns']) {
       store.go('settings')
       store.settingsTab.value = tab
       await settle(80)
@@ -81,6 +81,11 @@ describe('R42 language setting', () => {
 
     store.go('rules')
     await settle(80)
+    await wrapper.get('[data-testid="rules-tab-apps"]').trigger('click')
+    await vi.dynamicImportSettled()
+    await settle(80)
+    expectEnglish('Rules › Apps workspace')
+
     await wrapper.get('[data-testid="rules-tab-custom"]').trigger('click')
     await vi.dynamicImportSettled()
     await settle(120)

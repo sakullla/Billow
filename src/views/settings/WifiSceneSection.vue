@@ -467,25 +467,41 @@ function valuePlaceholder(kind: SceneConditionKind): string {
   }
 }
 
-function liveSuggestionsFor(kind: SceneConditionKind): string[] {
-  const ctx = effectiveContext.value
-  switch (kind) {
-    case 'wifi_ssid':
-      return ctx.ssid ? [ctx.ssid] : []
-    case 'ipv4_gateway':
-      return ctx.ipv4_gateways
-    case 'local_cidr':
-      return ctx.local_cidrs
-    case 'interface_name':
-      return ctx.interface_names
-    case 'dns_suffix':
-      return ctx.dns_suffixes
-    case 'windows_network_category':
-      return ctx.windows_network_category ? [ctx.windows_network_category] : ctx.windows_network_categories
-    default:
-      return []
-  }
+interface LiveContextItem {
+  kind: SceneConditionKind
+  label: string
+  value: string
+  display: string
 }
+
+const liveContextItems = computed<LiveContextItem[]>(() => {
+  const ctx = effectiveContext.value
+  const items: LiveContextItem[] = []
+  if (ctx.ssid) {
+    items.push({ kind: 'wifi_ssid', label: 'Wi-Fi', value: ctx.ssid, display: ctx.ssid })
+  }
+  for (const gw of ctx.ipv4_gateways) {
+    items.push({ kind: 'ipv4_gateway', label: tr('网关'), value: gw, display: gw })
+  }
+  for (const cidr of ctx.local_cidrs) {
+    items.push({ kind: 'local_cidr', label: 'CIDR', value: cidr, display: cidr })
+  }
+  for (const iface of ctx.interface_names) {
+    items.push({ kind: 'interface_name', label: tr('网卡'), value: iface, display: iface })
+  }
+  for (const suffix of ctx.dns_suffixes) {
+    items.push({ kind: 'dns_suffix', label: 'DNS', value: suffix, display: suffix })
+  }
+  if (isWindows.value && ctx.windows_network_category) {
+    items.push({
+      kind: 'windows_network_category',
+      label: tr('网络类别'),
+      value: ctx.windows_network_category,
+      display: winCategoryLabel(ctx.windows_network_category),
+    })
+  }
+  return items
+})
 
 const liveContextSummary = computed(() => {
   const ctx = effectiveContext.value
@@ -634,20 +650,60 @@ function addDraftSubCondition() {
   ruleError.value = null
 }
 
-function fillLiveContextIntoDraft() {
-  const kind = draftCondition.value
-  if (kind === 'wifi_ssid') {
-    for (const s of liveSuggestionsFor('wifi_ssid')) addDraftSsid(s)
+function isLiveItemSelected(item: LiveContextItem): boolean {
+  if (draftCondition.value === 'composite') {
+    if (draftSubKind.value === item.kind) {
+      const tokens = draftSubValue.value
+        .split(/[,，;；]+/)
+        .map((s) => s.trim())
+        .filter(Boolean)
+      if (tokens.includes(item.value)) return true
+    }
+    return draftSubConditions.value.some((sub) => sub.kind === item.kind && sub.values.includes(item.value))
+  }
+  if (draftCondition.value !== item.kind) return false
+  if (item.kind === 'wifi_ssid') return draftSsids.value.includes(item.value)
+  return draftValues.value.includes(item.value)
+}
+
+function applyLiveContextItem(item: LiveContextItem) {
+  ruleError.value = null
+  if (draftCondition.value === 'composite') {
+    if (draftSubKind.value !== item.kind) {
+      draftSubKind.value = item.kind
+      draftSubValue.value = item.value
+      return
+    }
+    const tokens = draftSubValue.value
+      .split(/[,，;；]+/)
+      .map((s) => s.trim())
+      .filter(Boolean)
+    const next = tokens.includes(item.value)
+      ? tokens.filter((v) => v !== item.value)
+      : [...tokens, item.value]
+    draftSubValue.value = next.join(', ')
     return
   }
-  if (conditionNeedsValues(kind)) {
-    for (const v of liveSuggestionsFor(kind)) addDraftValue(v)
+  if (draftCondition.value !== item.kind) {
+    draftCondition.value = item.kind
+    draftValues.value = []
+    draftValueInput.value = ''
+    draftSsids.value = []
+    draftSsidInput.value = ''
+  }
+  if (item.kind === 'wifi_ssid') {
+    draftSsids.value = draftSsids.value.includes(item.value)
+      ? draftSsids.value.filter((s) => s !== item.value)
+      : [...draftSsids.value, item.value]
     return
   }
-  if (kind === 'composite') {
-    const suggestions = liveSuggestionsFor(draftSubKind.value)
-    if (suggestions.length) draftSubValue.value = suggestions.join(', ')
+  if (item.kind === 'windows_network_category') {
+    toggleWinCategory(item.value as WindowsNetworkCategory)
+    return
   }
+  draftValues.value = draftValues.value.includes(item.value)
+    ? draftValues.value.filter((v) => v !== item.value)
+    : [...draftValues.value, item.value]
 }
 
 function addDraftNodeSelection() {
@@ -1026,17 +1082,37 @@ onMounted(() => {
           />
         </div>
 
-        <div v-if="isDesktopScene && liveContextSummary" class="scene-live-ctx small" data-testid="scene-rule-live-context">
-          <span class="muted mono grow">{{ liveContextSummary }}</span>
-          <button
-            v-if="liveSuggestionsFor(draftCondition === 'composite' ? draftSubKind : draftCondition).length"
-            type="button"
-            class="btn ghost sm"
-            data-testid="scene-rule-fill-live"
-            @click="fillLiveContextIntoDraft"
-          >
-            {{ tr('填入当前网络') }}
-          </button>
+        <div v-if="isDesktopScene && liveContextItems.length" class="scene-live-ctx small" data-testid="scene-rule-live-context">
+          <div class="scene-live-ctx-head">
+            <span class="muted">{{ tr('点击下方任意检测项即可精准填入') }}</span>
+            <button
+              type="button"
+              class="icon-btn xs"
+              :title="tr('刷新当前网络状态')"
+              :aria-label="tr('刷新当前网络状态')"
+              data-testid="scene-rule-refresh-ctx"
+              @click="refreshNetworkContext"
+            >
+              <Icon name="refresh" :size="13" />
+            </button>
+          </div>
+          <div class="wifi-ssid-chips">
+            <button
+              v-for="item in liveContextItems"
+              :key="`${item.kind}:${item.value}`"
+              type="button"
+              class="chip-btn scene-ctx-chip"
+              :class="{ active: isLiveItemSelected(item) }"
+              :aria-pressed="isLiveItemSelected(item)"
+              data-testid="scene-ctx-chip"
+              :data-ctx-kind="item.kind"
+              :data-ctx-value="item.value"
+              @click="applyLiveContextItem(item)"
+            >
+              <span class="muted">{{ item.label }}</span>
+              <span class="mono">{{ item.display }}</span>
+            </button>
+          </div>
         </div>
 
         <div v-if="draftCondition === 'wifi_ssid'" class="field">
@@ -1383,12 +1459,22 @@ onMounted(() => {
 }
 .scene-live-ctx {
   display: flex;
-  align-items: center;
+  flex-direction: column;
   gap: 8px;
-  flex-wrap: wrap;
-  padding: 6px 10px;
+  padding: 10px 12px;
   border-radius: var(--radius-control);
   background: var(--sunken);
+}
+.scene-live-ctx-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+.scene-ctx-chip {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 .wifi-ssid-form {
   display: flex;

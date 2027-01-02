@@ -43,6 +43,20 @@ const desktopTakeover = computed(() => !store.isAndroid.value && !store.isIos.va
 const isWindowsDesktop = computed(() => desktopTakeover.value && store.isWindows.value && !serverMode.value)
 const persistentEnabled = computed(() => Boolean(store.snapshot.value.settings.persistent_kill_switch))
 const offlineLanWhitelist = computed(() => Boolean(store.snapshot.value.settings.kill_switch_offline_lan_whitelist))
+const unlockRowRevealed = ref(false)
+watch(
+  () => store.settingsFocus.value,
+  (focus) => {
+    if (focus === 'emergency-unlock-all') unlockRowRevealed.value = true
+  },
+  { immediate: true },
+)
+const showPersistentControls = computed(
+  () => persistentEnabled.value || Boolean(persistentStatus.value?.active),
+)
+const showEmergencyUnlockRow = computed(
+  () => showPersistentControls.value || unlockRowRevealed.value || Boolean(unlockReport.value),
+)
 const tunRequired = computed(() => desktopTakeover.value && !store.snapshot.value.tun)
 const blocked = computed(() => !supported.value || tunRequired.value)
 
@@ -246,7 +260,7 @@ watch(isWindowsDesktop, (win) => {
     </SettingsRow>
 
     <SettingsRow
-      v-if="persistentEnabled"
+      v-if="showPersistentControls"
       nested
       :title="tr('离线阻断时放行内网白名单')"
       :description="tr('仅放行全局内网白名单交集，DNS 与阻止规则仍优先')"
@@ -263,6 +277,7 @@ watch(isWindowsDesktop, (win) => {
     </SettingsRow>
 
     <SettingsRow
+      v-if="showEmergencyUnlockRow"
       nested
       :title="tr('紧急解除网络锁')"
       :description="tr('清除全部持久化 WFP 规则并恢复联网')"

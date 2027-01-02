@@ -266,13 +266,15 @@ describe('BackupSection', () => {
     })
     expect(find('[data-testid="backup-snapshot-note"]').textContent).toContain('保护快照')
 
-    // Switch to selective restore mode.
+    // Switch to selective restore mode: uses Billow Toggle switches with zero native checkboxes.
     await click('backup-restore-mode-selective')
+    expect(document.querySelectorAll('[data-testid="backup-restore-diff"] input[type="checkbox"]')).toHaveLength(0)
 
-    // Uncheck every checked category to verify empty-selection guard.
-    for (const checkbox of document.querySelectorAll<HTMLInputElement>('[data-testid^="restore-category-"]')) {
-      if (checkbox.checked) {
-        checkbox.click()
+    // Turn off every checked category toggle to verify empty-selection guard.
+    for (const toggle of document.querySelectorAll<HTMLButtonElement>('[data-testid^="restore-category-"]')) {
+      expect(toggle.getAttribute('role')).toBe('switch')
+      if (toggle.getAttribute('aria-checked') === 'true') {
+        toggle.click()
         await flushPromises()
       }
     }
@@ -280,7 +282,7 @@ describe('BackupSection', () => {
     expect((find('[data-testid="backup-confirm-restore"]') as HTMLButtonElement).disabled).toBe(true)
 
     // Select only profiles and pick keep_copy policy.
-    find<HTMLInputElement>('[data-testid="restore-category-profiles"]').click()
+    find<HTMLButtonElement>('[data-testid="restore-category-profiles"]').click()
     await flushPromises()
     await click('restore-policy-keep-copy')
     await click('backup-confirm-restore')
@@ -343,14 +345,19 @@ describe('BackupSection', () => {
       expect(itemsText).toContain('MCP 偏好')
     })
 
-    // After restore finishes, three-phase restore journal status banner is displayed.
+    // After restore finishes, three-phase restore journal status banner displays step progress and can be dismissed.
     await click('backup-confirm-restore')
     await vi.waitFor(() => {
       const journal = find('[data-testid="restore-journal-status"]')
       expect(journal.getAttribute('data-restore-phase')).toBe('rolled_back')
       expect(journal.textContent).toContain('已自动回滚至保护快照')
       expect(journal.textContent).toContain('snap-protect-1')
+      expect(journal.querySelectorAll('[data-testid="restore-journal-steps"] li')).toHaveLength(3)
     })
+
+    // Dismissing hides the completed/rolled-back banner cleanly.
+    await click('restore-journal-dismiss')
+    expect(document.querySelector('[data-testid="restore-journal-status"]')).toBeNull()
   })
 
   it('stays silent when desktop sanitized export dialog is cancelled and downloads JSON file in billow-server mode (R1, R12)', async () => {

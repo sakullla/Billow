@@ -3,8 +3,6 @@ import { computed, inject, ref } from 'vue'
 import Modal from '../../components/Modal.vue'
 import Segmented from '../../components/Segmented.vue'
 import Toggle from '../../components/Toggle.vue'
-import CliShimsSection from '../../components/settings/CliShimsSection.vue'
-import McpServerSection from '../../components/settings/McpServerSection.vue'
 import SettingsRow from '../../components/settings/SettingsRow.vue'
 import SettingsSection from '../../components/settings/SettingsSection.vue'
 import { t, tr } from '../../lib/i18n'
@@ -34,19 +32,6 @@ const autoConnectDescription = computed(() => {
   return tr('连续失败后停止重试并恢复系统代理')
 })
 const desktopWindow = computed(() => Boolean(app.value && !isMobile.value && !serverMode.value))
-const showCliShims = computed(() => !isMobile.value && !serverMode.value)
-const showMcpServer = computed(() => !isMobile.value)
-const devToolsCustomCount = computed(() => {
-  let count = 0
-  if (showCliShims.value && (store.cliShims.value.pathEnabled || store.cliShims.value.shims.length > 0)) count += 1
-  if (showMcpServer.value && (store.mcpStatus.value.httpEnabled || store.mcpStatus.value.permissionTier !== 'readonly')) count += 1
-  return count
-})
-const devToolsSummary = computed(() =>
-  showCliShims.value
-    ? tr('CLI 命令托管与 MCP 运维服务')
-    : tr('MCP 运维服务（仅回环 HTTP 与权限控制）'),
-)
 const confirmDisableCustomNodes = ref(false)
 const confirmDisableTailscale = ref(false)
 
@@ -236,18 +221,6 @@ function confirmDisableTailscaleAction() {
       data-testid="settings-shortcuts"
       @open="openShortcuts()"
     />
-  </SettingsSection>
-
-  <SettingsSection
-    v-if="showMcpServer"
-    collapsible
-    :title="tr('开发者与自动化')"
-    :custom-count="devToolsCustomCount"
-    :summary="devToolsSummary"
-    data-testid="general-dev-tools"
-  >
-    <CliShimsSection v-if="showCliShims" :compact="compact" />
-    <McpServerSection :compact="compact" />
   </SettingsSection>
 
   <Modal

@@ -782,17 +782,44 @@ describe('RulesView & ConnectionsView linkage, overview bar & batch disconnect (
     })
     await flushPromises()
 
-    // Diagnostics panel renders structured attribution events on Rust kernel in details view.
+    // Diagnostics summary bar starts collapsed (low interference) and expands on click with reason filters (R6).
     await vi.waitFor(() => {
       expect(rustWrapper.find('[data-testid="conn-diagnostics-panel"]').exists()).toBe(true)
     })
+    expect(rustWrapper.find('[data-testid="conn-diag-drawer"]').exists()).toBe(false)
+    await rustWrapper.get('[data-testid="conn-diag-toggle"]').trigger('click')
+    await flushPromises()
+    expect(rustWrapper.find('[data-testid="conn-diag-drawer"]').exists()).toBe(true)
 
-    // Open filter drawer and switch to Process Tree view.
+    // Open filter drawer and switch to Process Tree view: verify true tree expand/collapse, natural-language labels & ··· menu.
     await rustWrapper.get('[data-testid="toggle-conn-filters"]').trigger('click')
     await flushPromises()
     await rustWrapper.get('[data-testid="connection-view-mode"] [data-value="process-tree"]').trigger('click')
     await flushPromises()
-    expect(rustWrapper.find('[data-testid="connection-process-tree"]').exists()).toBe(true)
+    const tree = rustWrapper.get('[data-testid="connection-process-tree"]')
+    expect(tree.find('[data-testid="pt-filter-segmented"]').exists()).toBe(true)
+    expect(tree.find('[data-testid="pt-only-conns"]').attributes('role')).toBe('switch')
+    expect(tree.text()).not.toContain('墓碑')
+    expect(tree.text()).not.toContain('已退出桥接')
+
+    // Collapse & expand a parent node if present and verify ··· row menu opens.
+    const toggleBtn = tree.find('[data-testid^="pt-toggle-"]')
+    if (toggleBtn.exists()) {
+      const beforeCount = tree.findAll('[data-testid^="pt-node-"]').length
+      await toggleBtn.trigger('click')
+      await flushPromises()
+      const collapsedCount = tree.findAll('[data-testid^="pt-node-"]').length
+      expect(collapsedCount).toBeLessThan(beforeCount)
+      await toggleBtn.trigger('click')
+      await flushPromises()
+      expect(tree.findAll('[data-testid^="pt-node-"]').length).toBe(beforeCount)
+    }
+    const moreBtn = tree.find('[data-testid^="pt-more-"]')
+    if (moreBtn.exists()) {
+      await moreBtn.trigger('click')
+      await flushPromises()
+      expect(document.body.querySelectorAll('[role="menuitem"]').length).toBeGreaterThanOrEqual(1)
+    }
 
     // Mihomo edition degrades gracefully without crashing.
     localStorage.clear()
