@@ -6614,6 +6614,156 @@ export function normalizeCliShimsConfig(raw: unknown): CliShimsConfig {
   }
 }
 
+export interface CliShimSyncReport {
+  shimsDir: string
+  billowSha256: string
+  created: string[]
+  updated: string[]
+  unchanged: string[]
+  removed: string[]
+}
+
+export interface CliShimSyncResult {
+  available: boolean
+  ok: boolean
+  ipcSynced: boolean
+  cliBinary: string | null
+  report: CliShimSyncReport | null
+  error: string | null
+}
+
+export interface CliShimPathStatus {
+  shimsDir: string
+  pathEnabled: boolean
+  inUserPath: boolean
+  firstInUserPath: boolean
+  inProcessPath: boolean
+  firstInProcessPath: boolean
+}
+
+export interface CliShimDoctorShim {
+  name: string
+  enabled: boolean
+  shimPath: string
+  fileExists: boolean
+  checksumOk: boolean
+  sha256: string | null
+  targetResolved: boolean
+  resolvedTarget: string | null
+  systemPathShadow: string | null
+  processPathShadow: string | null
+}
+
+export interface CliShimDoctorIssue {
+  severity: 'error' | 'warning' | 'info' | string
+  code: string
+  shim: string | null
+  shadowedBy: string | null
+  message: string
+}
+
+export interface CliShimDoctorReport {
+  available: boolean
+  ok: boolean
+  cliBinary: string | null
+  shimsDir: string
+  billowBinary: string
+  billowSha256: string
+  ipcReachable: boolean
+  pathStatus: CliShimPathStatus | null
+  shims: CliShimDoctorShim[]
+  issues: CliShimDoctorIssue[]
+  error: string | null
+}
+
+export function normalizeCliShimSyncResult(raw: unknown): CliShimSyncResult {
+  const value = obj(raw)
+  const reportRaw = value.report && typeof value.report === 'object' ? obj(value.report) : null
+  const report: CliShimSyncReport | null = reportRaw
+    ? {
+        shimsDir: str(reportRaw.shimsDir ?? reportRaw.shims_dir),
+        billowSha256: str(reportRaw.billowSha256 ?? reportRaw.billow_sha256),
+        created: strings(reportRaw.created),
+        updated: strings(reportRaw.updated),
+        unchanged: strings(reportRaw.unchanged),
+        removed: strings(reportRaw.removed),
+      }
+    : null
+  return {
+    available: value.available !== false,
+    ok: value.ok === true,
+    ipcSynced: value.ipcSynced === true || value.ipc_synced === true,
+    cliBinary: optStr(value.cliBinary ?? value.cli_binary),
+    report,
+    error: optStr(value.error),
+  }
+}
+
+export function normalizeCliShimDoctorReport(raw: unknown): CliShimDoctorReport {
+  const value = obj(raw)
+  const psRaw =
+    (value.pathStatus ?? value.path_status) && typeof (value.pathStatus ?? value.path_status) === 'object'
+      ? obj(value.pathStatus ?? value.path_status)
+      : null
+  const pathStatus: CliShimPathStatus | null = psRaw
+    ? {
+        shimsDir: str(psRaw.shimsDir ?? psRaw.shims_dir),
+        pathEnabled: psRaw.pathEnabled === true || psRaw.path_enabled === true,
+        inUserPath: psRaw.inUserPath === true || psRaw.in_user_path === true,
+        firstInUserPath: psRaw.firstInUserPath === true || psRaw.first_in_user_path === true,
+        inProcessPath: psRaw.inProcessPath === true || psRaw.in_process_path === true,
+        firstInProcessPath: psRaw.firstInProcessPath === true || psRaw.first_in_process_path === true,
+      }
+    : null
+  const shims: CliShimDoctorShim[] = list(value.shims)
+    .map((item): CliShimDoctorShim | null => {
+      const s = obj(item)
+      const name = str(s.name).trim()
+      if (!name) return null
+      return {
+        name,
+        enabled: s.enabled !== false,
+        shimPath: str(s.shimPath ?? s.shim_path),
+        fileExists: s.fileExists === true || s.file_exists === true,
+        checksumOk: s.checksumOk === true || s.checksum_ok === true,
+        sha256: optStr(s.sha256),
+        targetResolved: s.targetResolved === true || s.target_resolved === true,
+        resolvedTarget: optStr(s.resolvedTarget ?? s.resolved_target),
+        systemPathShadow: optStr(s.systemPathShadow ?? s.system_path_shadow),
+        processPathShadow: optStr(s.processPathShadow ?? s.process_path_shadow),
+      }
+    })
+    .filter((item): item is CliShimDoctorShim => item !== null)
+  const issues: CliShimDoctorIssue[] = list(value.issues)
+    .map((item): CliShimDoctorIssue | null => {
+      const i = obj(item)
+      const message = str(i.message).trim()
+      const code = str(i.code).trim()
+      if (!message && !code) return null
+      return {
+        severity: str(i.severity) || 'info',
+        code,
+        shim: optStr(i.shim),
+        shadowedBy: optStr(i.shadowedBy ?? i.shadowed_by),
+        message,
+      }
+    })
+    .filter((item): item is CliShimDoctorIssue => item !== null)
+  return {
+    available: value.available !== false,
+    ok: value.ok === true,
+    cliBinary: optStr(value.cliBinary ?? value.cli_binary),
+    shimsDir: str(value.shimsDir ?? value.shims_dir),
+    billowBinary: str(value.billowBinary ?? value.billow_binary),
+    billowSha256: str(value.billowSha256 ?? value.billow_sha256),
+    ipcReachable: value.ipcReachable === true || value.ipc_reachable === true,
+    pathStatus,
+    shims,
+    issues,
+    error: optStr(value.error),
+  }
+}
+
 // --- R11: MCP Server & Interactive High-Risk Confirmation ---
 
 export type McpPermissionTier = 'readonly' | 'controlled_write' | 'full_ops'

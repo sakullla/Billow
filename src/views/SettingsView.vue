@@ -145,6 +145,18 @@ function summary(id: CategoryId): string {
       return s.settings.dns_override ? tr('已覆写') : ''
     case 'tailscale':
       return tailscale.value.label
+    case 'developer': {
+      const parts: string[] = []
+      if (store.mcpStatus.value.httpRunning) parts.push('MCP')
+      const activeShims = store.cliShims.value.shims.filter((item) => item.enabled).length
+      if (!webSession?.isServerMode.value && activeShims > 0) parts.push(`${activeShims} CLI`)
+      const activeInbounds = (s.settings.custom_inbounds ?? []).filter((item) => item.enabled).length
+      if (activeInbounds > 0) parts.push(tr('{0} 个入口', { 0: activeInbounds }))
+      if (!webSession?.isServerMode.value && platform.value.windows && s.settings.wsl_proxy?.enabled) {
+        parts.push('WSL 2')
+      }
+      return parts.slice(0, 2).join(' · ')
+    }
     case 'kernel': {
       const { ready, label, version } = kernel.value
       if (ready === false) return tr('未安装')
@@ -387,6 +399,7 @@ const CATEGORY_TONES: Record<string, string> = {
   dns: 'amber',
   nodes: 'violet',
   tailscale: 'neutral',
+  developer: 'accent',
   kernel: 'violet',
   backup: 'cyan',
   about: 'neutral',

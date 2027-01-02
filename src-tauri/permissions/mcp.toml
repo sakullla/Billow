@@ -9,6 +9,21 @@ description = "Saves persisted CLI command shim configuration."
 commands.allow = ["set_cli_shims"]
 
 [[permission]]
+identifier = "allow-run-cli-shim-sync"
+description = "Invokes bundled billow CLI to synchronize shim binaries with persisted configuration."
+commands.allow = ["run_cli_shim_sync"]
+
+[[permission]]
+identifier = "allow-run-cli-shim-doctor"
+description = "Invokes bundled billow CLI to run structured shim PATH, checksum, and shadowing diagnostics."
+commands.allow = ["run_cli_shim_doctor"]
+
+[[permission]]
+identifier = "allow-snapshot-static-app-proxy"
+description = "Snapshots an active profile or provider node into a cross-subscription static app proxy."
+commands.allow = ["snapshot_static_app_proxy"]
+
+[[permission]]
 identifier = "allow-mcp-status"
 description = "Reads MCP server status, masked token, and client configuration snippets."
 commands.allow = ["mcp_status"]

@@ -90,7 +90,9 @@ import {
   type BandwidthTestResult,
   type BandwidthUpload,
   type CategoryDiff,
+  type CliShimDoctorReport,
   type CliShimsConfig,
+  type CliShimSyncResult,
   type CompositeConfig,
   type ConnectionDiagnosticsQuery,
   type ConnectionDiagnosticsSnapshotView,
@@ -7325,6 +7327,59 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
     async appRuleDegradations(): Promise<AppRuleDegradation[]> {
       return buildDemoAppRuleDegradations(state.settings.app_routing ?? defaultAppRoutingConfig())
     },
+    async snapshotStaticAppProxy(
+      nodeName: string,
+      alias?: string | null,
+      sourceProfile?: string | null,
+    ) {
+      const targetName = nodeName.trim()
+      if (!targetName) throw new Error('节点名称不能为空')
+      const cfg = normalizeAppRoutingConfig(state.settings.app_routing ?? defaultAppRoutingConfig())
+      const staticProxies = cfg.static_proxies ?? (cfg.static_proxies = [])
+      if (staticProxies.length >= 64) {
+        throw new Error('跨订阅静态节点数量不能超过 64 个')
+      }
+      const finalName = alias?.trim() || targetName
+      if (staticProxies.some((sp) => sp.name.trim().toLowerCase() === finalName.toLowerCase())) {
+        throw new Error(`跨订阅静态节点名称「${finalName}」已存在，请更换别名`)
+      }
+      const activeProfile = state.profiles.find((p) => p.current)
+      const matchedNode = state.node_catalog
+        .flatMap((group) => group.nodes)
+        .find((node) => node.name === targetName)
+      const matchedCustom = state.custom_nodes.nodes.find((node) => node.name === targetName)
+      if (!matchedNode && !matchedCustom) {
+        throw new Error(`未在当前配置或节点缓存中找到节点「${targetName}」的完整定义`)
+      }
+      const protocol = matchedCustom?.protocol || matchedNode?.node_type || 'vless'
+      const slug = finalName.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 28) || 'node'
+      let id = `static-proxy-${slug}`
+      let suffix = 2
+      while (staticProxies.some((sp) => sp.id === id)) {
+        id = `static-proxy-${slug}-${suffix++}`
+      }
+      const rawYaml = matchedCustom?.raw_yaml?.trim()
+        ? matchedCustom.raw_yaml.replace(/^name\s*:.*$/m, `name: ${finalName}`)
+        : [
+            `name: ${finalName}`,
+            `type: ${protocol}`,
+            `server: ${slug}.demo.invalid`,
+            `port: 443`,
+          ].join('\n')
+      staticProxies.push({
+        id,
+        name: finalName,
+        source_profile: sourceProfile?.trim() || activeProfile?.name || '',
+        raw_yaml: rawYaml,
+      })
+      state.settings = {
+        ...state.settings,
+        app_routing: JSON.parse(JSON.stringify(cfg)),
+      }
+      syncDemoInboundSummaries()
+      markSyncDirty()
+      return done(180)
+    },
 
     // --- R4 & R5: Custom Local Inbounds, WSL 2 Proxy & Windows Firewall ---
     async getCustomInbounds(): Promise<CustomInbound[]> {
@@ -7881,6 +7936,68 @@ export function createDemoBackend(options: DemoOptions = {}): Backend {
       cliShimsListeners.forEach((handler) => handler(next))
       markSyncDirty()
       return next
+    },
+    async runCliShimSync(): Promise<CliShimSyncResult> {
+      const shims = demoCliShims.shims.map((item) => item.name)
+      return {
+        available: true,
+        ok: true,
+        ipcSynced: true,
+        cliBinary: 'billow',
+        report: {
+          shimsDir: '~/.billow/shims',
+          billowSha256: 'demo-sha256-0123456789abcdef',
+          created: [],
+          updated: [],
+          unchanged: shims,
+          removed: [],
+        },
+        error: null,
+      }
+    },
+    async runCliShimDoctor(): Promise<CliShimDoctorReport> {
+      const shimsDir = '~/.billow/shims'
+      const issues: CliShimDoctorReport['issues'] = []
+      if (demoCliShims.shims.length > 0 && !demoCliShims.pathEnabled) {
+        issues.push({
+          severity: 'error',
+          code: 'path_not_enabled',
+          shim: null,
+          shadowedBy: null,
+          message: `shims 目录 ${shimsDir} 未加入用户 PATH，请运行 \`billow shim path enable\``,
+        })
+      }
+      return {
+        available: true,
+        ok: issues.every((item) => item.severity !== 'error'),
+        cliBinary: 'billow',
+        shimsDir,
+        billowBinary: 'billow',
+        billowSha256: 'demo-sha256-0123456789abcdef',
+        ipcReachable: true,
+        pathStatus: {
+          shimsDir,
+          pathEnabled: demoCliShims.pathEnabled,
+          inUserPath: demoCliShims.pathEnabled,
+          firstInUserPath: demoCliShims.pathEnabled,
+          inProcessPath: demoCliShims.pathEnabled,
+          firstInProcessPath: demoCliShims.pathEnabled,
+        },
+        shims: demoCliShims.shims.map((entry) => ({
+          name: entry.name,
+          enabled: entry.enabled,
+          shimPath: `${shimsDir}/${entry.name}`,
+          fileExists: true,
+          checksumOk: true,
+          sha256: 'demo-sha256-0123456789abcdef',
+          targetResolved: true,
+          resolvedTarget: `/usr/local/bin/${entry.name}`,
+          systemPathShadow: null,
+          processPathShadow: null,
+        })),
+        issues,
+        error: null,
+      }
     },
     async onCliShimsChanged(handler) {
       cliShimsListeners.add(handler)

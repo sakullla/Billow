@@ -4,6 +4,7 @@ import { paneOf, type CategoryId } from '../../lib/settings/catalog'
 import AboutPane from './AboutPane.vue'
 import AppearancePane from './AppearancePane.vue'
 import DataPane from './DataPane.vue'
+import DeveloperPane from './DeveloperPane.vue'
 import DnsPane from './DnsPane.vue'
 import GeneralPane from './GeneralPane.vue'
 import KernelPane from './KernelPane.vue'
@@ -32,6 +33,7 @@ const PANES: Record<CategoryId, Component> = {
   stats: StatsPane,
   dns: DnsPane,
   tailscale: TailscalePane,
+  developer: DeveloperPane,
   kernel: KernelPane,
   backup: DataPane,
   about: AboutPane,

@@ -11661,6 +11661,93 @@ fn app_rule_degradations(app: AppHandle) -> Vec<app_rules::AppRuleDegradation> {
     with_profile(&app, |session| session.book.app_rule_degradations())
 }
 
+#[tauri::command(async)]
+fn snapshot_static_app_proxy(
+    app: AppHandle,
+    node_name: String,
+    alias: Option<String>,
+    source_profile: Option<String>,
+) -> Result<ProfileSnapshot, String> {
+    let target_name = node_name.trim().to_string();
+    if target_name.is_empty() {
+        return Err("节点名称不能为空".to_string());
+    }
+    let snapshot = with_session_result(&app, |session| {
+        let ProfileSession {
+            book,
+            runtime,
+            proxy,
+            tun,
+            vpn,
+        } = session;
+        let (_, provider_home) = runtime.rule_provider_home();
+        let snap = book.snapshot();
+        let requested_profile = source_profile
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+
+        let mut found_mapping: Option<serde_yaml::Mapping> = None;
+        let mut resolved_profile_name = String::new();
+
+        if let Some(profile_ref) = requested_profile {
+            if let Some(profile) = snap
+                .profiles
+                .iter()
+                .find(|p| p.id == profile_ref || p.name == profile_ref)
+            {
+                resolved_profile_name = profile.name.clone();
+                if let Some(raw_yaml) = book.profile_content(&profile.id) {
+                    found_mapping = app_rules::find_proxy_mapping_in_yaml_str(
+                        &raw_yaml,
+                        &target_name,
+                        Some(&provider_home),
+                    );
+                }
+            } else {
+                resolved_profile_name = profile_ref.to_string();
+            }
+        }
+
+        if found_mapping.is_none() {
+            if let Ok(effective) = book.effective_config() {
+                found_mapping = app_rules::find_proxy_mapping_in_yaml_str(
+                    &effective,
+                    &target_name,
+                    Some(&provider_home),
+                );
+            }
+            if resolved_profile_name.is_empty() {
+                resolved_profile_name = book
+                    .active_profile()
+                    .map(|(_, name)| name)
+                    .or_else(|| snap.profiles.iter().find(|p| p.current).map(|p| p.name.clone()))
+                    .unwrap_or_default();
+            }
+        }
+
+        let Some(mapping) = found_mapping else {
+            return Err(format!(
+                "未在当前配置或节点缓存中找到节点「{target_name}」的完整定义"
+            ));
+        };
+
+        let mut next_config = snap.settings.app_routing.clone();
+        app_rules::append_static_app_proxy_snapshot(
+            &mut next_config,
+            &mapping,
+            alias.as_deref(),
+            &resolved_profile_name,
+        )?;
+        book.set_app_routing(next_config, runtime, proxy, tun, vpn)
+    })?;
+    let _ = sync_windows_persistent_kill_switch_best_effort(&app);
+    refresh_tray(&app, &snapshot);
+    notify_sync_local_change(&app);
+    let _ = app.emit("profile-changed", &snapshot);
+    Ok(snapshot)
+}
+
 // --- R4 & R5: Custom Local Inbounds, WSL 2 Proxy & Windows Firewall Commands ---
 
 #[tauri::command(async)]
@@ -12223,6 +12310,339 @@ fn set_cli_shims(
     let _ = app.emit("cli-shims-changed", &normalized);
     notify_sync_local_change(&app);
     Ok(normalized)
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct CliShimSyncReport {
+    shims_dir: String,
+    billow_sha256: String,
+    created: Vec<String>,
+    updated: Vec<String>,
+    unchanged: Vec<String>,
+    removed: Vec<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct CliShimSyncResult {
+    available: bool,
+    ok: bool,
+    ipc_synced: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cli_binary: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    report: Option<CliShimSyncReport>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct CliShimPathStatus {
+    shims_dir: String,
+    path_enabled: bool,
+    in_user_path: bool,
+    first_in_user_path: bool,
+    in_process_path: bool,
+    first_in_process_path: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct CliShimDoctorShim {
+    name: String,
+    enabled: bool,
+    shim_path: String,
+    file_exists: bool,
+    checksum_ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    sha256: Option<String>,
+    target_resolved: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resolved_target: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    system_path_shadow: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    process_path_shadow: Option<String>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct CliShimDoctorIssue {
+    severity: String,
+    code: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shim: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    shadowed_by: Option<String>,
+    message: String,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[serde(default, rename_all = "camelCase")]
+struct CliShimDoctorReport {
+    available: bool,
+    ok: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cli_binary: Option<String>,
+    shims_dir: String,
+    billow_binary: String,
+    billow_sha256: String,
+    ipc_reachable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    path_status: Option<CliShimPathStatus>,
+    shims: Vec<CliShimDoctorShim>,
+    issues: Vec<CliShimDoctorIssue>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    error: Option<String>,
+}
+
+fn billow_cli_path(app: &AppHandle) -> Option<std::path::PathBuf> {
+    if let Ok(override_path) = std::env::var("BILLOW_CLI_BIN") {
+        let trimmed = override_path.trim();
+        if !trimmed.is_empty() {
+            let p = std::path::PathBuf::from(trimmed);
+            if p.is_file() {
+                return Some(p);
+            }
+        }
+    }
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = app;
+        return None;
+    }
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    {
+        let candidates: &[&str] = if cfg!(target_os = "windows") {
+            &["billow.com", "billow.exe"]
+        } else {
+            &["billow"]
+        };
+        if let Ok(res_dir) = app.path().resource_dir() {
+            for name in candidates {
+                let packaged = res_dir.join("runtime").join(name);
+                if packaged.is_file() {
+                    return Some(packaged);
+                }
+            }
+        }
+        #[cfg(debug_assertions)]
+        {
+            for name in candidates {
+                let dev = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+                    .join("resources/runtime")
+                    .join(name);
+                if dev.is_file() {
+                    return Some(dev);
+                }
+            }
+        }
+        None
+    }
+}
+
+fn invoke_billow_cli(
+    cli_bin: &std::path::Path,
+    args: &[&str],
+    ipc_endpoint: Option<&str>,
+    edition: &str,
+) -> Result<(Option<i32>, String, String), String> {
+    let mut cmd = std::process::Command::new(cli_bin);
+    cmd.args(args)
+        .env("BILLOW_EDITION", edition)
+        .stdin(std::process::Stdio::null());
+    if let Some(ep) = ipc_endpoint.filter(|s| !s.trim().is_empty()) {
+        cmd.env("BILLOW_IPC_ENDPOINT", ep);
+    }
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        cmd.creation_flags(CREATE_NO_WINDOW);
+    }
+    let output = cmd
+        .output()
+        .map_err(|err| format!("启动 billow CLI 失败: {err}"))?;
+    let stdout = String::from_utf8_lossy(&output.stdout).trim().to_string();
+    let stderr = String::from_utf8_lossy(&output.stderr).trim().to_string();
+    Ok((output.status.code(), stdout, stderr))
+}
+
+fn parse_cli_shim_sync_output(
+    cli_bin: &str,
+    exit_code: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+) -> CliShimSyncResult {
+    let trimmed = stdout.trim();
+    if !trimmed.is_empty() {
+        if let Ok(raw) = serde_json::from_str::<serde_json::Value>(trimmed) {
+            let ok = raw.get("ok").and_then(serde_json::Value::as_bool).unwrap_or(exit_code == Some(0));
+            let ipc_synced = raw
+                .get("ipcSynced")
+                .and_then(serde_json::Value::as_bool)
+                .unwrap_or(false);
+            let report = raw
+                .get("report")
+                .and_then(|v| serde_json::from_value::<CliShimSyncReport>(v.clone()).ok());
+            let error = if ok {
+                None
+            } else {
+                raw.get("error")
+                    .and_then(serde_json::Value::as_str)
+                    .map(str::to_string)
+                    .or_else(|| (!stderr.trim().is_empty()).then(|| stderr.trim().to_string()))
+            };
+            return CliShimSyncResult {
+                available: true,
+                ok,
+                ipc_synced,
+                cli_binary: Some(cli_bin.to_string()),
+                report,
+                error,
+            };
+        }
+    }
+    let err_msg = if !stderr.trim().is_empty() {
+        stderr.trim().to_string()
+    } else if !trimmed.is_empty() {
+        format!("无法解析 CLI 输出：{trimmed}")
+    } else {
+        format!(
+            "CLI 同步未返回有效结果（退出码 {:?}）",
+            exit_code.unwrap_or(-1)
+        )
+    };
+    CliShimSyncResult {
+        available: true,
+        ok: false,
+        ipc_synced: false,
+        cli_binary: Some(cli_bin.to_string()),
+        report: None,
+        error: Some(err_msg),
+    }
+}
+
+fn parse_cli_shim_doctor_output(
+    cli_bin: &str,
+    exit_code: Option<i32>,
+    stdout: &str,
+    stderr: &str,
+) -> CliShimDoctorReport {
+    let trimmed = stdout.trim();
+    // `billow shim doctor --json` intentionally exits with code 1 when error-level issues exist
+    // while still emitting valid JSON on stdout; always attempt JSON parsing first.
+    if !trimmed.is_empty() {
+        if let Ok(mut parsed) = serde_json::from_str::<CliShimDoctorReport>(trimmed) {
+            parsed.available = true;
+            parsed.cli_binary = Some(cli_bin.to_string());
+            if parsed.billow_binary.is_empty() {
+                parsed.billow_binary = cli_bin.to_string();
+            }
+            if parsed.error.is_none() && !parsed.ok && parsed.issues.is_empty() && !stderr.trim().is_empty() {
+                parsed.error = Some(stderr.trim().to_string());
+            }
+            return parsed;
+        }
+    }
+    let err_msg = if !stderr.trim().is_empty() {
+        stderr.trim().to_string()
+    } else if !trimmed.is_empty() {
+        format!("无法解析 CLI 体检输出：{trimmed}")
+    } else {
+        format!(
+            "CLI 环境体检未返回有效结果（退出码 {:?}）",
+            exit_code.unwrap_or(-1)
+        )
+    };
+    CliShimDoctorReport {
+        available: true,
+        ok: false,
+        cli_binary: Some(cli_bin.to_string()),
+        error: Some(err_msg),
+        ..CliShimDoctorReport::default()
+    }
+}
+
+fn current_local_ipc_endpoint(app: &AppHandle) -> Option<String> {
+    app.try_state::<LocalIpcStore>()
+        .and_then(|s| lock_mutex(&s.handle).as_ref().map(|h| h.endpoint().display()))
+}
+
+#[tauri::command]
+async fn run_cli_shim_sync(app: AppHandle) -> CliShimSyncResult {
+    let Some(cli_bin) = billow_cli_path(&app) else {
+        return CliShimSyncResult {
+            available: false,
+            ok: false,
+            ipc_synced: false,
+            cli_binary: None,
+            report: None,
+            error: Some("未检测到随应用附带的 billow CLI，请在终端运行 `billow shim sync`".to_string()),
+        };
+    };
+    let ipc_endpoint = current_local_ipc_endpoint(&app);
+    let edition = Engine::packaged().unwrap_or(Engine::Rust).as_str().to_string();
+    let cli_str = cli_bin.display().to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        match invoke_billow_cli(&cli_bin, &["shim", "sync", "--json"], ipc_endpoint.as_deref(), &edition) {
+            Ok((code, stdout, stderr)) => parse_cli_shim_sync_output(&cli_str, code, &stdout, &stderr),
+            Err(err) => CliShimSyncResult {
+                available: true,
+                ok: false,
+                ipc_synced: false,
+                cli_binary: Some(cli_str),
+                report: None,
+                error: Some(err),
+            },
+        }
+    })
+    .await
+    .unwrap_or_else(|err| CliShimSyncResult {
+        available: true,
+        ok: false,
+        ipc_synced: false,
+        cli_binary: None,
+        report: None,
+        error: Some(format!("同步任务执行中断: {err}")),
+    })
+}
+
+#[tauri::command]
+async fn run_cli_shim_doctor(app: AppHandle) -> CliShimDoctorReport {
+    let Some(cli_bin) = billow_cli_path(&app) else {
+        return CliShimDoctorReport {
+            available: false,
+            ok: false,
+            cli_binary: None,
+            error: Some("未检测到随应用附带的 billow CLI，请在终端运行 `billow shim doctor`".to_string()),
+            ..CliShimDoctorReport::default()
+        };
+    };
+    let ipc_endpoint = current_local_ipc_endpoint(&app);
+    let edition = Engine::packaged().unwrap_or(Engine::Rust).as_str().to_string();
+    let cli_str = cli_bin.display().to_string();
+    tauri::async_runtime::spawn_blocking(move || {
+        match invoke_billow_cli(&cli_bin, &["shim", "doctor", "--json"], ipc_endpoint.as_deref(), &edition) {
+            Ok((code, stdout, stderr)) => parse_cli_shim_doctor_output(&cli_str, code, &stdout, &stderr),
+            Err(err) => CliShimDoctorReport {
+                available: true,
+                ok: false,
+                cli_binary: Some(cli_str),
+                error: Some(err),
+                ..CliShimDoctorReport::default()
+            },
+        }
+    })
+    .await
+    .unwrap_or_else(|err| CliShimDoctorReport {
+        available: true,
+        ok: false,
+        error: Some(format!("体检任务执行中断: {err}")),
+        ..CliShimDoctorReport::default()
+    })
 }
 
 // --- R11: MCP Server Commands & Desktop Backend ---
@@ -13895,6 +14315,7 @@ pub fn run() {
             set_app_routing,
             resolve_app_file,
             app_rule_degradations,
+            snapshot_static_app_proxy,
             get_custom_inbounds,
             set_custom_inbounds,
             get_wsl_proxy,
@@ -13921,6 +14342,8 @@ pub fn run() {
             restore_journal_status,
             get_cli_shims,
             set_cli_shims,
+            run_cli_shim_sync,
+            run_cli_shim_doctor,
             mcp_status,
             set_mcp_config,
             mcp_reset_token,
@@ -15649,6 +16072,7 @@ rules:
             "set_app_routing",
             "resolve_app_file",
             "app_rule_degradations",
+            "snapshot_static_app_proxy",
             "get_custom_inbounds",
             "set_custom_inbounds",
             "get_wsl_proxy",
@@ -15675,6 +16099,8 @@ rules:
             "restore_journal_status",
             "get_cli_shims",
             "set_cli_shims",
+            "run_cli_shim_sync",
+            "run_cli_shim_doctor",
             "mcp_status",
             "set_mcp_config",
             "mcp_reset_token",
@@ -16701,5 +17127,53 @@ rules:
         assert_eq!(unlock_settings.app_routing.default_policy, app_rules::DefaultAppPolicy::Direct);
         assert!(!unlock_settings.app_routing.rules[0].enabled);
         assert!(!unlock_settings.app_routing.rules[0].kill_switch);
+    }
+
+    #[test]
+    fn cli_shim_sync_and_doctor_parsers_handle_success_exit1_and_errors() {
+        let sync_stdout = r#"{"ok":true,"ipcSynced":true,"report":{"shimsDir":"/tmp/shims","billowSha256":"abc123","created":["claude"],"updated":[],"unchanged":["git"],"removed":[]}}"#;
+        let sync_res = parse_cli_shim_sync_output("/opt/billow", Some(0), sync_stdout, "");
+        assert!(sync_res.available);
+        assert!(sync_res.ok);
+        assert!(sync_res.ipc_synced);
+        assert_eq!(sync_res.cli_binary.as_deref(), Some("/opt/billow"));
+        let report = sync_res.report.expect("sync report");
+        assert_eq!(report.shims_dir, "/tmp/shims");
+        assert_eq!(report.created, vec!["claude"]);
+        assert_eq!(report.unchanged, vec!["git"]);
+        assert!(sync_res.error.is_none());
+
+        // `billow shim doctor --json` exits with code 1 when error-level issues are detected,
+        // while stdout still carries a valid structured JSON report.
+        let doctor_stdout_exit1 = r#"{"ok":false,"shimsDir":"C:\\Users\\demo\\.billow\\shims","billowBinary":"C:\\Program Files\\Billow\\runtime\\billow.com","billowSha256":"deadbeef","ipcReachable":true,"pathStatus":{"shimsDir":"C:\\Users\\demo\\.billow\\shims","pathEnabled":false,"inUserPath":false,"firstInUserPath":false,"inProcessPath":false,"firstInProcessPath":false},"shims":[{"name":"claude","enabled":true,"shimPath":"C:\\Users\\demo\\.billow\\shims\\claude.exe","fileExists":false,"checksumOk":false,"sha256":null,"targetResolved":true,"resolvedTarget":"C:\\Users\\demo\\bin\\claude.exe","systemPathShadow":null,"processPathShadow":null}],"issues":[{"severity":"error","code":"path_not_enabled","message":"shims 目录未加入用户 PATH"},{"severity":"error","code":"shim_missing","shim":"claude","message":"缺少托管可执行文件"}]}"#;
+        let doctor_res =
+            parse_cli_shim_doctor_output("C:\\Program Files\\Billow\\runtime\\billow.com", Some(1), doctor_stdout_exit1, "");
+        assert!(doctor_res.available);
+        assert!(!doctor_res.ok);
+        assert!(doctor_res.ipc_reachable);
+        assert_eq!(doctor_res.shims.len(), 1);
+        assert_eq!(doctor_res.shims[0].name, "claude");
+        assert_eq!(doctor_res.issues.len(), 2);
+        assert_eq!(doctor_res.issues[0].code, "path_not_enabled");
+        assert_eq!(doctor_res.issues[1].shim.as_deref(), Some("claude"));
+        assert!(doctor_res.error.is_none());
+
+        // Healthy doctor exit code 0.
+        let doctor_ok_stdout = r#"{"ok":true,"shimsDir":"/tmp/shims","billowBinary":"/opt/billow","billowSha256":"abc123","ipcReachable":true,"pathStatus":{"shimsDir":"/tmp/shims","pathEnabled":true,"inUserPath":true,"firstInUserPath":true,"inProcessPath":true,"firstInProcessPath":true},"shims":[],"issues":[]}"#;
+        let doctor_ok = parse_cli_shim_doctor_output("/opt/billow", Some(0), doctor_ok_stdout, "");
+        assert!(doctor_ok.available);
+        assert!(doctor_ok.ok);
+        assert!(doctor_ok.issues.is_empty());
+
+        // Non-JSON error output degrades gracefully without panicking.
+        let bad_sync = parse_cli_shim_sync_output("/opt/billow", Some(2), "", "permission denied");
+        assert!(bad_sync.available);
+        assert!(!bad_sync.ok);
+        assert_eq!(bad_sync.error.as_deref(), Some("permission denied"));
+
+        let bad_doctor = parse_cli_shim_doctor_output("/opt/billow", Some(2), "not-json", "");
+        assert!(bad_doctor.available);
+        assert!(!bad_doctor.ok);
+        assert!(bad_doctor.error.as_deref().unwrap_or("").contains("not-json"));
     }
 }

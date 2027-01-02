@@ -815,6 +815,116 @@ impl AppRoutingConfig {
     }
 }
 
+/// Finds a single proxy mapping by exact `node_name` in Clash YAML (`proxies:` or `proxy-providers`).
+pub fn find_proxy_mapping_in_yaml_str(
+    yaml: &str,
+    node_name: &str,
+    provider_home: Option<&std::path::Path>,
+) -> Option<serde_yaml::Mapping> {
+    let target = node_name.trim();
+    if target.is_empty() {
+        return None;
+    }
+    let mut doc = serde_yaml::from_str::<Value>(yaml).ok()?;
+    let _ = doc.apply_merge();
+    if let Some(found) = crate::nodes::find_proxy_in_yaml(&doc, target) {
+        return Some(found.clone());
+    }
+    crate::nodes::find_proxy_in_provider_cache(&doc, provider_home, target, None)
+        .map(|(_, map)| map)
+}
+
+fn static_proxy_slug(name: &str) -> String {
+    let mut out = String::new();
+    let mut last_dash = false;
+    for ch in name.chars() {
+        if ch.is_ascii_alphanumeric() {
+            out.push(ch.to_ascii_lowercase());
+            last_dash = false;
+        } else if !last_dash && !out.is_empty() {
+            out.push('-');
+            last_dash = true;
+        }
+        if out.len() >= 28 {
+            break;
+        }
+    }
+    out.trim_matches('-').to_string()
+}
+
+/// Appends one cross-subscription static proxy snapshot derived from a resolved YAML mapping,
+/// enforcing the 64-item cap, name uniqueness, and full YAML validation.
+pub fn append_static_app_proxy_snapshot(
+    cfg: &mut AppRoutingConfig,
+    proxy_mapping: &serde_yaml::Mapping,
+    alias: Option<&str>,
+    source_profile: &str,
+) -> Result<StaticAppProxy, String> {
+    if cfg.static_proxies.len() >= MAX_STATIC_APP_PROXIES {
+        return Err(format!(
+            "跨订阅静态节点数量不能超过 {MAX_STATIC_APP_PROXIES} 个"
+        ));
+    }
+
+    let original_name = proxy_mapping
+        .get(Value::String("name".to_string()))
+        .and_then(Value::as_str)
+        .map(str::trim)
+        .filter(|s| !s.is_empty());
+
+    let final_name = alias
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .or(original_name)
+        .ok_or_else(|| "跨订阅静态节点名称不能为空".to_string())?;
+
+    if cfg
+        .static_proxies
+        .iter()
+        .any(|sp| sp.name.trim().eq_ignore_ascii_case(final_name))
+    {
+        return Err(format!(
+            "跨订阅静态节点名称「{final_name}」已存在，请更换别名"
+        ));
+    }
+
+    let mut cloned = proxy_mapping.clone();
+    cloned.insert(
+        Value::String("name".to_string()),
+        Value::String(final_name.to_string()),
+    );
+    let raw_yaml = serde_yaml::to_string(&Value::Mapping(cloned))
+        .map_err(|err| format!("序列化静态节点失败: {err}"))?
+        .trim()
+        .to_string();
+
+    let slug = static_proxy_slug(final_name);
+    let base_id = if slug.is_empty() {
+        "static-proxy".to_string()
+    } else {
+        format!("static-proxy-{slug}")
+    };
+    let mut id = base_id.clone();
+    let mut suffix = 2usize;
+    while cfg.static_proxies.iter().any(|sp| sp.id == id) {
+        id = format!("{base_id}-{suffix}");
+        suffix += 1;
+    }
+
+    let entry = StaticAppProxy {
+        id,
+        name: final_name.to_string(),
+        source_profile: source_profile.trim().to_string(),
+        raw_yaml,
+    };
+    cfg.static_proxies.push(entry.clone());
+    if let Err(err) = cfg.validate() {
+        cfg.static_proxies.pop();
+        return Err(err);
+    }
+    Ok(entry)
+}
+
 /// Losslessly migrates legacy [`super::DesktopAppSplit`] into [`AppRoutingConfig`] (R3).
 ///
 /// - Legacy `Exclude` mode: listed processes become explicit `Direct` rules;
@@ -2378,5 +2488,75 @@ mod tests {
             ..Default::default()
         };
         assert!(too_many_lanes.validate_limits().is_err());
+    }
+
+    #[test]
+    fn snapshot_static_app_proxy_extracts_from_yaml_and_enforces_limits_and_uniqueness() {
+        let yaml = r#"
+proxies:
+  - name: JP-Tokyo-01
+    type: vless
+    server: jp.example.com
+    port: 443
+    uuid: 11111111-1111-1111-1111-111111111111
+proxy-providers:
+  backup:
+    payload:
+      - name: SG-Provider-02
+        type: trojan
+        server: sg.example.com
+        port: 443
+        password: secret-password
+"#;
+        let map = find_proxy_mapping_in_yaml_str(yaml, "JP-Tokyo-01", None)
+            .expect("node from proxies");
+        let mut cfg = AppRoutingConfig::default();
+        let entry = append_static_app_proxy_snapshot(
+            &mut cfg,
+            &map,
+            Some("AI-Fixed-JP"),
+            "Main Sub",
+        )
+        .expect("snapshot with alias");
+        assert_eq!(entry.name, "AI-Fixed-JP");
+        assert_eq!(entry.source_profile, "Main Sub");
+        assert!(entry.raw_yaml.contains("name: AI-Fixed-JP"));
+        assert!(entry.raw_yaml.contains("server: jp.example.com"));
+        assert_eq!(cfg.static_proxies.len(), 1);
+
+        // Duplicate name (case-insensitive) must be rejected without mutating cfg.
+        let dup = append_static_app_proxy_snapshot(
+            &mut cfg,
+            &map,
+            Some("ai-fixed-jp"),
+            "Main Sub",
+        );
+        assert!(dup.is_err());
+        assert_eq!(cfg.static_proxies.len(), 1);
+
+        // Provider payload lookup works too.
+        let provider_map = find_proxy_mapping_in_yaml_str(yaml, "SG-Provider-02", None)
+            .expect("node from provider payload");
+        let entry2 = append_static_app_proxy_snapshot(
+            &mut cfg,
+            &provider_map,
+            None,
+            "Provider Sub",
+        )
+        .expect("snapshot without alias");
+        assert_eq!(entry2.name, "SG-Provider-02");
+        assert_eq!(cfg.static_proxies.len(), 2);
+
+        // Enforce 64-proxy hard limit.
+        for i in 2..MAX_STATIC_APP_PROXIES {
+            let mut m = serde_yaml::Mapping::new();
+            m.insert(Value::String("name".into()), Value::String(format!("N-{i}")));
+            m.insert(Value::String("type".into()), Value::String("socks5".into()));
+            m.insert(Value::String("server".into()), Value::String("127.0.0.1".into()));
+            m.insert(Value::String("port".into()), Value::Number((1080 + i as u64).into()));
+            append_static_app_proxy_snapshot(&mut cfg, &m, None, "").unwrap();
+        }
+        assert_eq!(cfg.static_proxies.len(), MAX_STATIC_APP_PROXIES);
+        assert!(append_static_app_proxy_snapshot(&mut cfg, &map, Some("Overflow-65"), "").is_err());
     }
 }

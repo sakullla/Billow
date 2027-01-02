@@ -86,7 +86,9 @@ import {
   type BandwidthTestOptions,
   type BandwidthTestProgress,
   type BandwidthTestResult,
+  type CliShimDoctorReport,
   type CliShimsConfig,
+  type CliShimSyncResult,
   type ClosedConnectionRow,
   type ConnectionDiagnosticsQuery,
   type ConnectionDiagnosticsSnapshotView,
@@ -98,6 +100,7 @@ import {
   type CustomNodesImportResult,
   type DelayKind,
   type DesktopAppSplit,
+  type DesktopInstalledApp,
   type DesktopInstalledAppList,
   type DesktopProcessList,
   type DialerTarget,
@@ -203,9 +206,19 @@ export type SettingsTab =
   | 'behavior'
   | 'dns'
   | 'tailscale'
+  | 'developer'
   | 'kernel'
   | 'backup'
   | 'about'
+
+export interface DesktopAppIconLookup {
+  processNames?: readonly string[]
+  processPaths?: readonly string[]
+  msixPackageFamilies?: readonly string[]
+  processName?: string | null
+  processPath?: string | null
+  packageFamily?: string | null
+}
 
 export { SETTINGS_TAB_ALIASES }
 
@@ -734,6 +747,132 @@ export function createStore(backend: Backend) {
   const mcpPendingConfirms = ref<McpConfirmRequest[]>([])
   /** Split-lane presets metadata (R3). */
   const splitLanePresets = ref<SplitLanePresetInfo[]>(DEFAULT_SPLIT_LANE_PRESETS)
+  /** Shared icon index populated from installed desktop apps (by process name / path / MSIX PackageFamily). */
+  const desktopAppIcons = ref<Record<string, string>>({})
+  let desktopAppIconsLoaded = false
+  let desktopAppIconsInflight: Promise<Record<string, string>> | null = null
+
+  function normalizeIconPathKey(raw: string): string {
+    return raw.trim().replace(/\\/g, '/').toLowerCase()
+  }
+
+  function normalizeIconProcKey(raw: string): string {
+    return raw.trim().toLowerCase()
+  }
+
+  function stripExeSuffix(raw: string): string {
+    return raw.replace(/\.exe$/i, '')
+  }
+
+  function indexDesktopInstalledApps(apps: readonly DesktopInstalledApp[]) {
+    if (!apps.length) return
+    const next = { ...desktopAppIcons.value }
+    let changed = false
+    const put = (key: string, icon: string) => {
+      if (!key || next[key] === icon) return
+      next[key] = icon
+      changed = true
+    }
+    for (const appItem of apps) {
+      const icon = appItem.icon?.trim()
+      if (!icon) continue
+      if (appItem.process_name?.trim()) {
+        const procKey = normalizeIconProcKey(appItem.process_name)
+        put(procKey, icon)
+        const stem = stripExeSuffix(procKey)
+        if (stem && stem !== procKey) put(stem, icon)
+      }
+      if (appItem.path?.trim()) {
+        const pathKey = normalizeIconPathKey(appItem.path)
+        put(pathKey, icon)
+        const base = pathKey.split('/').pop()
+        if (base) {
+          put(base, icon)
+          const stem = stripExeSuffix(base)
+          if (stem && stem !== base) put(stem, icon)
+        }
+      }
+      if (appItem.package_family?.trim()) {
+        put(appItem.package_family.trim().toLowerCase(), icon)
+      }
+    }
+    if (changed) desktopAppIcons.value = next
+  }
+
+  async function ensureDesktopAppIcons(forceRefresh = false): Promise<Record<string, string>> {
+    if (isAndroid.value || isIos.value) return desktopAppIcons.value
+    if (desktopAppIconsLoaded && !forceRefresh) return desktopAppIcons.value
+    if (desktopAppIconsInflight && !forceRefresh) return desktopAppIconsInflight
+    const req = backend
+      .listDesktopInstalledApps(forceRefresh)
+      .then((res) => {
+        if (res.supported) {
+          indexDesktopInstalledApps(res.apps)
+          desktopAppIconsLoaded = true
+        }
+        return desktopAppIcons.value
+      })
+      .catch(() => desktopAppIcons.value)
+      .finally(() => {
+        if (desktopAppIconsInflight === req) desktopAppIconsInflight = null
+      })
+    desktopAppIconsInflight = req
+    return req
+  }
+
+  function resolveDesktopAppIcon(query: DesktopAppIconLookup): string | null {
+    const map = desktopAppIcons.value
+    const checkPath = (raw?: string | null): string | null => {
+      if (!raw?.trim()) return null
+      const norm = normalizeIconPathKey(raw)
+      if (map[norm]) return map[norm]!
+      const base = norm.split('/').pop()
+      if (base) {
+        if (map[base]) return map[base]!
+        const stem = stripExeSuffix(base)
+        if (stem && map[stem]) return map[stem]!
+      }
+      return null
+    }
+    const checkMsix = (raw?: string | null): string | null => {
+      if (!raw?.trim()) return null
+      return map[raw.trim().toLowerCase()] ?? null
+    }
+    const checkProc = (raw?: string | null): string | null => {
+      if (!raw?.trim()) return null
+      const proc = normalizeIconProcKey(raw)
+      if (map[proc]) return map[proc]!
+      const stem = stripExeSuffix(proc)
+      if (stem && map[stem]) return map[stem]!
+      if (!proc.endsWith('.exe') && map[`${proc}.exe`]) return map[`${proc}.exe`]!
+      return null
+    }
+    if (query.processPath) {
+      const hit = checkPath(query.processPath)
+      if (hit) return hit
+    }
+    for (const p of query.processPaths ?? []) {
+      const hit = checkPath(p)
+      if (hit) return hit
+    }
+    if (query.packageFamily) {
+      const hit = checkMsix(query.packageFamily)
+      if (hit) return hit
+    }
+    for (const pf of query.msixPackageFamilies ?? []) {
+      const hit = checkMsix(pf)
+      if (hit) return hit
+    }
+    if (query.processName) {
+      const hit = checkProc(query.processName)
+      if (hit) return hit
+    }
+    for (const n of query.processNames ?? []) {
+      const hit = checkProc(n)
+      if (hit) return hit
+    }
+    return null
+  }
   /** Cross-page prefill request to open Rules › 应用 for create/edit/split-lane (R3, R10). */
   const appRuleActionRequest = ref<{
     id: number
@@ -4136,6 +4275,9 @@ export function createStore(backend: Backend) {
     lanGuard,
     exitGuard,
     cliShims,
+    desktopAppIcons,
+    ensureDesktopAppIcons,
+    resolveDesktopAppIcon,
     mcpStatus,
     mcpPendingConfirms,
     registerLeaveGuard,
@@ -4289,8 +4431,14 @@ export function createStore(backend: Backend) {
     include: (pkg: string) => act(null, () => backend.include(pkg)),
     setAppRules: (mode: AppMode, packages: string[]) => act('apps', () => backend.setAppRules(mode, packages)),
     listDesktopProcesses: (): Promise<DesktopProcessList> => backend.listDesktopProcesses(),
-    listDesktopInstalledApps: (forceRefresh = false): Promise<DesktopInstalledAppList> =>
-      backend.listDesktopInstalledApps(forceRefresh),
+    listDesktopInstalledApps: async (forceRefresh = false): Promise<DesktopInstalledAppList> => {
+      const res = await backend.listDesktopInstalledApps(forceRefresh)
+      if (res.supported) {
+        indexDesktopInstalledApps(res.apps)
+        desktopAppIconsLoaded = true
+      }
+      return res
+    },
     setDesktopAppSplit: (split: DesktopAppSplit) =>
       act('desktopAppSplit', () => backend.setDesktopAppSplit(split), tr('分应用分流设置已保存')),
     readSystemClipboard: (): Promise<string> => backend.readSystemClipboard(),
@@ -5280,6 +5428,18 @@ export function createStore(backend: Backend) {
       if (!backend.setAppRouting) return undefined
       return act('appRouting', () => backend.setAppRouting!(config), tr('分应用规则已保存'))
     },
+    async snapshotStaticAppProxy(
+      nodeName: string,
+      alias?: string | null,
+      sourceProfile?: string | null,
+    ) {
+      if (!backend.snapshotStaticAppProxy) return undefined
+      return act(
+        'appRouting',
+        () => backend.snapshotStaticAppProxy!(nodeName, alias, sourceProfile),
+        tr('已固定为跨订阅静态节点'),
+      )
+    },
     async resolveAppFile(path: string): Promise<ResolvedAppTarget | null> {
       if (!backend.resolveAppFile) return null
       lastRunError.value = null
@@ -5540,6 +5700,30 @@ export function createStore(backend: Backend) {
         return null
       } finally {
         delete busy.cliShims
+      }
+    },
+    async runCliShimSync(): Promise<CliShimSyncResult | null> {
+      if (!backend.runCliShimSync) return null
+      busy.cliShimSync = true
+      try {
+        return await backend.runCliShimSync()
+      } catch (error) {
+        toast(error instanceof Error ? error.message : String(error), 'error')
+        return null
+      } finally {
+        delete busy.cliShimSync
+      }
+    },
+    async runCliShimDoctor(): Promise<CliShimDoctorReport | null> {
+      if (!backend.runCliShimDoctor) return null
+      busy.cliShimDoctor = true
+      try {
+        return await backend.runCliShimDoctor()
+      } catch (error) {
+        toast(error instanceof Error ? error.message : String(error), 'error')
+        return null
+      } finally {
+        delete busy.cliShimDoctor
       }
     },
 

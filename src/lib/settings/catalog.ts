@@ -64,6 +64,7 @@ const desktopTakeover = (ctx: PlatformContext) => desktop(ctx) && !ctx.packetTun
 const applePacketTunnel = (ctx: PlatformContext) => Boolean(ctx.ios || ctx.packetTunnel)
 const tunEditable = (ctx: PlatformContext) => desktopTakeover(ctx) || applePacketTunnel(ctx)
 const systemProxyEditable = (ctx: PlatformContext) => !ctx.server && desktopTakeover(ctx)
+const developerVisible = (ctx: PlatformContext) => desktop(ctx) || Boolean(ctx.server)
 
 export const SETTINGS_PANES: readonly SettingsPane[] = [
   { id: 'general', label: () => tr('常规'), description: () => tr('启动、窗口、语言与功能开关') },
@@ -75,6 +76,7 @@ export const SETTINGS_PANES: readonly SettingsPane[] = [
   { id: 'nodes', label: () => tr('节点与订阅'), description: () => tr('节点切换、延迟测试与订阅') },
   { id: 'dns', label: () => tr('DNS 与嗅探'), description: () => tr('上游服务器、解析策略、Hosts 与域名嗅探') },
   { id: 'tailscale', label: () => 'Tailscale', description: () => tr('内置节点、授权、托管分流、Peer 拓扑与官方共存') },
+  { id: 'developer', label: () => tr('开发者'), description: () => tr('MCP、CLI 命令托管、自定义本地入口与 WSL 2'), when: developerVisible },
   { id: 'kernel', label: () => tr('内核'), description: () => tr('内核版本、日志与运行维护') },
   { id: 'backup', label: () => tr('备份与同步'), description: () => tr('本地备份与 WebDAV 云端同步') },
   { id: 'about', label: () => tr('关于'), description: () => tr('版本、应用更新与数据目录') },
@@ -147,6 +149,20 @@ export const SETTINGS_CATEGORIES: readonly SettingsCategory[] = [
     panes: ['tailscale'],
     when: (ctx) => Boolean(ctx.tailscaleEnabled),
     group: 'connection',
+  },
+  {
+    id: 'developer',
+    label: () => tr('开发者'),
+    description: (ctx) =>
+      ctx?.server
+        ? tr('MCP 运维服务与自定义本地入口')
+        : ctx?.windows
+          ? tr('MCP、CLI 命令托管、自定义本地入口与 WSL 2')
+          : tr('MCP、CLI 命令托管与自定义本地入口'),
+    icon: 'terminal',
+    panes: ['developer'],
+    when: developerVisible,
+    group: 'system',
   },
   {
     id: 'kernel',
@@ -302,23 +318,23 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
   },
   {
     id: 'cli-shims',
-    tab: 'general',
+    tab: 'developer',
     title: () => tr('CLI 命令托管（Shim）'),
     description: () => tr('为 claude、codex、git、curl 等常用 CLI 创建透明代理托管入口'),
-    keywords: 'cli shim billow run path doctor sync claude codex cursor gemini git curl 终端 命令 托管 直通 严格模式',
+    keywords: 'cli shim billow run path doctor sync claude codex cursor gemini git curl 终端 命令 托管 直通 严格模式 环境体检 同步托管入口',
     when: (ctx) => !ctx.server && desktop(ctx),
   },
   {
     id: 'mcp-server',
-    tab: 'general',
+    tab: 'developer',
     title: () => tr('MCP 运维服务'),
     description: () => tr('三层权限档位、脱敏响应与高危确认门禁，支持 stdio 与本地 HTTP 传输'),
     keywords: 'mcp server json-rpc readonly controlled_write full_ops audit token bearer claude cursor codex 运维 权限 审计',
-    when: desktop,
+    when: developerVisible,
   },
   {
     id: 'mcp-stdio',
-    tab: 'general',
+    tab: 'developer',
     title: () => tr('CLI stdio 传输（billow mcp）'),
     description: () => tr('供本地 AI 客户端直接拉起，经当前用户本机受鉴权 IPC 通信，不开放网络端口'),
     keywords: 'mcp stdio ipc billow mcp pipe socket 命令行 传输',
@@ -326,11 +342,11 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
   },
   {
     id: 'mcp-http',
-    tab: 'general',
-    title: () => tr('本地 Streamable HTTP 端点'),
+    tab: 'developer',
+    title: () => tr('本地 HTTP 服务'),
     description: () => tr('默认关闭；强制仅监听 127.0.0.1 并要求 Bearer Token 鉴权'),
-    keywords: 'mcp http streamable 127.0.0.1 bearer token port 端点 令牌',
-    when: desktop,
+    keywords: 'mcp http streamable 127.0.0.1 bearer token port 端点 令牌 本地服务',
+    when: developerVisible,
   },
   // 系统代理
   { id: 'system-proxy', tab: 'proxy', title: () => tr('启用系统代理'), keywords: 'system proxy 系统代理 浏览器 应用 系统设置 browser apps', when: desktopTakeover },
@@ -393,19 +409,11 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
     when: desktopTakeover,
   },
   {
-    id: 'desktop-app-split',
-    tab: 'tun',
-    title: () => tr('应用分流'),
-    description: () => tr('浏览运行中进程与已安装应用，按进程名或路径排除直连或仅代理指定应用'),
-    keywords: 'app split process exclude include bypass direct installed apps 分应用 分进程 进程名 进程分流 应用分流 排除直连 仅代理指定应用 绕过 仅代理 已安装应用 管理 自动排除 内核进程 manual path',
-    when: desktop,
-  },
-  {
     id: 'app-routing-entry',
     tab: 'tun',
-    title: () => tr('精细分应用路由与副通道'),
+    title: () => tr('应用分流'),
     description: () => tr('在「规则 › 应用」管理逐应用规则、MSIX、共享运行时过滤与大流量副通道'),
-    keywords: 'app routing split lane msix shared runtime cmdline cwd 分应用 副通道 共享运行时 规则',
+    keywords: 'app routing app split process exclude include bypass direct installed apps split lane msix shared runtime cmdline cwd 分应用 分进程 进程名 进程分流 应用分流 排除直连 仅代理指定应用 绕过 仅代理 已安装应用 管理 自动排除 内核进程 manual path 副通道 共享运行时 规则 静态节点',
     when: desktopTakeover,
   },
   // Kill Switch (R5): desktop TUN takeover keeps it with TUN; VPN platforms show it on the network page.
@@ -505,15 +513,15 @@ export const SETTINGS_INDEX: readonly SettingsEntry[] = [
   },
   {
     id: 'custom-inbounds',
-    tab: 'network',
+    tab: 'developer',
     title: () => tr('自定义本地入口'),
     description: () => tr('管理最多 16 个独立 Mixed / SOCKS5 / HTTP 本地入口并绑定出站目标'),
     keywords: 'custom inbound listeners mixed socks5 http port auth fail-closed firewall 自定义 本地入口 多入口 端口 认证',
-    when: desktop,
+    when: developerVisible,
   },
   {
     id: 'wsl-proxy',
-    tab: 'network',
+    tab: 'developer',
     title: () => tr('WSL 2 代理通道'),
     description: () => tr('自动探测 WSL 2 NAT/Mirrored 模式与虚拟网卡，一键复制 Shell 代理变量'),
     keywords: 'wsl wsl2 nat mirrored vethernet socks5h http_proxy firewall 虚拟网卡 通道 环境变量',

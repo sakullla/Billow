@@ -98,6 +98,12 @@ describe('frontend dictionary', () => {
     expect(tr('手动备份加密')).toBe('Manual backup encryption')
     expect(tr('{0} 个活跃连接', { 0: 12 })).toBe('12 active connections')
     expect(tr('广告拦截')).toBe('Ad Blocking')
+    // 2027-01-02 UI/UX redesign copy spot-checks
+    expect(tr('开发者')).toBe('Developer')
+    expect(tr('已固定为跨订阅静态节点')).toBe('Pinned as cross-subscription static node')
+    expect(tr('同步托管入口')).toBe('Sync shims')
+    expect(tr('环境体检')).toBe('Run doctor')
+    expect(tr('紧急解除网络锁')).toBe('Emergency unlock')
     const strayCjk = Object.entries(UI_EN).filter(([k, v]) => k !== '简体中文' && /[\u3400-\u9fff]/.test(v))
     expect(strayCjk).toEqual([])
   })

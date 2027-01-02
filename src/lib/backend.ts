@@ -6,7 +6,9 @@ import {
   normalizeBandwidthBatchResult,
   normalizeBandwidthTestProgress,
   normalizeBandwidthTestResult,
+  normalizeCliShimDoctorReport,
   normalizeCliShimsConfig,
+  normalizeCliShimSyncResult,
   normalizeConfigOverview,
   normalizeConnectionDiagnosticsSnapshot,
   normalizeCuratedRulePack,
@@ -87,7 +89,9 @@ import {
   type BandwidthTestOptions,
   type BandwidthTestProgress,
   type BandwidthTestResult,
+  type CliShimDoctorReport,
   type CliShimsConfig,
+  type CliShimSyncResult,
   type ConfigOverview,
   type ConnectionDiagnosticsQuery,
   type ConnectionDiagnosticsSnapshotView,
@@ -658,6 +662,7 @@ export interface Backend {
   setAppRouting?(config: AppRoutingConfig): Promise<Snapshot>
   resolveAppFile?(path: string): Promise<ResolvedAppTarget>
   appRuleDegradations?(): Promise<AppRuleDegradation[]>
+  snapshotStaticAppProxy?(nodeName: string, alias?: string | null, sourceProfile?: string | null): Promise<Snapshot>
 
   // --- R4 & R5: Custom Local Inbounds, WSL 2 Proxy & Windows Firewall ---
   getCustomInbounds?(): Promise<CustomInbound[]>
@@ -700,6 +705,8 @@ export interface Backend {
   // --- R6: CLI Shims ---
   getCliShims?(): Promise<CliShimsConfig>
   setCliShims?(config: CliShimsConfig): Promise<CliShimsConfig>
+  runCliShimSync?(): Promise<CliShimSyncResult>
+  runCliShimDoctor?(): Promise<CliShimDoctorReport>
   onCliShimsChanged?(handler: (config: CliShimsConfig) => void): Promise<() => void>
 
   // --- R11: MCP Server & Interactive Confirmation ---
@@ -1621,6 +1628,12 @@ function createRpcBackend(transport: RpcTransport): Backend {
             .filter((item): item is AppRuleDegradation => item !== null)
         : []
     },
+    snapshotStaticAppProxy: (nodeName, alias, sourceProfile) =>
+      snap('snapshot_static_app_proxy', {
+        nodeName,
+        alias: alias ?? null,
+        sourceProfile: sourceProfile ?? null,
+      }),
 
     // --- R4 & R5: Custom Local Inbounds, WSL 2 Proxy & Windows Firewall ---
     getCustomInbounds: async () => {
@@ -1709,6 +1722,10 @@ function createRpcBackend(transport: RpcTransport): Backend {
     getCliShims: async () => normalizeCliShimsConfig(await call<unknown>('get_cli_shims')),
     setCliShims: async (config) =>
       normalizeCliShimsConfig(await call<unknown>('set_cli_shims', { config })),
+    runCliShimSync: async () =>
+      normalizeCliShimSyncResult(await call<unknown>('run_cli_shim_sync')),
+    runCliShimDoctor: async () =>
+      normalizeCliShimDoctorReport(await call<unknown>('run_cli_shim_doctor')),
     onCliShimsChanged(handler) {
       return transport.listen('cli-shims-changed', (payload) =>
         handler(normalizeCliShimsConfig(payload)),

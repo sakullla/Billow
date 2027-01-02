@@ -3,7 +3,7 @@ import { computed, defineComponent, nextTick, ref, useId, watch, type PropType }
 import { autoTypeLabel, delayText, groupTypeLabel, isInfoNode, listedGroups, protocolLabel, protocolSearchTerms } from '../lib/format'
 import { t, tr } from '../lib/i18n'
 import { highlightTokens, matchesTokens, splitQueryTokens } from '../lib/search'
-import { categoryOf, paneOf, searchSettings, SETTINGS_INDEX, type PlatformContext } from '../lib/settings/catalog'
+import { categoryOf, paneOf, searchSettings, SETTINGS_INDEX, visibleCategories, type PlatformContext } from '../lib/settings/catalog'
 import { getFocusable, useFocusTrap } from '../lib/ui/focus'
 import { getShortcut, pageShortcutCombo, shortcutKeyLabel } from '../lib/ui/shortcuts'
 import { PAGES, SHORTCUT_PAGES, type PageId } from '../lib/navigation'
@@ -91,20 +91,6 @@ const props = withDefaults(
         { id: 'proxy-providers', get label() { return tr('代理集') }, get keywords() { return tr('资源') } },
         { id: 'rule-providers', get label() { return tr('规则集') }, get keywords() { return `${tr('资源')} GEO` } },
       ],
-    settings: () => [
-      { id: 'general', get label() { return tr('通用设置') }, get description() { return tr('启动、窗口、快捷键与功能开关') } },
-      { id: 'appearance', get label() { return tr('外观') }, get description() { return tr('主题、配色与界面密度') } },
-      { id: 'stats', get label() { return tr('首页与统计') }, get description() { return tr('出口 IP、流量历史与洞察') } },
-      { id: 'proxy', get label() { return tr('系统代理设置') }, get description() { return tr('代理主机、PAC 模式与绕过列表') } },
-      { id: 'tun', get label() { return tr('TUN 设置') }, get description() { return tr('栈、DNS 劫持与 MTU') } },
-      { id: 'network', get label() { return tr('网络设置') }, get description() { return tr('代理端口、局域网、Wi-Fi 场景与 IPv6') } },
-      { id: 'nodes', get label() { return tr('节点与订阅') }, get description() { return tr('节点切换、延迟测试与订阅') } },
-      { id: 'dns', get label() { return tr('DNS 与嗅探') }, get description() { return tr('Fake-IP、解析策略与 Hosts') } },
-      { id: 'tailscale', label: 'Tailscale', get description() { return tr('内置节点、授权、托管分流、Peer 拓扑与官方共存') } },
-      { id: 'kernel', get label() { return tr('内核设置') }, get description() { return tr('内核版本、日志与运行维护') } },
-      { id: 'backup', get label() { return tr('备份与同步') }, get description() { return tr('本地备份与 WebDAV 云端同步') } },
-      { id: 'about', get label() { return tr('关于') }, get description() { return tr('版本、应用更新与数据目录') } },
-    ],
     profiles: () => [],
     nodeCatalog: () => [],
     connected: false,
@@ -171,14 +157,21 @@ const platformCtx = computed<PlatformContext>(() => ({
   debugLogging: props.debugLogging,
   tailscaleEnabled: Boolean(props.tailscaleEnabled),
 }))
-const settings = computed(() =>
-  props.settings.filter((item) => {
-    if (props.serverMode && item.id === 'proxy') return false
-    if ((props.platform !== 'desktop' || props.packetTunnel) && (item.id === 'tun' || item.id === 'proxy')) return false
-    if (!props.tailscaleEnabled && item.id === 'tailscale') return false
-    return true
-  }),
-)
+const settings = computed<PaletteSetting[]>(() => {
+  if (props.settings) {
+    return props.settings.filter((item) => {
+      if (props.serverMode && item.id === 'proxy') return false
+      if ((props.platform !== 'desktop' || props.packetTunnel) && (item.id === 'tun' || item.id === 'proxy')) return false
+      if (!props.tailscaleEnabled && item.id === 'tailscale') return false
+      return true
+    })
+  }
+  return visibleCategories(platformCtx.value).map((category) => ({
+    id: category.id,
+    label: category.label(),
+    description: category.description(platformCtx.value),
+  }))
+})
 
 /** Config `hidden: true` groups are not offered here (R29). */
 const listedCatalog = computed(() => listedGroups(props.nodeCatalog))
@@ -337,6 +330,16 @@ const defaultActions = computed<PaletteAction[]>(() => [
   },
   // Offline it still opens: kernel and takeover are judged without a connection.
   { id: 'troubleshooting', get label() { return tr('一键排障') }, get keywords() { return tr('检查接管、DNS、出口与服务') } },
+  ...(!props.serverMode && props.platform === 'desktop' && !props.packetTunnel && props.os === 'windows'
+    ? [
+        {
+          id: 'emergency-unlock-all',
+          get label() { return tr('紧急解除网络锁') },
+          get hint() { return tr('Windows WFP') },
+          get keywords() { return 'unlock-all emergency wfp kill switch 解锁 网络锁 恢复联网' },
+        },
+      ]
+    : []),
   { id: 'toggle-theme', get label() { return tr('切换主题') } },
   { id: 'cycle-palette', get label() { return tr('切换配色方案') } },
   { id: 'open-logs', get label() { return tr('打开日志') } },
@@ -703,8 +706,13 @@ const paletteResult = computed(() => {
             return true
           }).slice(0, 24)
       for (const entry of catalogHits) {
-        // Avoid shadowing direct diagnostic actions (e.g. `dns-query`) when searching across all scopes.
-        if (scope === 'all' && (entry.id === 'dns-query' || entry.opensNetworkCheck)) continue
+        // Avoid shadowing direct diagnostic or emergency actions when searching across all scopes.
+        if (
+          scope === 'all' &&
+          (entry.id === 'dns-query' || entry.id === 'emergency-unlock-all' || entry.opensNetworkCheck)
+        ) {
+          continue
+        }
         const cat = categoryOf(entry.tab)
         fineSettingEntries.push({
           key: `setting-row:${entry.id}`,
@@ -837,6 +845,8 @@ function choose(entry: PaletteEntry) {
   if (!entry.focusId) recordRecent(entry)
   if (entry.opensNetworkCheck) {
     emit('action', entry.opensNetworkCheck === 'services' ? 'service-check' : 'leak-test')
+  } else if (entry.kind === 'action' && entry.id === 'emergency-unlock-all') {
+    emit('open-settings', 'tun', 'emergency-unlock-all')
   } else if (entry.kind === 'page') emit('navigate', entry.id)
   else if (entry.kind === 'setting') {
     if (entry.focusId) emit('open-settings', entry.id, entry.focusId)
