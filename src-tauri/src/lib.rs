@@ -1287,13 +1287,15 @@ fn prepare_profiles(app: &tauri::App) {
     };
     // R12: Automatically recover any interrupted three-phase restore on startup.
     {
-        let client = subscription_client(app.handle());
         let snapshots_store = session.book.snapshots_store().clone();
         let shell_path_opt = shell_path(app.handle()).ok();
         let _ = backup::recover_interrupted_restore(
             &snapshots_store,
             diagnostics::now_ms(),
             |prev_profiles, prev_shell| {
+                // ProfileStore is registered after recovery. There is no live
+                // controller to use for DNS fallback during startup.
+                let client = base_subscription_client(app.handle());
                 let ProfileSession {
                     book,
                     runtime,
@@ -2150,14 +2152,18 @@ fn with_profile<T>(app: &AppHandle, change: impl FnOnce(&mut ProfileSession) -> 
     change(&mut session)
 }
 
-fn subscription_client(app: &AppHandle) -> HttpSubscriptionClient {
-    let client = if Engine::packaged() == Some(Engine::Rust) {
+fn base_subscription_client(app: &AppHandle) -> HttpSubscriptionClient {
+    if Engine::packaged() == Some(Engine::Rust) {
         HttpSubscriptionClient::new()
     } else {
         let store = app.state::<KernelStore>();
         let version = lock_kernel(&store.manager).status().version;
         HttpSubscriptionClient::with_kernel_version(version.as_deref())
-    };
+    }
+}
+
+fn subscription_client(app: &AppHandle) -> HttpSubscriptionClient {
+    let client = base_subscription_client(app);
     let endpoint = with_profile(app, |session| {
         if session.book.is_connected() { ProfileBook::controller_of(&mut session.runtime) } else { None }
     });
