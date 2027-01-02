@@ -61,6 +61,8 @@ mod wifi_scene;
 mod win_firewall;
 #[cfg(target_os = "windows")]
 mod win_process;
+#[cfg(target_os = "windows")]
+mod win_proxy;
 mod win_service;
 mod wsl;
 
@@ -1255,7 +1257,18 @@ fn prepare_profiles(app: &tauri::App) {
     runtime.set_rust_kernel_path(rust_kernel_path(app.handle()));
     runtime.set_engine(book.engine());
     let mut proxy = takeover::host_proxy();
+    #[cfg(target_os = "windows")]
+    if let Ok(root) = kernel_dir(app.handle()) {
+        let stuck = win_process::end_stray_kernels(&root, None);
+        if !stuck.is_empty() {
+            book.record_info_log("上次运行遗留的内核未能退出，请检查管理员权限");
+        }
+    }
     book.release_lingering_proxy(&mut proxy);
+    #[cfg(target_os = "windows")]
+    if let Err(err) = win_proxy::recover_orphan() {
+        book.record_info_log(&format!("检查上次系统代理失败：{err}"));
+    }
     if let Some(store) = app.try_state::<Store>() {
         book.set_insecure_marks(lock(&store.state).insecure_node_marks);
     }
@@ -6957,6 +6970,10 @@ fn spawn_kernel_guardian(
 
             // Kill Switch fail-closed restarts ride on this loop (R5): no extra
             // timer exists while nothing blocks.
+            #[cfg(target_os = "windows")]
+            if let Err(err) = win_proxy::check_guard() {
+                handle.profile(|session| session.book.record_info_log(&format!("恢复系统代理守护进程失败：{err}")));
+            }
             let (blocking, retried, change) = handle.profile(|session| {
                 let ProfileSession { book, runtime, tun, vpn, .. } = session;
                 if !book.kill_switch_blocking() {
@@ -6984,7 +7001,7 @@ fn spawn_kernel_guardian(
                 } = session;
                 let connected = book.is_connected();
                 let guard_pending = book.startup_guard_pending();
-                if !(connected || guard_pending) {
+                if !(book.needs_kernel_watch() || guard_pending) {
                     return (false, false, false);
                 }
                 if !runtime.running() {
@@ -8302,12 +8319,12 @@ fn release_proxy_on_exit(app: &AppHandle) {
     }
     let ProfileSession { book, runtime, proxy, tun, .. } = &mut *session;
     book.prepare_exit();
-    runtime.shutdown();
     book.release_lingering_proxy(proxy);
     // Quitting lifts any Kill Switch block before the process goes (R5).
     if book.kill_switch_settings().0 {
         takeover::TunGrant::release_kill_switch(tun);
     }
+    runtime.shutdown();
 }
 
 pub(crate) fn cleanup_for_exit(app: &AppHandle) {
@@ -13600,6 +13617,8 @@ fn prepare_mcp_and_local_ipc(app: &tauri::App) {
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
     #[cfg(target_os = "windows")]
+    if win_proxy::run_guard_if_requested() { return; }
+    #[cfg(target_os = "windows")]
     if win_service::run_service_if_requested() { return; }
     #[cfg(target_os = "windows")]
     if elevation::run_helper_if_requested() { return; }
@@ -13965,12 +13984,12 @@ pub fn run() {
                         let _ = legacy.disable();
                     }
                 }
-                if silent && autostarted {
+                if silent && autostarted && has_tray(app.handle()) {
                     if let Some(window) = app.get_webview_window("main") {
                         set_desktop_window_visible(app.handle(), false);
                         // Lightweight mode keeps no webview in the background,
                         // so a silent start releases it like a close does (R44).
-                        if release_ui && has_tray(app.handle()) {
+                        if release_ui {
                             let is_last = app.get_webview_window("floating").is_none();
                             if is_last {
                                 RELEASING_UI.store(true, Ordering::SeqCst);
@@ -14000,10 +14019,21 @@ pub fn run() {
         .run(|app, event| match event {
             tauri::RunEvent::WindowEvent { label, event, .. } => on_window_event(app, &label, event),
             // Lightweight mode leaves no window, which normally means "quit".
-            // Only the request raised by our own destroy is ignored; Quit and
-            // Cmd+Q still exit (R44).
+            // Explicit Quit and Cmd+Q still exit (R44).
             tauri::RunEvent::ExitRequested { api, code, .. } => {
                 if code.is_none() && RELEASING_UI.swap(false, Ordering::SeqCst) {
+                    api.prevent_exit();
+                    return;
+                }
+                // Losing the last WebView can bypass CloseRequested. On Windows
+                // a tray session can recreate it without dropping the tunnel.
+                #[cfg(target_os = "windows")]
+                if code.is_none()
+                    && !APP_UPDATING.load(Ordering::SeqCst)
+                    && !shutdown::is_system_shutting_down()
+                    && has_tray(app)
+                    && lock(&app.state::<Store>().state).close_to_tray
+                {
                     api.prevent_exit();
                     return;
                 }

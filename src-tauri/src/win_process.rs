@@ -111,12 +111,21 @@ fn app_job() -> Option<Handle> {
     (raw != 0).then_some(raw as Handle)
 }
 
-/// Tie the kernel to this app process so it can never outlive it and hold the ports.
-pub fn bind_to_app_lifetime(child: &Child) {
-    let _ = try_bind_to_app_lifetime(child);
+/// Cache the loopback controller at launch. A hot reload replaces the YAML
+/// file but preserves this endpoint. Never re-read a changed file on exit.
+pub fn tun_controller(config: &Path) -> std::io::Result<Option<crate::nodes::ControllerEndpoint>> {
+    Ok(crate::nodes::controller_from_yaml(&std::fs::read_to_string(config)?))
 }
 
-/// The elevated supervisor must refuse to run an unowned privileged kernel.
+pub fn detach_tun(child: &mut Child, controller: Option<&crate::nodes::ControllerEndpoint>) {
+    if let Some(endpoint) = controller
+        && matches!(child.try_wait(), Ok(None))
+    {
+        crate::nodes::patch_tun_disable(endpoint);
+    }
+}
+
+/// Never leave an unowned child behind on a crash.
 pub fn try_bind_to_app_lifetime(child: &Child) -> std::io::Result<()> {
     let job = app_job().ok_or_else(|| std::io::Error::other("无法创建内核进程组"))?;
     if unsafe { AssignProcessToJobObject(job, child.as_raw_handle() as Handle) } == 0 {
@@ -169,6 +178,23 @@ fn image_path(pid: u32) -> Option<PathBuf> {
     }
 }
 
+pub fn process_alive(pid: u32) -> std::io::Result<bool> {
+    unsafe {
+        let process = OpenProcess(SYNCHRONIZE, 0, pid);
+        if process.is_null() {
+            let err = std::io::Error::last_os_error();
+            return if err.raw_os_error() == Some(87) { Ok(false) } else { Err(err) };
+        }
+        let result = match WaitForSingleObject(process, 0) {
+            0 => Ok(false),
+            258 => Ok(true), // WAIT_TIMEOUT
+            _ => Err(std::io::Error::last_os_error()),
+        };
+        CloseHandle(process);
+        result
+    }
+}
+
 fn normalized(path: &Path) -> String {
     path.to_string_lossy().replace('/', "\\").trim_end_matches('\\').to_lowercase()
 }
@@ -191,7 +217,7 @@ fn stray_kernels(root: &Path, keep: Option<u32>) -> Vec<StrayKernel> {
     let own = std::process::id();
     rows.iter()
         .filter(|row| row.pid != own && Some(row.pid) != keep)
-        .filter(|row| row.name.to_lowercase().ends_with(".exe"))
+        .filter(|row| row.name.eq_ignore_ascii_case("core.exe"))
         .filter(|row| image_path(row.pid).is_some_and(|path| normalized(&path).starts_with(&root)))
         .filter(|row| {
             let parent = rows.iter().find(|candidate| candidate.pid == row.parent);
@@ -199,7 +225,8 @@ fn stray_kernels(root: &Path, keep: Option<u32>) -> Vec<StrayKernel> {
                 None => true,
                 // Our own earlier child that we lost track of is a stray as well.
                 Some(parent) if parent.pid == own => true,
-                Some(parent) => parent.name.to_lowercase() != app_name,
+                Some(parent) => !parent.name.eq_ignore_ascii_case(&app_name)
+                    && !parent.name.eq_ignore_ascii_case("billow-service.exe"),
             }
         })
         .map(|row| StrayKernel { pid: row.pid })
@@ -289,7 +316,7 @@ mod tests {
             .stdout(Stdio::null())
             .spawn()
             .unwrap();
-        bind_to_app_lifetime(&child);
+        try_bind_to_app_lifetime(&child).unwrap();
         assert!(child.try_wait().unwrap().is_none());
         let _ = child.kill();
         let _ = child.wait();

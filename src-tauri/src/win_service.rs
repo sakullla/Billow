@@ -2934,6 +2934,7 @@ mod platform {
 
     struct ManagedKernel {
         child: Child,
+        controller: Option<crate::nodes::ControllerEndpoint>,
         job: Option<OwnedHandle>,
         session_id: u64,
         pid: u32,
@@ -2941,6 +2942,7 @@ mod platform {
 
     impl ManagedKernel {
         fn stop_and_wait(&mut self) {
+            crate::win_process::detach_tun(&mut self.child, self.controller.as_ref());
             // Closing the kill-on-close Job Object terminates the kernel and any
             // child processes immediately; `wait()` guarantees ports are released
             // before Launch/Stop returns.
@@ -3583,6 +3585,7 @@ mod platform {
         state: &'static ServiceRuntimeState,
         session_id: u64,
     ) -> io::Result<(ManagedKernel, u32)> {
+        let controller = crate::win_process::tun_controller(&launch.config)?;
         let job = create_kill_on_close_job()?;
         let mut child = kernel_command(launch)
             .stdin(Stdio::null())
@@ -3641,6 +3644,7 @@ mod platform {
         Ok((
             ManagedKernel {
                 child,
+                controller,
                 job: Some(job),
                 session_id,
                 pid,

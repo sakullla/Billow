@@ -87,7 +87,7 @@ pub(crate) use shims::{
 };
 #[cfg(target_os = "windows")]
 #[allow(unused_imports)]
-pub(crate) use shims::{elevation, win_process};
+pub(crate) use shims::{elevation, win_process, win_proxy};
 
 use std::net::SocketAddr;
 use std::path::PathBuf;

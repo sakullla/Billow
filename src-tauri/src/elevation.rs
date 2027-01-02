@@ -346,6 +346,7 @@ fn supervise(
     output.write_all(READY)?;
     let mut reader = BufReader::new(input);
     let mut child: Option<std::process::Child> = None;
+    let mut controller = None;
     loop {
         let command = wait_for_command(
             parent.as_raw_handle(),
@@ -353,6 +354,11 @@ fn supervise(
             child.as_ref().map(AsRawHandle::as_raw_handle),
         );
         if let Some(mut previous) = child.take() {
+            // A normal stop has already detached the tunnel in ProcessRuntime.
+            // If the UI died, this helper is the last owner that can do so.
+            if !matches!(command, Ok(true)) {
+                crate::win_process::detach_tun(&mut previous, controller.as_ref());
+            }
             stop_child(&mut previous);
         }
         if !command? {
@@ -361,6 +367,7 @@ fn supervise(
         let Some(launch) = read_launch(&mut reader)? else {
             return Ok(());
         };
+        controller = crate::win_process::tun_controller(&launch.config)?;
         child = Some(spawn_kernel(&launch, output)?);
     }
 }

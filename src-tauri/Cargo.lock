@@ -424,6 +424,7 @@ dependencies = [
  "url",
  "webview2-com",
  "windows-core",
+ "winreg",
  "zip 2.6.1",
 ]
 

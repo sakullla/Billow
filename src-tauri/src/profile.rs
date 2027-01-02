@@ -4066,10 +4066,10 @@ impl ProcessRuntime {
         // Android stages its `tun` block away before this point, so a Rust
         // launch with `tun.enable: true` here means the desktop creator path.
         let desktop_tun = self.engine == Engine::Rust && tun_requested;
+        // Even an elevated UI needs a surviving owner to detach Wintun on
+        // process termination. The service/helper owns the kernel job.
         #[cfg(target_os = "windows")]
-        let needs_elevation = tun_requested && !crate::elevation::is_admin();
-        #[cfg(target_os = "windows")]
-        let can_reload = !needs_elevation || self.elevated.is_some() || self.service.is_some();
+        let can_reload = !tun_requested || self.elevated.is_some() || self.service.is_some();
         #[cfg(not(target_os = "windows"))]
         let can_reload = true;
         // A forced restart skips both the no-op and the hot-reload path.
@@ -4145,7 +4145,7 @@ impl ProcessRuntime {
         // transparently falling back to the per-launch UAC helper (`elevation.rs`)
         // when the service is not installed, stopped, or unreachable.
         #[cfg(target_os = "windows")]
-        let mut service_session = if needs_elevation {
+        let mut service_session = if tun_requested {
             match crate::win_service::WinServiceSession::try_connect() {
                 Ok(session) => Some(session),
                 Err(reason) => {
@@ -4166,7 +4166,7 @@ impl ProcessRuntime {
         // second UAC prompt. It keeps the old kernel until the new launch request arrives, and
         // its stdout reader keeps feeding the existing log buffer.
         #[cfg(target_os = "windows")]
-        let mut reused = if needs_elevation && service_session.is_none() {
+        let mut reused = if tun_requested && service_session.is_none() {
             self.elevated.take().filter(|helper| helper.running())
         } else { None };
         #[cfg(target_os = "windows")]
@@ -4175,7 +4175,7 @@ impl ProcessRuntime {
         let reused_logs: Option<CapturedLogs> = None;
         // Consent/handshake precedes shutdown, so cancelling UAC leaves the old session intact.
         #[cfg(target_os = "windows")]
-        let mut elevated = if needs_elevation && service_session.is_none() && reused.is_none() {
+        let mut elevated = if tun_requested && service_session.is_none() && reused.is_none() {
             Some(crate::elevation::ElevatedKernel::prepare()?)
         } else { None };
         self.stop();
@@ -4342,7 +4342,13 @@ impl ProcessRuntime {
             #[cfg(any(target_os = "linux", target_os = "macos"))]
             { self.probe_record = record.take(); }
             #[cfg(target_os = "windows")]
-            crate::win_process::bind_to_app_lifetime(&child);
+            if let Err(error) = crate::win_process::try_bind_to_app_lifetime(&child) {
+                if let Err(stop) = child.kill().and_then(|()| child.wait()) {
+                    return Err(format!("内核进程组绑定失败：{error}；停止内核失败：{stop}"));
+                }
+                fs::remove_file(&config_path).map_err(|err| format!("清理内核配置失败：{err}"))?;
+                return Err(format!("内核进程组绑定失败：{error}"));
+            }
             #[cfg(all(unix, not(target_os = "android")))]
             if !self.controller_only {
                 let _ = fs::write(self.work_dir.join("kernel.pid"), format!("{}\n{}", child.id(), path.display()));
@@ -4730,8 +4736,14 @@ impl KernelLaunch for ProcessRuntime {
         if !alive {
             #[cfg(target_os = "windows")]
             {
-                self.elevated = None;
-                self.service = None;
+                // Unlike a direct Child, a disconnected supervisor has no
+                // ExitStatus. Record this edge once before dropping its handle.
+                if self.elevated.take().is_some() {
+                    self.exit_detail = Some("TUN 授权进程或内核已退出".into());
+                }
+                if self.service.take().is_some() {
+                    self.exit_detail = Some("后台服务连接中断或内核已退出".into());
+                }
             }
             #[cfg(all(unix, not(target_os = "android")))]
             if !self.controller_only && let Some(child) = &self.child {
@@ -6168,6 +6180,10 @@ impl ProfileBook {
         self.connected
     }
 
+    pub(crate) fn needs_kernel_watch(&self) -> bool {
+        self.connected || self.takeover.system_proxy || self.takeover.tun || self.takeover.vpn
+    }
+
     pub fn connected_mixed_port(&self) -> Option<u16> {
         if !self.connected {
             return None;
@@ -6411,7 +6427,7 @@ impl ProfileBook {
         }
         let exit_status = kernel.take_exit_detail()?;
         self.collect_kernel_logs(kernel);
-        if !self.connected && !self.takeover.system_proxy && !self.takeover.tun && !self.takeover.vpn {
+        if !self.needs_kernel_watch() {
             return None;
         }
         let now = now_ms();
@@ -6425,14 +6441,14 @@ impl ProfileBook {
         let can_silent_restart_desktop = self.crash_recoveries == 0
             && !self.startup_guard_active
             && self.platform == ClientPlatform::Desktop
-            && !self.takeover.tun;
+            && (!self.takeover.tun || (cfg!(windows) && !self.kill_switch_engaged()));
         let can_silent_restart_android = self.crash_recoveries == 0
             && !self.startup_guard_active
             && self.platform == ClientPlatform::Android
             && self.takeover.vpn;
         if can_silent_restart_desktop {
             self.crash_recoveries = 1;
-            if self.reload(kernel, false, None).is_ok() && kernel.running() {
+            if self.reload(kernel, self.takeover.tun, None).is_ok() && kernel.running() {
                 self.kernel_running = true;
                 self.reconcile_system_proxy(proxy);
                 self.connected = self.takeover.system_proxy || self.takeover.tun;
@@ -32404,6 +32420,25 @@ rules:
         assert!(!off.kill_switch_blocking && !off.connected);
         assert!(tun.releases >= 1);
         assert!(!book.settings.kill_switch);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_tun_supervisor_loss_recovers_once_even_after_a_status_poll() {
+        let (_dir, mut book, mut kernel, mut proxy, mut tun, mut vpn) = desktop_tun_book("win-tun-recover", false);
+        book.set_system_proxy(false, &mut kernel, &mut proxy, &mut tun, &mut vpn);
+        kernel.crash();
+        book.sync_runtime(&mut kernel);
+        assert!(!book.is_connected() && book.needs_kernel_watch());
+        let healed = book.recover_crashed_kernel(&mut kernel, &mut proxy, &mut tun, &mut vpn).unwrap();
+        assert!(healed.connected && healed.tun && !healed.system_proxy);
+        assert!(yaml_tun_enabled(&kernel.last_yaml));
+        let starts = kernel.starts;
+        kernel.crash();
+        let stopped = book.recover_crashed_kernel(&mut kernel, &mut proxy, &mut tun, &mut vpn).unwrap();
+        assert_eq!(kernel.starts, starts);
+        assert!(!stopped.connected && !tun.enabled && !book.needs_kernel_watch());
+        assert!(stopped.tun_wanted);
     }
 
     #[test]

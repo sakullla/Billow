@@ -294,7 +294,26 @@ pub mod win_process {
         Vec::new()
     }
 
-    pub fn bind_to_app_lifetime(_child: &std::process::Child) {}
+    pub fn try_bind_to_app_lifetime(_child: &std::process::Child) -> std::io::Result<()> {
+        Ok(())
+    }
+}
+
+#[cfg(target_os = "windows")]
+pub mod win_proxy {
+    use crate::takeover::{ProxyEndpoint, SystemProxySettings};
+
+    pub fn set(_: &ProxyEndpoint, _: &SystemProxySettings) -> Result<(), String> {
+        Err("System proxy is unavailable on headless server".into())
+    }
+
+    pub fn clear_if_matches(_: &ProxyEndpoint) -> Result<(), String> {
+        Ok(())
+    }
+
+    pub fn matches(_: &ProxyEndpoint, _: &SystemProxySettings) -> Result<bool, String> {
+        Ok(false)
+    }
 }
 
 pub mod ios_vpn {

@@ -58,6 +58,7 @@ tauri-plugin-single-instance = { version = "2", features = ["deep-link"] }
 # A hidden window asks WebView2 to trim its memory; versions match Tauri's wry.
 webview2-com = "0.39"
 windows-core = "0.62"
+winreg = { version = "0.56", features = ["transactions"] }
 
 [target.'cfg(target_os = "android")'.dependencies]
 # rquickjs ships no prebuilt Android bindings; generate them with the NDK sysroot.
