@@ -1,6 +1,6 @@
 [package]
 name = "billow-cli"
-version = "0.1.98"
+version = "0.1.99"
 description = "Cross-platform Billow CLI session proxy, transparent command shims, quick control, and MCP stdio bridge"
 license = "GPL-3.0-only"
 edition = "2024"
