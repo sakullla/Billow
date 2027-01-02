@@ -39,26 +39,28 @@ onBeforeUnmount(() => {
 })
 
 const TIERS = computed<{ id: McpPermissionTier; label: string }[]>(() => [
-  { id: 'readonly', label: tr('只读观测') },
-  { id: 'controlled_write', label: tr('受控写操作') },
-  { id: 'full_ops', label: tr('完整运维控制') },
+  { id: 'readonly', label: tr('只读') },
+  { id: 'controlled_write', label: tr('受控写入') },
+  { id: 'full_ops', label: tr('完整运维') },
 ])
+
+const anyMcpActive = computed(() => Boolean((showStdio.value && status.value.stdioEnabled) || status.value.httpEnabled))
 
 const tierHint = computed(() => {
   if (status.value.permissionTier === 'full_ops') {
     return status.value.headless
-      ? tr('无头服务端环境默认拒绝高危写操作，以防止无人值守风险')
-      : tr('高危工具调用（切配置 / TUN / Kill Switch / 入口等）将弹出二次确认，60 秒超时自动拒绝')
+      ? tr('无头服务端默认拒绝高危写操作')
+      : tr('高危操作将弹出二次确认，60 秒未确认自动拒绝')
   }
   if (status.value.permissionTier === 'controlled_write') {
-    return tr('允许切节点、测速、编辑规则/托管与暂停守卫；高危系统接管操作仍受拒绝')
+    return tr('允许切节点、测速与编辑规则，拒绝高危接管操作')
   }
-  return tr('默认档位：仅允许查询状态、连接、规则、日志与只读诊断，禁止任何写入操作')
+  return tr('仅允许查询状态、连接、规则与日志')
 })
 
 const httpBadge = computed(() => {
-  if (!status.value.httpEnabled) return tr('已关闭')
-  return status.value.httpRunning ? tr('监听中') : tr('已启用')
+  if (!status.value.httpEnabled) return undefined
+  return status.value.httpRunning ? tr('监听中') : undefined
 })
 
 async function onChangeTier(tier: McpPermissionTier) {
@@ -148,39 +150,15 @@ onMounted(() => {
 <template>
   <div class="sgroup-part" data-testid="mcp-server-section">
     <SettingsRow
-      :title="tr('MCP 运维服务')"
-      :description="tierHint"
-      :badge="status.toolCount ? tr('{0} 个工具', { 0: status.toolCount }) : undefined"
-      setting="mcp-server"
-      :stacked="compact"
-      data-testid="mcp-server-row"
-    >
-      <template #below>
-        <p v-if="status.lastError" class="field-error small mcp-note" role="alert" data-testid="mcp-last-error">
-          <Icon name="alert" :size="13" /><span>{{ status.lastError }}</span>
-        </p>
-      </template>
-      <Segmented
-        :model-value="status.permissionTier"
-        :options="TIERS"
-        size="sm"
-        :disabled="busy"
-        :label="tr('MCP 权限档位')"
-        data-testid="mcp-tier-select"
-        @update:model-value="onChangeTier"
-      />
-    </SettingsRow>
-
-    <SettingsRow
       v-if="showStdio"
-      nested
-      :title="tr('CLI stdio 传输（billow mcp）')"
-      :description="tr('供 Claude Code / Cursor / Codex 直接拉起，经当前用户本机受鉴权 IPC 通信，不开放网络端口')"
+      :title="tr('MCP 命令行传输（stdio）')"
+      :description="tr('供 Claude Code / Cursor / Codex 通过 billow mcp 连接')"
       setting="mcp-stdio"
       data-testid="mcp-stdio-row"
     >
       <div class="mcp-inline-actions">
         <button
+          v-if="status.stdioEnabled"
           type="button"
           class="btn ghost sm"
           data-testid="mcp-copy-stdio"
@@ -191,7 +169,7 @@ onMounted(() => {
         <Toggle
           :model-value="status.stdioEnabled"
           :busy="busy"
-          :label="tr('CLI stdio 传输（billow mcp）')"
+          :label="tr('MCP 命令行传输（stdio）')"
           data-testid="mcp-stdio-toggle"
           @update:model-value="onToggleStdio"
         />
@@ -199,19 +177,43 @@ onMounted(() => {
     </SettingsRow>
 
     <SettingsRow
-      nested
-      :title="tr('本地 Streamable HTTP 端点')"
-      :description="tr('默认关闭；强制仅监听 127.0.0.1 并要求 Bearer Token 鉴权（严禁暴露明文密钥与静默解锁）')"
+      :title="tr('MCP 本地 HTTP 服务')"
+      :description="tr('仅监听 127.0.0.1，需 Bearer Token 鉴权')"
       :badge="httpBadge"
       setting="mcp-http"
       data-testid="mcp-http-row"
     >
+      <template #below>
+        <p v-if="status.lastError" class="field-error small mcp-note" role="alert" data-testid="mcp-last-error">
+          <Icon name="alert" :size="13" /><span>{{ status.lastError }}</span>
+        </p>
+      </template>
       <Toggle
         :model-value="status.httpEnabled"
         :busy="busy"
-        :label="tr('本地 Streamable HTTP 端点')"
+        :label="tr('MCP 本地 HTTP 服务')"
         data-testid="mcp-http-toggle"
         @update:model-value="onToggleHttp"
+      />
+    </SettingsRow>
+
+    <SettingsRow
+      v-if="anyMcpActive"
+      nested
+      :title="tr('MCP 权限档位')"
+      :description="tierHint"
+      setting="mcp-server"
+      :stacked="compact"
+      data-testid="mcp-server-row"
+    >
+      <Segmented
+        :model-value="status.permissionTier"
+        :options="TIERS"
+        size="sm"
+        :disabled="busy"
+        :label="tr('MCP 权限档位')"
+        data-testid="mcp-tier-select"
+        @update:model-value="onChangeTier"
       />
     </SettingsRow>
 
@@ -301,10 +303,11 @@ onMounted(() => {
     </template>
 
     <SettingsRow
+      v-if="anyMcpActive"
       nav
       nested
       :title="tr('MCP 审计日志')"
-      :description="tr('查看所有写操作与高危确认调用记录（脱敏参数与耗时）')"
+      :description="tr('查看写操作与高危调用记录')"
       data-testid="mcp-audit-open"
       @open="openAuditLogs"
     />

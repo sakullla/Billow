@@ -35,7 +35,10 @@ const firewallDrift = ref<FirewallDriftReport | null>(null)
 const firewallBusy = ref(false)
 
 async function checkFirewallDrift() {
-  if (!isWindowsDesktop.value) return
+  if (!isWindowsDesktop.value || !hasLanInbound.value) {
+    firewallDrift.value = null
+    return
+  }
   try {
     firewallDrift.value = await store.detectInboundFirewallDrift()
   } catch {
@@ -301,8 +304,8 @@ async function saveInbound() {
     <SettingsRow
       :title="tr('多本地代理入口')"
       :description="inbounds.length
-        ? tr('已启用 {0} / {1} 个（上限 16 个），可绑定不同策略组或节点并独立鉴权', { 0: enabledCount, 1: inbounds.length })
-        : tr('支持最多 16 个独立 Mixed / SOCKS5 / HTTP 本地入口，互不干扰')"
+        ? tr('已启用 {0} / {1} 个独立入口', { 0: enabledCount, 1: inbounds.length })
+        : tr('按需添加独立端口并绑定不同出站目标')"
       setting="custom-inbounds"
       :stacked="compact"
       data-testid="custom-inbounds-row"
@@ -313,7 +316,7 @@ async function saveInbound() {
           <span>{{ tr('局域网暴露防护生效中：开放局域网的自定义入口已临时收窄至 127.0.0.1，原配置未改动') }}</span>
         </p>
         <div
-          v-if="isWindowsDesktop && firewallDrift && !firewallDrift.in_sync"
+          v-if="isWindowsDesktop && hasLanInbound && firewallDrift && !firewallDrift.in_sync"
           class="ci-drift-bar small"
           role="status"
           data-testid="custom-inbounds-firewall-drift"
@@ -367,17 +370,13 @@ async function saveInbound() {
       <div class="srow-main min0">
         <div class="ci-item-head">
           <span class="srow-title">{{ item.name }}</span>
-          <span class="ci-badge">{{ protocolLabel(item.protocol) }}</span>
-          <span class="ci-badge mono">{{ effectiveListen(item) }}:{{ item.port }}</span>
-          <span v-if="item.allow_lan && lanNarrowed" class="ci-badge warn">{{ tr('已收窄') }}</span>
-          <span v-else-if="item.allow_lan" class="ci-badge">{{ tr('局域网') }}</span>
-          <span v-if="item.username" class="ci-badge" data-testid="custom-inbound-auth-badge">{{ tr('需认证') }}</span>
-          <span v-if="item.fail_closed" class="ci-badge">Fail-Closed</span>
+          <span class="ci-endpoint mono">{{ effectiveListen(item) }}:{{ item.port }}</span>
+          <span v-if="item.allow_lan && lanNarrowed" class="ci-tag warn">{{ tr('已收窄') }}</span>
+          <span v-if="item.username" class="ci-tag" data-testid="custom-inbound-auth-badge">{{ tr('需认证') }}</span>
         </div>
         <div class="srow-desc">
-          {{ targetLabel(item) }}
-          <span v-if="item.bypass_lan"> · {{ tr('局域网直连') }}</span>
-          <span v-if="item.udp"> · UDP</span>
+          {{ protocolLabel(item.protocol) }} · {{ targetLabel(item) }}
+          <span v-if="item.allow_lan && !lanNarrowed"> · {{ tr('局域网') }}</span>
         </div>
       </div>
       <div class="ci-item-actions">
@@ -573,20 +572,19 @@ async function saveInbound() {
 }
 .ci-item-head {
   display: flex;
-  align-items: center;
+  align-items: baseline;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 8px;
 }
-.ci-badge {
-  font-size: 11px;
-  line-height: 1.4;
-  padding: 1px 7px;
-  border-radius: 999px;
-  background: var(--surface-2);
+.ci-endpoint {
+  font-size: 12px;
   color: var(--text-2);
 }
-.ci-badge.warn {
-  background: var(--fair-soft);
+.ci-tag {
+  font-size: 11.5px;
+  color: var(--text-2);
+}
+.ci-tag.warn {
   color: var(--fair-ink);
 }
 .ci-note {

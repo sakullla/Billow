@@ -657,4 +657,140 @@ export default {
   'WSL 出站目标': 'WSL outbound target',
   'WSL 混合端口': 'WSL mixed port',
   'WSL 终端环境变量命令': 'WSL terminal export command',
+
+  // UI/UX simplification & declutter copy
+  '阻断 QUIC': 'Block QUIC',
+  '允许 QUIC': 'Allow QUIC',
+  '{0} 条内网白名单': '{0} LAN whitelist entries',
+  '{0} 个静态节点': '{0} static nodes',
+  '{0} 条副通道': '{0} split-lanes',
+  '命令行/目录过滤': 'Cmdline/CWD filter',
+  '当前未开启 TUN，按应用分流将在开启桌面 TUN 后生效。':
+    'TUN is currently off; per-app routing takes effect once desktop TUN is enabled.',
+  '启用应用分流': 'Enable app routing',
+  '按应用独立指定代理、直连或阻止': 'Route, direct, or block traffic per app',
+  '未命中应用': 'Unmatched apps',
+  '未配置规则的应用默认走此策略': 'Default action for apps without a matching rule',
+  '默认分流（可选）': 'Default routing (optional)',
+  '高级策略': 'Advanced policy',
+  '代理应用默认阻断 QUIC': 'Block QUIC for proxied apps',
+  '阻断 UDP/443 以稳定回退代理 TCP': 'Blocks UDP/443 so apps fall back cleanly to TCP',
+  '内网 / NAS 直连白名单': 'LAN / NAS direct whitelist',
+  '已配置 {0} 条私有网段': '{0} private subnets configured',
+  '可选，允许指定局域网段直连': 'Optional direct bypass for private subnets',
+  '已保存 {0} 个节点快照': '{0} node snapshots saved',
+  '切换订阅后仍可供应用固定出站': 'Persists across subscription switches for pinned app routing',
+  '应用规则 ({0})': 'App rules ({0})',
+  '搜索应用或进程': 'Search apps or processes',
+  '添加应用': 'Add app',
+  '手动新建': 'New rule',
+  '点击「添加应用」快速选择已安装应用或运行中进程':
+    'Click "Add app" to pick an installed app or running process',
+  '选择已安装应用': 'Pick installed app',
+  '选择运行中进程': 'Pick running process',
+  '应用 / 规则名称': 'App / rule name',
+  '例如：Cursor': 'e.g. Cursor',
+  '处理方式': 'Action',
+  '出站目标': 'Outbound target',
+  '静态节点': 'Static node',
+  '请选择静态节点': 'Select static node',
+  '尚未配置静态节点': 'No static nodes yet',
+  '高级匹配与策略（路径、命令行、副通道、网络锁）':
+    'Advanced matching & policy (paths, cmdline, split-lanes, lock)',
+  '共享运行时过滤（node / python / pwsh 等）':
+    'Shared runtime filters (node / python / pwsh, etc.)',
+  '命令行模式（* / ? 通配符）': 'Command-line patterns (* / ? wildcards)',
+  '工作目录 CWD 前缀': 'Working directory (CWD) prefixes',
+  'QUIC 策略': 'QUIC policy',
+  '允许 QUIC 走代理': 'Allow QUIC over proxy',
+  '继承子进程': 'Inherit child processes',
+  '目标失效时阻断': 'Block if target unavailable',
+  '放行 Tailscale 直连': 'Bypass Tailscale directly',
+  '放行内网白名单': 'Bypass LAN whitelist',
+  '按应用持久化网络锁': 'Per-app persistent network lock',
+  '大流量副通道 ({0}/16)': 'Split-lanes ({0}/16)',
+  '指定备用目标': 'Specific fallback target',
+  '内置高流量预设': 'Built-in high-bandwidth presets',
+  '子进程名（逗号分隔）': 'Child process names (comma-separated)',
+  '域名（每行一条）': 'Domains (one per line)',
+  '选择应用': 'Select app',
+  '应用来源': 'App source',
+  '搜索名称或进程…': 'Search name or process…',
+  '未找到匹配的应用': 'No matching apps found',
+  '受保护': 'Protected',
+  '未找到匹配的进程': 'No matching processes found',
+  '按此实例': 'This instance',
+  '巡检出口国家、AI 可用性与 IP 风险漂移':
+    'Monitor exit country, AI availability, and IP risk drift',
+  '桌面通知': 'Desktop notifications',
+  '触发告警、切备或熔断时发送系统通知':
+    'Send system notifications on alerts, failovers, or circuit breaks',
+  '守护规则': 'Guard rules',
+  '已配置 {0} 条规则': '{0} rules configured',
+  '添加规则以监控指定策略组或应用出口':
+    'Add rules to monitor specific proxy groups or apps',
+  '巡检': 'Check',
+  '当前为 Mihomo 内核：熔断阻断仅 Billow Rust 版支持，将降级为告警或自动切备。':
+    'Mihomo kernel active: circuit breaking is Billow Rust only and degrades to alert or failover.',
+  '保护对象': 'Target scope',
+  '关联策略组': 'Linked proxy group',
+  '允许国家/地区（ISO 代码）': 'Allowed countries (ISO codes)',
+  '备用节点（逗号分隔）': 'Fallback nodes (comma-separated)',
+  '高级检测项（周期、风险阈值、漂移锁定）':
+    'Advanced checks (interval, risk threshold, drift lock)',
+  '拒绝机房 IP': 'Reject datacenter IP',
+  '启动或切换节点前验放行': 'Pre-check gate on start or switch',
+  'CLI 命令托管': 'CLI command shims',
+  '已托管 {0} 个命令（{1} 个代理中）': '{0} commands managed ({1} proxied)',
+  '为常用终端命令创建透明代理入口': 'Create transparent proxy shims for common CLI tools',
+  '快速添加常用 CLI': 'Quick-add common CLIs',
+  '直通': 'Direct',
+  '已启用 {0} / {1} 个独立入口': '{0} / {1} custom inbounds enabled',
+  '按需添加独立端口并绑定不同出站目标':
+    'Add dedicated local ports bound to specific outbound targets',
+  '在公用或未信任网络下自动将局域网端口收窄至本机':
+    'Automatically restrict LAN listeners to localhost on public or untrusted networks',
+  '已临时收窄至 127.0.0.1，回到信任网络后自动恢复':
+    'Temporarily restricted to 127.0.0.1; restores automatically on trusted networks',
+  '当前网络受信任，维持原局域网共享设置':
+    'Current network is trusted; keeping saved LAN sharing settings',
+  '只读': 'Read-only',
+  '受控写入': 'Controlled write',
+  '完整运维': 'Full ops',
+  '无头服务端默认拒绝高危写操作':
+    'Headless server mode blocks high-risk write operations by default',
+  '高危操作将弹出二次确认，60 秒未确认自动拒绝':
+    'High-risk actions require confirmation and auto-deny after 60s',
+  '允许切节点、测速与编辑规则，拒绝高危接管操作':
+    'Allows switching nodes, testing, and editing rules; blocks high-risk takeover changes',
+  '仅允许查询状态、连接、规则与日志':
+    'Allows querying status, connections, rules, and logs only',
+  'MCP 命令行传输（stdio）': 'MCP CLI transport (stdio)',
+  '供 Claude Code / Cursor / Codex 通过 billow mcp 连接':
+    'Connect Claude Code, Cursor, or Codex via billow mcp',
+  'MCP 本地 HTTP 服务': 'MCP local HTTP server',
+  '仅监听 127.0.0.1，需 Bearer Token 鉴权':
+    'Listens on 127.0.0.1 only with Bearer Token auth',
+  '查看写操作与高危调用记录': 'Inspect write and high-risk tool invocations',
+  '自动探测 WSL 2 网络模式并提供独立代理端口':
+    'Auto-detect WSL 2 network mode and expose a dedicated proxy port',
+  '未检测到已安装的 WSL 2': 'No WSL 2 installation detected',
+  'Windows 防火墙放行': 'Windows Firewall access',
+  '未放行 WSL 子网：{0}': 'WSL subnet not allowed yet: {0}',
+  '同步 WSL 入站防火墙规则': 'Sync WSL inbound firewall rules',
+  '立即放行': 'Allow now',
+  'WSL 终端代理命令': 'WSL shell proxy command',
+  '复制命令': 'Copy command',
+  '持久化防泄漏锁': 'Persistent leak-proof lock',
+  '比普通 Kill Switch 更严格：关闭应用或重启电脑后仍阻断直连':
+    'Stricter than regular Kill Switch: keeps blocking direct traffic after exit or reboot',
+  '离线阻断时放行内网白名单': 'Allow LAN whitelist while offline-locked',
+  '仅放行全局内网白名单交集，DNS 与阻止规则仍优先':
+    'Allows only the global LAN whitelist; DNS and block rules still take priority',
+  '清除全部持久化 WFP 规则并恢复联网':
+    'Clear all persistent WFP filters and restore connectivity',
+  '解除网络锁': 'Unlock network',
+  '按应用分流规则': 'Per-app routing rules',
+  '在「规则 › 应用」按应用指定代理或直连':
+    'Configure per-app proxy or direct rules in Rules › Apps',
 } satisfies Record<string, string>

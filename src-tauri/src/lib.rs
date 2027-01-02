@@ -11683,7 +11683,10 @@ fn set_custom_inbounds(
         } = session;
         book.set_custom_inbounds(inbounds, runtime, proxy, tun, vpn)
     })?;
-    let _ = sync_windows_inbound_firewall_best_effort(&app);
+    let app_fw = app.clone();
+    std::thread::spawn(move || {
+        let _ = sync_windows_inbound_firewall_best_effort(&app_fw);
+    });
     refresh_tray(&app, &snapshot);
     notify_sync_local_change(&app);
     let _ = app.emit("profile-changed", &snapshot);
@@ -11716,7 +11719,10 @@ fn set_wsl_proxy(
         } = session;
         book.set_wsl_proxy(config, listen_addrs, runtime, proxy, tun, vpn)
     })?;
-    let _ = sync_windows_inbound_firewall_best_effort(&app);
+    let app_fw = app.clone();
+    std::thread::spawn(move || {
+        let _ = sync_windows_inbound_firewall_best_effort(&app_fw);
+    });
     refresh_tray(&app, &snapshot);
     notify_sync_local_change(&app);
     let _ = app.emit("profile-changed", &snapshot);

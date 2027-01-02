@@ -24,6 +24,7 @@ import GroupedList from './GroupedList.vue'
 import Icon from './Icon.vue'
 import ListRow from './ListRow.vue'
 import Modal from './Modal.vue'
+import Segmented from './Segmented.vue'
 import Toggle from './Toggle.vue'
 
 const props = withDefaults(defineProps<{ compact?: boolean }>(), { compact: false })
@@ -65,6 +66,56 @@ const staticProxyNames = computed(() =>
 )
 
 const query = ref('')
+const advancedPolicyOpen = ref(false)
+const editorAdvancedOpen = ref(false)
+
+const ACTION_OPTIONS = computed(() => [
+  { id: 'proxy' as AppRuleAction, label: tr('代理') },
+  { id: 'direct' as AppRuleAction, label: tr('直连') },
+  { id: 'block' as AppRuleAction, label: tr('阻止') },
+])
+
+const PICKER_TABS = computed(() => [
+  { id: 'apps' as const, label: tr('已安装应用 ({0})', { 0: installedApps.value.length }) },
+  { id: 'processes' as const, label: tr('运行中进程 ({0})', { 0: runningProcesses.value.length }) },
+])
+
+const advancedPolicySummary = computed(() => {
+  const parts: string[] = []
+  parts.push(config.value.drop_quic_by_default ? tr('阻断 QUIC') : tr('允许 QUIC'))
+  if (config.value.lan_bypass_whitelist.length) {
+    parts.push(tr('{0} 条内网白名单', { 0: config.value.lan_bypass_whitelist.length }))
+  }
+  const staticCount = (config.value.static_proxies ?? []).length
+  if (staticCount) {
+    parts.push(tr('{0} 个静态节点', { 0: staticCount }))
+  }
+  return parts.join(' · ')
+})
+
+function appInitial(name: string): string {
+  const trimmed = name.trim()
+  if (!trimmed) return 'A'
+  return trimmed.slice(0, 1).toUpperCase()
+}
+
+function shortPathLabel(raw?: string | null): string {
+  if (!raw) return ''
+  const normalized = raw.replace(/\\/g, '/')
+  const parts = normalized.split('/').filter(Boolean)
+  if (parts.length <= 2) return raw
+  return `${parts[parts.length - 2]}/${parts[parts.length - 1]}`
+}
+
+function ruleExtrasSummary(rule: AppRule): string {
+  const parts: string[] = []
+  if (rule.split_lanes.length) parts.push(tr('{0} 条副通道', { 0: rule.split_lanes.length }))
+  if (rule.cmdline_patterns.length || rule.cwd_prefixes.length) parts.push(tr('命令行/目录过滤'))
+  if (rule.kill_switch && isWindows.value) parts.push('Kill Switch')
+  if (rule.allow_quic === true) parts.push(tr('允许 QUIC'))
+  return parts.join(' · ')
+}
+
 const filteredRules = computed(() => {
   const q = query.value.trim().toLowerCase()
   if (!q) return config.value.rules
@@ -669,6 +720,17 @@ function loadRuleForm(rule: AppRule) {
     presets: [...lane.presets],
   }))
   resolvePathInput.value = ''
+  editorAdvancedOpen.value = Boolean(
+    rule.dir_prefixes.length ||
+      rule.cmdline_patterns.length ||
+      rule.cwd_prefixes.length ||
+      rule.split_lanes.length ||
+      rule.kill_switch ||
+      rule.fail_closed ||
+      rule.allow_quic !== null ||
+      rule.bypass_tailscale ||
+      rule.bypass_lan_whitelist,
+  )
 }
 
 function appendLine(current: string, value: string): string {
@@ -996,9 +1058,11 @@ function pickRunningProcess(proc: DesktopProcessEntry, instance?: ActiveRuntimeI
   }
   if (instance?.cwd) {
     form.cwdPrefixesText = appendLine(form.cwdPrefixesText, instance.cwd)
+    editorAdvancedOpen.value = true
   }
   if (instance?.cmdline_sanitized) {
     form.cmdlinePatternsText = appendLine(form.cmdlinePatternsText, instance.cmdline_sanitized)
+    editorAdvancedOpen.value = true
   }
   pickerOpen.value = false
 }
@@ -1020,6 +1084,7 @@ watch(
       const existing = config.value.rules.find((r) => r.id === req.ruleId)
       if (existing) {
         openEditRule(existing)
+        editorAdvancedOpen.value = true
         startAddSplitLane({ host: req.host, processName: req.processName })
         return
       }
@@ -1059,7 +1124,7 @@ watch(
       </div>
       <div v-else-if="!snap.tun && config.enabled" class="ar-notice info" data-testid="app-rules-tun-hint">
         <Icon name="info" :size="16" />
-        <span class="min0">{{ tr('当前未开启桌面 TUN 模式：按应用规则需开启桌面 TUN 后生效（CLI 托管与自定义本地入口可独立生效）。') }}</span>
+        <span class="min0">{{ tr('当前未开启 TUN，按应用分流将在开启桌面 TUN 后生效。') }}</span>
         <button type="button" class="btn small" @click="store.openSettings('tun')">
           {{ tr('前往 TUN 设置') }}
         </button>
@@ -1074,145 +1139,179 @@ watch(
         </div>
       </div>
 
-      <!-- Global Policy Group -->
-      <GroupedList :title="tr('全局分应用策略')">
+      <!-- Master Toggle & Compact Policy Card (Collapsed to a single row when OFF) -->
+      <GroupedList>
         <ListRow
-          :title="tr('启用分应用精细路由')"
-          :subtitle="tr('按应用独立指定代理、直连或阻止，支持子进程血缘继承与大流量副通道')"
+          :title="tr('启用应用分流')"
+          :subtitle="tr('按应用独立指定代理、直连或阻止')"
         >
           <template #actions>
             <Toggle
               :model-value="config.enabled"
               :disabled="busy"
-              :label="tr('启用分应用精细路由')"
+              :label="tr('启用应用分流')"
               data-testid="app-rules-master-toggle"
               @update:model-value="toggleMaster"
             />
           </template>
         </ListRow>
 
-        <ListRow
-          :title="tr('未命中应用的默认策略')"
-          :subtitle="tr('自动豁免系统核心组件、安全软件、Billow 与内核自身及回环/局域网；默认阻止仅在内核数据面生效，不锁死整机')"
-        >
-          <template #actions>
-            <div class="ar-inline-controls">
-              <select
-                class="input ar-select"
-                :value="config.default_policy"
-                :disabled="busy"
-                data-testid="app-rules-default-policy"
-                @change="changeDefaultPolicy(($event.target as HTMLSelectElement).value as DefaultAppPolicy)"
-              >
-                <option value="direct">{{ tr('默认直连') }}</option>
-                <option value="proxy">{{ tr('默认代理') }}</option>
-                <option value="block">{{ tr('默认阻止') }}</option>
-              </select>
-              <input
-                v-if="config.default_policy === 'proxy'"
-                class="input ar-target-input"
-                type="text"
-                list="ar-group-options"
-                :value="config.default_target ?? ''"
-                :placeholder="tr('默认分流（可选组/节点）')"
-                :disabled="busy"
-                @change="changeDefaultTarget(($event.target as HTMLInputElement).value)"
-              />
-            </div>
-          </template>
-        </ListRow>
+        <template v-if="config.enabled">
+          <ListRow
+            :title="tr('未命中应用')"
+            :subtitle="tr('未配置规则的应用默认走此策略')"
+          >
+            <template #actions>
+              <div class="ar-inline-controls">
+                <select
+                  class="input sm ar-select"
+                  :value="config.default_policy"
+                  :disabled="busy"
+                  data-testid="app-rules-default-policy"
+                  @change="changeDefaultPolicy(($event.target as HTMLSelectElement).value as DefaultAppPolicy)"
+                >
+                  <option value="direct">{{ tr('默认直连') }}</option>
+                  <option value="proxy">{{ tr('默认代理') }}</option>
+                  <option value="block">{{ tr('默认阻止') }}</option>
+                </select>
+                <input
+                  v-if="config.default_policy === 'proxy'"
+                  class="input sm ar-target-input"
+                  type="text"
+                  list="ar-group-options"
+                  :value="config.default_target ?? ''"
+                  :placeholder="tr('默认分流（可选）')"
+                  :disabled="busy"
+                  @change="changeDefaultTarget(($event.target as HTMLInputElement).value)"
+                />
+              </div>
+            </template>
+          </ListRow>
 
-        <ListRow
-          :title="tr('代理应用默认阻断 UDP/443 QUIC')"
-          :subtitle="tr('促使浏览器与客户端稳定回退代理 TCP；可在单条规则中单独开启允许 QUIC')"
-        >
-          <template #actions>
-            <Toggle
-              :model-value="config.drop_quic_by_default"
-              :disabled="busy"
-              :label="tr('代理应用默认阻断 UDP/443 QUIC')"
-              @update:model-value="toggleDropQuic"
-            />
-          </template>
-        </ListRow>
+          <button
+            type="button"
+            class="ar-disclosure-row"
+            :aria-expanded="advancedPolicyOpen"
+            data-testid="app-rules-advanced-toggle"
+            @click="advancedPolicyOpen = !advancedPolicyOpen"
+          >
+            <span class="ar-disclosure-title">{{ tr('高级策略') }}</span>
+            <span class="ar-disclosure-meta">
+              <span>{{ advancedPolicySummary }}</span>
+              <Icon name="chevron-right" :size="14" class="ar-chevron" :class="{ open: advancedPolicyOpen }" />
+            </span>
+          </button>
 
-        <ListRow
-          :title="tr('全局内网 / NAS 直连白名单')"
-          :subtitle="tr('已配置 {0} / 32 条私有网段（自动排除本机默认网关，严禁放行 53/853）', { 0: config.lan_bypass_whitelist.length })"
-        >
-          <template #actions>
-            <button type="button" class="btn small" data-testid="app-rules-lan-whitelist-btn" @click="openLanWhitelist">
-              {{ tr('管理白名单') }}
-            </button>
-          </template>
-        </ListRow>
+          <template v-if="advancedPolicyOpen">
+            <ListRow
+              :title="tr('代理应用默认阻断 QUIC')"
+              :subtitle="tr('阻断 UDP/443 以稳定回退代理 TCP')"
+            >
+              <template #actions>
+                <Toggle
+                  :model-value="config.drop_quic_by_default"
+                  :disabled="busy"
+                  :label="tr('代理应用默认阻断 QUIC')"
+                  @update:model-value="toggleDropQuic"
+                />
+              </template>
+            </ListRow>
 
-        <ListRow
-          :title="tr('跨订阅静态节点')"
-          :subtitle="tr('已保存 {0} / 64 个静态节点快照（切换订阅后仍可供应用规则固定出站）', { 0: (config.static_proxies ?? []).length })"
-        >
-          <template #actions>
-            <button type="button" class="btn small" data-testid="app-rules-static-proxies-btn" @click="openStaticProxies">
-              {{ tr('管理静态节点') }}
-            </button>
+            <ListRow
+              :title="tr('内网 / NAS 直连白名单')"
+              :subtitle="config.lan_bypass_whitelist.length
+                ? tr('已配置 {0} 条私有网段', { 0: config.lan_bypass_whitelist.length })
+                : tr('可选，允许指定局域网段直连')"
+            >
+              <template #actions>
+                <button type="button" class="btn small" data-testid="app-rules-lan-whitelist-btn" @click="openLanWhitelist">
+                  {{ tr('管理') }}
+                </button>
+              </template>
+            </ListRow>
+
+            <ListRow
+              :title="tr('跨订阅静态节点')"
+              :subtitle="(config.static_proxies ?? []).length
+                ? tr('已保存 {0} 个节点快照', { 0: (config.static_proxies ?? []).length })
+                : tr('切换订阅后仍可供应用固定出站')"
+            >
+              <template #actions>
+                <button type="button" class="btn small" data-testid="app-rules-static-proxies-btn" @click="openStaticProxies">
+                  {{ tr('管理') }}
+                </button>
+              </template>
+            </ListRow>
           </template>
-        </ListRow>
+        </template>
       </GroupedList>
 
-      <!-- Per-App Rules List -->
-      <GroupedList :title="tr('逐应用规则 ({0})', { 0: config.rules.length })">
+      <!-- Per-App Rules List (Only shown when enabled) -->
+      <GroupedList v-if="config.enabled" :title="config.rules.length ? tr('应用规则 ({0})', { 0: config.rules.length }) : tr('应用规则')">
         <template #action>
           <div class="ar-toolbar">
             <input
+              v-if="config.rules.length"
               v-model="query"
-              class="input ar-search"
+              class="input sm ar-search"
               type="search"
               data-page-search
-              :placeholder="tr('搜索应用、进程名或路径')"
+              :placeholder="tr('搜索应用或进程')"
             />
-            <button type="button" class="btn small" data-testid="app-rules-pick-app" @click="openPicker('apps')">
-              {{ tr('选择应用/进程') }}
+            <button type="button" class="btn small primary" data-testid="app-rules-pick-app" @click="openPicker('apps')">
+              <Icon name="plus" :size="14" />{{ tr('添加应用') }}
             </button>
-            <button type="button" class="btn small primary" data-testid="app-rules-add" @click="openCreateRule()">
-              {{ tr('新建规则') }}
+            <button type="button" class="btn small" data-testid="app-rules-add" @click="openCreateRule()">
+              {{ tr('手动新建') }}
             </button>
           </div>
         </template>
 
         <div v-if="!filteredRules.length" class="ar-empty">
-          <span>{{ config.rules.length ? tr('没有匹配的应用规则') : tr('尚未添加应用规则，可从已安装应用、运行中进程或本地文件快速创建') }}</span>
+          <span>{{ config.rules.length ? tr('没有匹配的应用规则') : tr('点击「添加应用」快速选择已安装应用或运行中进程') }}</span>
         </div>
 
         <div
           v-for="rule in filteredRules"
           :key="rule.id"
           class="ar-rule-row"
+          :class="{ disabled: !rule.enabled }"
           :data-testid="`app-rule-row-${rule.id}`"
         >
+          <span class="ar-avatar" aria-hidden="true">{{ appInitial(rule.name) }}</span>
           <div class="ar-rule-info min0">
             <div class="ar-rule-head">
               <span class="ar-rule-name">{{ rule.name }}</span>
-              <span class="ar-badge" :class="rule.action">{{ actionLabel(rule.action) }}</span>
-              <span class="ar-chip mono">{{ targetSummary(rule) }}</span>
-              <span v-if="rule.split_lanes.length" class="ar-chip">
-                {{ tr('副通道 ×{0}', { 0: rule.split_lanes.length }) }}
+              <span class="ar-action-text" :class="rule.action">
+                {{ rule.action === 'proxy' ? `${actionLabel(rule.action)} · ${targetSummary(rule)}` : actionLabel(rule.action) }}
               </span>
-              <span v-if="rule.cmdline_patterns.length || rule.cwd_prefixes.length" class="ar-chip">
-                {{ tr('共享运行时过滤') }}
-              </span>
-              <span v-if="rule.msix_package_families.length && isWindows" class="ar-chip">MSIX</span>
-              <span v-if="rule.kill_switch && isWindows" class="ar-chip warn">Kill Switch</span>
-              <span v-if="rule.allow_quic === true" class="ar-chip">QUIC</span>
             </div>
-            <div class="ar-rule-sub mono">{{ matchSummary(rule) }}</div>
+            <div class="ar-rule-sub">
+              <span class="mono">{{ matchSummary(rule) }}</span>
+              <span v-if="ruleExtrasSummary(rule)" class="ar-rule-extras"> · {{ ruleExtrasSummary(rule) }}</span>
+            </div>
           </div>
 
           <div class="ar-rule-actions">
-            <button type="button" class="btn small" :disabled="busy" @click="openEditRule(rule)">
-              {{ tr('编辑') }}
+            <button
+              type="button"
+              class="icon-btn sm"
+              :disabled="busy"
+              :title="tr('编辑')"
+              :aria-label="tr('编辑')"
+              @click="openEditRule(rule)"
+            >
+              <Icon name="edit" :size="14" />
             </button>
-            <button type="button" class="btn small" :disabled="busy" @click="removeRule(rule.id)">
-              {{ tr('删除') }}
+            <button
+              type="button"
+              class="icon-btn sm danger-text"
+              :disabled="busy"
+              :title="tr('删除')"
+              :aria-label="tr('删除')"
+              @click="removeRule(rule.id)"
+            >
+              <Icon name="trash" :size="14" />
             </button>
             <Toggle
               :model-value="rule.enabled"
@@ -1248,24 +1347,37 @@ watch(
       <div class="ar-form">
         <p v-if="editorError" class="ar-error" role="alert">{{ editorError }}</p>
 
+        <!-- Quick app / process picker bar -->
+        <div class="ar-picker-bar">
+          <button type="button" class="btn small" @click="openPicker('apps')">{{ tr('选择已安装应用') }}</button>
+          <button type="button" class="btn small" @click="openPicker('processes')">{{ tr('选择运行中进程') }}</button>
+        </div>
+
         <div class="ar-grid">
           <label class="ar-field">
-            <span>{{ tr('规则名称') }}</span>
-            <input v-model="form.name" class="input" type="text" :placeholder="tr('例如：Cursor IDE')" />
+            <span>{{ tr('应用 / 规则名称') }}</span>
+            <input v-model="form.name" class="input" type="text" :placeholder="tr('例如：Cursor')" />
           </label>
-          <label class="ar-field">
-            <span>{{ tr('路由动作') }}</span>
-            <select v-model="form.action" class="input">
-              <option value="proxy">{{ tr('代理 (Proxy)') }}</option>
-              <option value="direct">{{ tr('直连 (Direct)') }}</option>
-              <option value="block">{{ tr('阻止 (Block)') }}</option>
-            </select>
-          </label>
+          <div class="ar-field">
+            <span>{{ tr('处理方式') }}</span>
+            <Segmented
+              :model-value="form.action"
+              :options="ACTION_OPTIONS"
+              size="sm"
+              :label="tr('处理方式')"
+              @update:model-value="(v) => (form.action = v)"
+            />
+          </div>
         </div>
+
+        <label class="ar-field">
+          <span>{{ tr('进程名称（每行一个）') }}</span>
+          <textarea v-model="form.processNamesText" class="input ar-textarea mono" rows="2" placeholder="Cursor.exe" />
+        </label>
 
         <div v-if="form.action === 'proxy'" class="ar-grid">
           <label class="ar-field">
-            <span>{{ tr('出站目标类型') }}</span>
+            <span>{{ tr('出站目标') }}</span>
             <select v-model="form.target_type" class="input">
               <option value="default">{{ tr('跟随默认分流') }}</option>
               <option value="group">{{ tr('指定策略组') }}</option>
@@ -1275,7 +1387,7 @@ watch(
             </select>
           </label>
           <div v-if="form.target_type === 'static_node'" class="ar-field">
-            <label for="ar-static-target-select">{{ tr('静态节点目标') }}</label>
+            <label for="ar-static-target-select">{{ tr('静态节点') }}</label>
             <div class="ar-inline-select" data-testid="app-rule-static-target-row">
               <select
                 id="ar-static-target-select"
@@ -1283,7 +1395,7 @@ watch(
                 class="input"
                 data-testid="app-rule-static-target"
               >
-                <option value="">{{ staticProxyNames.length ? tr('请选择跨订阅静态节点') : tr('尚未配置跨订阅静态节点') }}</option>
+                <option value="">{{ staticProxyNames.length ? tr('请选择静态节点') : tr('尚未配置静态节点') }}</option>
                 <option v-for="n in staticProxyNames" :key="n" :value="n">{{ n }}</option>
                 <option
                   v-if="form.target.trim() && !staticProxyNames.includes(form.target.trim())"
@@ -1298,7 +1410,7 @@ watch(
                 data-testid="app-rule-manage-static-proxies"
                 @click="openStaticProxies"
               >
-                {{ tr('管理静态节点') }}
+                {{ tr('管理') }}
               </button>
             </div>
           </div>
@@ -1313,203 +1425,207 @@ watch(
           </label>
         </div>
 
-        <!-- Quick pickers & local file resolver -->
-        <div class="ar-picker-bar">
-          <button type="button" class="btn small" @click="openPicker('apps')">{{ tr('已安装应用') }}</button>
-          <button type="button" class="btn small" @click="openPicker('processes')">{{ tr('运行中进程 / 共享运行时') }}</button>
-          <div class="ar-resolve-box">
-            <input
-              v-model="resolvePathInput"
-              class="input"
-              type="text"
-              :placeholder="tr('输入本地 .exe / .lnk / .msix / 目录路径并解析')"
-            />
-            <button
-              type="button"
-              class="btn small"
-              :disabled="!resolvePathInput.trim() || resolvingPath"
-              data-testid="app-rule-resolve-btn"
-              @click="resolveLocalAppFile"
-            >
-              {{ tr('解析路径') }}
-            </button>
-          </div>
-        </div>
+        <!-- Collapsible advanced matching, runtime filters, safety flags & split-lanes -->
+        <button
+          type="button"
+          class="ar-editor-disclosure"
+          :aria-expanded="editorAdvancedOpen"
+          data-testid="app-rule-advanced-toggle"
+          @click="editorAdvancedOpen = !editorAdvancedOpen"
+        >
+          <span>{{ tr('高级匹配与策略（路径、命令行、副通道、网络锁）') }}</span>
+          <Icon name="chevron-right" :size="14" class="ar-chevron" :class="{ open: editorAdvancedOpen }" />
+        </button>
 
-        <div class="ar-grid">
-          <label class="ar-field">
-            <span>{{ tr('进程名称（每行一个）') }}</span>
-            <textarea v-model="form.processNamesText" class="input ar-textarea mono" rows="2" placeholder="Cursor.exe" />
-          </label>
-          <label class="ar-field">
-            <span>{{ tr('程序完整路径（每行一个）') }}</span>
-            <textarea v-model="form.processPathsText" class="input ar-textarea mono" rows="2" />
-          </label>
-        </div>
-
-        <div class="ar-grid">
-          <label class="ar-field">
-            <span>{{ tr('目录前缀（每行一个）') }}</span>
-            <textarea v-model="form.dirPrefixesText" class="input ar-textarea mono" rows="2" />
-          </label>
-          <label v-if="isWindows" class="ar-field">
-            <span>{{ tr('Windows MSIX PackageFamily（更新后持续生效）') }}</span>
-            <textarea v-model="form.msixFamiliesText" class="input ar-textarea mono" rows="2" placeholder="Microsoft.WindowsTerminal_8wekyb3d8bbwe" />
-          </label>
-        </div>
-
-        <!-- Shared runtime filters -->
-        <div class="ar-section-head">
-          <strong>{{ tr('共享运行时精细过滤（node / python / pwsh 等，Billow Rust 原生）') }}</strong>
-          <select v-model="form.filter_logic" class="input ar-mini-select">
-            <option value="and">{{ tr('同时满足 (AND)') }}</option>
-            <option value="or">{{ tr('满足任一 (OR)') }}</option>
-          </select>
-        </div>
-        <div class="ar-grid">
-          <label class="ar-field">
-            <span>{{ tr('命令行模式（支持 * / ? 通配符，每行一条）') }}</span>
-            <textarea v-model="form.cmdlinePatternsText" class="input ar-textarea mono" rows="2" placeholder="*mcp-server*" />
-          </label>
-          <label class="ar-field">
-            <span>{{ tr('绝对工作目录 CWD 前缀（拒绝 .. 穿越，每行一条）') }}</span>
-            <textarea v-model="form.cwdPrefixesText" class="input ar-textarea mono" rows="2" placeholder="C:\Users\dev\project" />
-          </label>
-        </div>
-
-        <!-- Behavior & safety flags -->
-        <div class="ar-grid">
-          <label class="ar-field">
-            <span>{{ tr('UDP/443 QUIC 策略') }}</span>
-            <select v-model="form.allowQuicMode" class="input">
-              <option value="default">{{ tr('跟随全局默认') }}</option>
-              <option value="allow">{{ tr('允许 QUIC 走代理（需上游支持 UDP）') }}</option>
-              <option value="block">{{ tr('阻断 QUIC 回退 TCP') }}</option>
-            </select>
-          </label>
-          <label class="ar-field">
-            <span>{{ tr('备注（可选）') }}</span>
-            <input v-model="form.note" class="input" type="text" />
-          </label>
-        </div>
-
-        <div class="ar-checks">
-          <label class="ar-check"><input v-model="form.inherit_children" type="checkbox" /> {{ tr('继承衍生子进程（含墓碑桥接）') }}</label>
-          <label class="ar-check"><input v-model="form.fail_closed" type="checkbox" /> {{ tr('目标失效时阻断 (Fail-Closed)') }}</label>
-          <label v-if="form.action === 'proxy'" class="ar-check"><input v-model="form.bypass_tailscale" type="checkbox" /> {{ tr('放行 Tailscale 网段直连') }}</label>
-          <label v-if="form.action === 'proxy'" class="ar-check"><input v-model="form.bypass_lan_whitelist" type="checkbox" /> {{ tr('放行全局内网/NAS 直连白名单') }}</label>
-          <label v-if="isWindows" class="ar-check" :title="formKillSwitchDisabledReason ?? undefined">
-            <input
-              type="checkbox"
-              :checked="form.kill_switch"
-              :disabled="Boolean(formKillSwitchDisabledReason)"
-              data-testid="app-rule-kill-switch-toggle"
-              @change="onKillSwitchToggle($event)"
-            />
-            {{ tr('按应用持久化 WFP Kill Switch') }}
-          </label>
-        </div>
-        <p v-if="isWindows && formKillSwitchDisabledReason" class="ar-hint">{{ formKillSwitchDisabledReason }}</p>
-
-        <!-- Split-lanes (up to 16) -->
-        <div v-if="form.action === 'proxy'" class="ar-split-section">
-          <div class="ar-section-head">
-            <strong>{{ tr('大流量副通道例外 ({0}/16)', { 0: form.split_lanes.length }) }}</strong>
-            <button type="button" class="btn small" data-testid="app-rule-add-split-lane" @click="startAddSplitLane()">
-              {{ tr('添加副通道') }}
-            </button>
-          </div>
-          <p class="ar-hint">{{ tr('按优先级从上到下匹配衍生子进程名、自定义域名或 4 套内置预设；DNS 端口 53/853 永不直连绕过。') }}</p>
-
-          <div v-for="(lane, idx) in form.split_lanes" :key="lane.id" class="ar-lane-row">
-            <div class="min0">
-              <div class="ar-rule-head">
-                <span class="ar-rule-name">{{ lane.name || lane.id }}</span>
-                <span class="ar-chip">{{ lane.action === 'target' ? (lane.target || tr('备用目标')) : lane.action === 'default_rules' ? tr('默认分流') : lane.action === 'block' ? tr('阻止') : tr('直连') }}</span>
-                <span v-for="p in lane.presets" :key="p" class="ar-chip">{{ presetLabel(p) }}</span>
-              </div>
-              <div class="ar-rule-sub mono">
-                {{ [
-                  lane.child_processes.length ? `${tr('子进程')}: ${lane.child_processes.join(', ')}` : '',
-                  lane.domains.length ? `${tr('域名')}: ${lane.domains.slice(0, 3).join(', ')}` : '',
-                ].filter(Boolean).join(' · ') }}
-              </div>
-            </div>
-            <div class="ar-rule-actions">
-              <button type="button" class="btn small" :disabled="idx === 0" @click="moveSplitLane(idx, -1)">↑</button>
-              <button type="button" class="btn small" :disabled="idx === form.split_lanes.length - 1" @click="moveSplitLane(idx, 1)">↓</button>
-              <button type="button" class="btn small" @click="startEditSplitLane(idx)">{{ tr('编辑') }}</button>
-              <button type="button" class="btn small" @click="removeSplitLane(idx)">{{ tr('删除') }}</button>
-            </div>
-          </div>
-
-          <!-- Inline split-lane editor -->
-          <div v-if="editingLaneIndex !== null" class="ar-lane-editor" data-testid="split-lane-editor">
-            <div class="ar-grid">
-              <label class="ar-field">
-                <span>{{ tr('副通道名称') }}</span>
-                <input v-model="laneForm.name" class="input" type="text" :placeholder="tr('例如：开发包下载')" />
-              </label>
-              <label class="ar-field">
-                <span>{{ tr('副通道出站') }}</span>
-                <select v-model="laneForm.action" class="input">
-                  <option value="direct">{{ tr('受控直连') }}</option>
-                  <option value="default_rules">{{ tr('跟随默认分流') }}</option>
-                  <option value="target">{{ tr('指定备用策略组/节点') }}</option>
-                  <option value="block">{{ tr('阻止') }}</option>
-                </select>
-              </label>
-            </div>
-            <label v-if="laneForm.action === 'target'" class="ar-field">
-              <span>{{ tr('备用目标') }}</span>
-              <input v-model="laneForm.target" class="input" list="ar-group-options" :placeholder="tr('输入或选择策略组/节点')" />
-            </label>
-            <div class="ar-field">
-              <span>{{ tr('4 套内置高流量预设（点击预览域名）') }}</span>
-              <div class="ar-preset-list">
-                <div v-for="preset in presets" :key="preset.id" class="ar-preset-item">
-                  <label class="ar-check">
-                    <input
-                      type="checkbox"
-                      :checked="laneForm.presets.includes(preset.id as SplitLanePreset)"
-                      @change="toggleLanePreset(preset.id as SplitLanePreset)"
-                    />
-                    <span>{{ presetLabel(preset.id) }}</span>
-                  </label>
-                  <button
-                    type="button"
-                    class="btn small"
-                    @click="previewPresetId = previewPresetId === preset.id ? null : preset.id"
-                  >
-                    {{ previewPresetId === preset.id ? tr('收起域名') : tr('预览 ({0})', { 0: preset.domains.length }) }}
-                  </button>
-                </div>
-              </div>
-              <div v-if="previewPresetId" class="ar-preset-preview">
-                <div class="ar-hint">{{ presetDesc(previewPresetId) }}</div>
-                <div class="mono ar-preset-domains">
-                  {{ (presets.find((p) => p.id === previewPresetId)?.domains ?? []).join(', ') }}
-                </div>
-              </div>
-            </div>
-            <div class="ar-grid">
-              <label class="ar-field">
-                <span>{{ tr('衍生子进程名（逗号分隔）') }}</span>
-                <input v-model="laneForm.childProcessesText" class="input mono" placeholder="git.exe, cargo.exe, npm" />
-              </label>
-              <label class="ar-field">
-                <span>{{ tr('自定义域名（精确 / +. / *.，每行一条）') }}</span>
-                <textarea v-model="laneForm.domainsText" class="input ar-textarea mono" rows="2" placeholder="+.npmjs.org" />
-              </label>
-            </div>
-            <div class="ar-rule-actions">
-              <button type="button" class="btn small" @click="editingLaneIndex = null">{{ tr('取消') }}</button>
-              <button type="button" class="btn small primary" data-testid="split-lane-commit" @click="commitSplitLane">
-                {{ tr('确认副通道') }}
+        <template v-if="editorAdvancedOpen">
+          <div class="ar-picker-bar">
+            <div class="ar-resolve-box">
+              <input
+                v-model="resolvePathInput"
+                class="input"
+                type="text"
+                :placeholder="tr('输入本地 .exe / .lnk / .msix / 目录路径并解析')"
+              />
+              <button
+                type="button"
+                class="btn small"
+                :disabled="!resolvePathInput.trim() || resolvingPath"
+                data-testid="app-rule-resolve-btn"
+                @click="resolveLocalAppFile"
+              >
+                {{ tr('解析路径') }}
               </button>
             </div>
           </div>
-        </div>
+
+          <div class="ar-grid">
+            <label class="ar-field">
+              <span>{{ tr('程序完整路径（每行一个）') }}</span>
+              <textarea v-model="form.processPathsText" class="input ar-textarea mono" rows="2" />
+            </label>
+            <label class="ar-field">
+              <span>{{ tr('目录前缀（每行一个）') }}</span>
+              <textarea v-model="form.dirPrefixesText" class="input ar-textarea mono" rows="2" />
+            </label>
+          </div>
+
+          <label v-if="isWindows" class="ar-field">
+            <span>{{ tr('Windows MSIX PackageFamily') }}</span>
+            <textarea v-model="form.msixFamiliesText" class="input ar-textarea mono" rows="2" placeholder="Microsoft.WindowsTerminal_8wekyb3d8bbwe" />
+          </label>
+
+          <!-- Shared runtime filters -->
+          <div class="ar-section-head">
+            <strong>{{ tr('共享运行时过滤（node / python / pwsh 等）') }}</strong>
+            <select v-model="form.filter_logic" class="input sm ar-mini-select">
+              <option value="and">{{ tr('同时满足 (AND)') }}</option>
+              <option value="or">{{ tr('满足任一 (OR)') }}</option>
+            </select>
+          </div>
+          <div class="ar-grid">
+            <label class="ar-field">
+              <span>{{ tr('命令行模式（* / ? 通配符）') }}</span>
+              <textarea v-model="form.cmdlinePatternsText" class="input ar-textarea mono" rows="2" placeholder="*mcp-server*" />
+            </label>
+            <label class="ar-field">
+              <span>{{ tr('工作目录 CWD 前缀') }}</span>
+              <textarea v-model="form.cwdPrefixesText" class="input ar-textarea mono" rows="2" placeholder="C:\Users\dev\project" />
+            </label>
+          </div>
+
+          <!-- Behavior & safety flags -->
+          <div class="ar-grid">
+            <label class="ar-field">
+              <span>{{ tr('QUIC 策略') }}</span>
+              <select v-model="form.allowQuicMode" class="input">
+                <option value="default">{{ tr('跟随全局默认') }}</option>
+                <option value="allow">{{ tr('允许 QUIC 走代理') }}</option>
+                <option value="block">{{ tr('阻断 QUIC 回退 TCP') }}</option>
+              </select>
+            </label>
+            <label class="ar-field">
+              <span>{{ tr('备注（可选）') }}</span>
+              <input v-model="form.note" class="input" type="text" />
+            </label>
+          </div>
+
+          <div class="ar-checks">
+            <label class="ar-check"><input v-model="form.inherit_children" type="checkbox" /> {{ tr('继承子进程') }}</label>
+            <label class="ar-check"><input v-model="form.fail_closed" type="checkbox" /> {{ tr('目标失效时阻断') }}</label>
+            <label v-if="form.action === 'proxy'" class="ar-check"><input v-model="form.bypass_tailscale" type="checkbox" /> {{ tr('放行 Tailscale 直连') }}</label>
+            <label v-if="form.action === 'proxy'" class="ar-check"><input v-model="form.bypass_lan_whitelist" type="checkbox" /> {{ tr('放行内网白名单') }}</label>
+            <label v-if="isWindows" class="ar-check" :title="formKillSwitchDisabledReason ?? undefined">
+              <input
+                type="checkbox"
+                :checked="form.kill_switch"
+                :disabled="Boolean(formKillSwitchDisabledReason)"
+                data-testid="app-rule-kill-switch-toggle"
+                @change="onKillSwitchToggle($event)"
+              />
+              {{ tr('按应用持久化网络锁') }}
+            </label>
+          </div>
+          <p v-if="isWindows && formKillSwitchDisabledReason" class="ar-hint">{{ formKillSwitchDisabledReason }}</p>
+
+          <!-- Split-lanes (up to 16) -->
+          <div v-if="form.action === 'proxy'" class="ar-split-section">
+            <div class="ar-section-head">
+              <strong>{{ tr('大流量副通道 ({0}/16)', { 0: form.split_lanes.length }) }}</strong>
+              <button type="button" class="btn small" data-testid="app-rule-add-split-lane" @click="startAddSplitLane()">
+                {{ tr('添加副通道') }}
+              </button>
+            </div>
+
+            <div v-for="(lane, idx) in form.split_lanes" :key="lane.id" class="ar-lane-row">
+              <div class="min0">
+                <div class="ar-rule-head">
+                  <span class="ar-rule-name">{{ lane.name || lane.id }}</span>
+                  <span class="ar-action-text muted">{{ lane.action === 'target' ? (lane.target || tr('备用目标')) : lane.action === 'default_rules' ? tr('默认分流') : lane.action === 'block' ? tr('阻止') : tr('直连') }}</span>
+                  <span v-for="p in lane.presets" :key="p" class="ar-rule-extras">· {{ presetLabel(p) }}</span>
+                </div>
+                <div class="ar-rule-sub mono">
+                  {{ [
+                    lane.child_processes.length ? `${tr('子进程')}: ${lane.child_processes.join(', ')}` : '',
+                    lane.domains.length ? `${tr('域名')}: ${lane.domains.slice(0, 3).join(', ')}` : '',
+                  ].filter(Boolean).join(' · ') }}
+                </div>
+              </div>
+              <div class="ar-rule-actions">
+                <button type="button" class="btn ghost small" :disabled="idx === 0" @click="moveSplitLane(idx, -1)">↑</button>
+                <button type="button" class="btn ghost small" :disabled="idx === form.split_lanes.length - 1" @click="moveSplitLane(idx, 1)">↓</button>
+                <button type="button" class="icon-btn sm" @click="startEditSplitLane(idx)"><Icon name="edit" :size="14" /></button>
+                <button type="button" class="icon-btn sm danger-text" @click="removeSplitLane(idx)"><Icon name="trash" :size="14" /></button>
+              </div>
+            </div>
+
+            <!-- Inline split-lane editor -->
+            <div v-if="editingLaneIndex !== null" class="ar-lane-editor" data-testid="split-lane-editor">
+              <div class="ar-grid">
+                <label class="ar-field">
+                  <span>{{ tr('副通道名称') }}</span>
+                  <input v-model="laneForm.name" class="input" type="text" :placeholder="tr('例如：开发包下载')" />
+                </label>
+                <label class="ar-field">
+                  <span>{{ tr('副通道出站') }}</span>
+                  <select v-model="laneForm.action" class="input">
+                    <option value="direct">{{ tr('受控直连') }}</option>
+                    <option value="default_rules">{{ tr('跟随默认分流') }}</option>
+                    <option value="target">{{ tr('指定备用目标') }}</option>
+                    <option value="block">{{ tr('阻止') }}</option>
+                  </select>
+                </label>
+              </div>
+              <label v-if="laneForm.action === 'target'" class="ar-field">
+                <span>{{ tr('备用目标') }}</span>
+                <input v-model="laneForm.target" class="input" list="ar-group-options" :placeholder="tr('输入或选择策略组/节点')" />
+              </label>
+              <div class="ar-field">
+                <span>{{ tr('内置高流量预设') }}</span>
+                <div class="ar-preset-list">
+                  <div v-for="preset in presets" :key="preset.id" class="ar-preset-item">
+                    <label class="ar-check">
+                      <input
+                        type="checkbox"
+                        :checked="laneForm.presets.includes(preset.id as SplitLanePreset)"
+                        @change="toggleLanePreset(preset.id as SplitLanePreset)"
+                      />
+                      <span>{{ presetLabel(preset.id) }}</span>
+                    </label>
+                    <button
+                      type="button"
+                      class="btn ghost small"
+                      @click="previewPresetId = previewPresetId === preset.id ? null : preset.id"
+                    >
+                      {{ previewPresetId === preset.id ? tr('收起') : tr('预览 ({0})', { 0: preset.domains.length }) }}
+                    </button>
+                  </div>
+                </div>
+                <div v-if="previewPresetId" class="ar-preset-preview">
+                  <div class="ar-hint">{{ presetDesc(previewPresetId) }}</div>
+                  <div class="mono ar-preset-domains">
+                    {{ (presets.find((p) => p.id === previewPresetId)?.domains ?? []).join(', ') }}
+                  </div>
+                </div>
+              </div>
+              <div class="ar-grid">
+                <label class="ar-field">
+                  <span>{{ tr('子进程名（逗号分隔）') }}</span>
+                  <input v-model="laneForm.childProcessesText" class="input mono" placeholder="git.exe, cargo.exe" />
+                </label>
+                <label class="ar-field">
+                  <span>{{ tr('域名（每行一条）') }}</span>
+                  <textarea v-model="laneForm.domainsText" class="input ar-textarea mono" rows="2" placeholder="+.npmjs.org" />
+                </label>
+              </div>
+              <div class="ar-rule-actions">
+                <button type="button" class="btn small" @click="editingLaneIndex = null">{{ tr('取消') }}</button>
+                <button type="button" class="btn small primary" data-testid="split-lane-commit" @click="commitSplitLane">
+                  {{ tr('确认副通道') }}
+                </button>
+              </div>
+            </div>
+          </div>
+        </template>
       </div>
 
       <template #footer>
@@ -1524,33 +1640,27 @@ watch(
     <Modal
       v-if="pickerOpen"
       :open="pickerOpen"
-      :title="tr('选择应用或运行中进程')"
+      :title="tr('选择应用')"
       detent="tall"
       wide
       data-testid="app-rule-picker-modal"
       @close="pickerOpen = false"
     >
       <div class="ar-picker">
-        <div class="ar-toolbar">
-          <div class="ar-inline-controls">
-            <button
-              type="button"
-              class="btn small"
-              :class="{ primary: pickerTab === 'apps' }"
-              @click="pickerTab = 'apps'"
-            >
-              {{ tr('已安装应用 ({0})', { 0: installedApps.length }) }}
-            </button>
-            <button
-              type="button"
-              class="btn small"
-              :class="{ primary: pickerTab === 'processes' }"
-              @click="pickerTab = 'processes'"
-            >
-              {{ tr('运行中进程 ({0})', { 0: runningProcesses.length }) }}
-            </button>
-          </div>
-          <input v-model="pickerSearch" class="input ar-search" type="search" :placeholder="tr('搜索名称、路径或命令行')" />
+        <div class="ar-picker-toolbar">
+          <Segmented
+            :model-value="pickerTab"
+            :options="PICKER_TABS"
+            size="sm"
+            :label="tr('应用来源')"
+            @update:model-value="(v) => (pickerTab = v)"
+          />
+          <input
+            v-model="pickerSearch"
+            class="input sm ar-picker-search"
+            type="search"
+            :placeholder="tr('搜索名称或进程…')"
+          />
         </div>
 
         <p v-if="pickerLoading" class="ar-hint">{{ tr('正在读取列表…') }}</p>
@@ -1559,57 +1669,68 @@ watch(
         </p>
 
         <div v-else-if="pickerTab === 'apps'" class="ar-picker-list">
-          <div v-for="app in filteredInstalledApps" :key="`${app.name}-${app.process_name}-${app.package_family ?? ''}`" class="ar-picker-row">
-            <div class="ar-picker-app min0">
-              <img v-if="app.icon" :src="app.icon" alt="" class="ar-app-icon" />
-              <div class="min0">
-                <div class="ar-rule-head">
-                  <span class="ar-rule-name">{{ app.name }}</span>
-                  <span v-if="app.is_msix" class="ar-chip">MSIX</span>
-                  <span v-if="app.protected" class="ar-chip warn">{{ tr('防环路受保护') }}</span>
-                </div>
-                <div class="ar-rule-sub mono">{{ app.package_family || app.path || app.process_name }}</div>
-              </div>
-            </div>
-            <button type="button" class="btn small" :disabled="app.protected" @click="pickInstalledApp(app)">
-              {{ tr('选择') }}
-            </button>
+          <div v-if="!filteredInstalledApps.length" class="ar-empty">
+            <span>{{ tr('未找到匹配的应用') }}</span>
           </div>
+          <button
+            v-for="app in filteredInstalledApps"
+            :key="`${app.name}-${app.process_name}-${app.package_family ?? ''}`"
+            type="button"
+            class="ar-picker-item"
+            :disabled="app.protected"
+            :title="app.path || app.package_family || app.process_name"
+            @click="pickInstalledApp(app)"
+          >
+            <span class="ar-app-slot" aria-hidden="true">
+              <img v-if="app.icon" :src="app.icon" alt="" class="ar-app-icon" />
+              <span v-else class="ar-avatar sm">{{ appInitial(app.name) }}</span>
+            </span>
+            <span class="ar-picker-meta min0">
+              <span class="ar-rule-name">{{ app.name }}</span>
+              <span class="ar-rule-sub mono">{{ app.process_name || shortPathLabel(app.path) }}</span>
+            </span>
+            <span v-if="app.protected" class="ar-picker-tag warn">{{ tr('受保护') }}</span>
+            <Icon v-else name="chevron-right" :size="14" class="ar-picker-arrow" />
+          </button>
         </div>
 
         <div v-else class="ar-picker-list">
+          <div v-if="!filteredRunningProcesses.length" class="ar-empty">
+            <span>{{ tr('未找到匹配的进程') }}</span>
+          </div>
           <div v-for="proc in filteredRunningProcesses" :key="proc.name" class="ar-proc-group">
-            <div class="ar-picker-row">
-              <div class="min0">
-                <div class="ar-rule-head">
-                  <span class="ar-rule-name">{{ proc.name }}</span>
-                  <span v-if="proc.is_shared_runtime" class="ar-chip">{{ tr('共享运行时') }}</span>
-                  <span v-if="proc.protected" class="ar-chip warn">{{ tr('防环路受保护') }}</span>
-                </div>
-                <div class="ar-rule-sub mono">{{ proc.path || proc.msix_package_family || proc.name }}</div>
-              </div>
-              <button type="button" class="btn small" :disabled="proc.protected" @click="pickRunningProcess(proc)">
-                {{ tr('选择') }}
-              </button>
-            </div>
-            <div
+            <button
+              type="button"
+              class="ar-picker-item"
+              :disabled="proc.protected"
+              :title="proc.path || proc.msix_package_family || proc.name"
+              @click="pickRunningProcess(proc)"
+            >
+              <span class="ar-app-slot" aria-hidden="true">
+                <span class="ar-avatar sm">{{ appInitial(proc.name) }}</span>
+              </span>
+              <span class="ar-picker-meta min0">
+                <span class="ar-rule-name">{{ proc.name }}</span>
+                <span class="ar-rule-sub mono">{{ shortPathLabel(proc.path) || proc.name }}</span>
+              </span>
+              <span v-if="proc.protected" class="ar-picker-tag warn">{{ tr('受保护') }}</span>
+              <span v-else-if="proc.is_shared_runtime" class="ar-picker-tag">{{ tr('共享运行时') }}</span>
+              <Icon v-else name="chevron-right" :size="14" class="ar-picker-arrow" />
+            </button>
+            <button
               v-for="inst in proc.active_instances ?? []"
               :key="inst.pid"
-              class="ar-instance-row"
+              type="button"
+              class="ar-instance-item"
+              :disabled="inst.protected"
+              @click="pickRunningProcess(proc, inst)"
             >
-              <div class="min0">
-                <div class="ar-rule-sub mono">PID {{ inst.pid }} · {{ inst.cmdline_sanitized || inst.name }}</div>
-                <div v-if="inst.cwd" class="ar-rule-sub mono">CWD: {{ inst.cwd }}</div>
-              </div>
-              <button
-                type="button"
-                class="btn small"
-                :disabled="inst.protected"
-                @click="pickRunningProcess(proc, inst)"
-              >
-                {{ tr('预填过滤') }}
-              </button>
-            </div>
+              <span class="ar-picker-meta min0">
+                <span class="ar-rule-sub mono">PID {{ inst.pid }} · {{ inst.cmdline_sanitized || inst.name }}</span>
+                <span v-if="inst.cwd" class="ar-rule-sub mono">{{ inst.cwd }}</span>
+              </span>
+              <span class="ar-picker-tag">{{ tr('按此实例') }}</span>
+            </button>
           </div>
         </div>
       </div>
@@ -1805,29 +1926,103 @@ watch(
   color: var(--text-2);
 }
 
-.ar-inline-controls,
-.ar-toolbar {
+.ar-inline-controls {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
+  flex-wrap: nowrap;
   gap: 8px;
 }
 
+.ar-toolbar {
+  display: flex;
+  align-items: center;
+  flex-wrap: nowrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.app-rules-panel.compact .ar-toolbar {
+  flex-wrap: wrap;
+}
+
 .ar-select {
-  min-width: 120px;
+  min-width: 112px;
 }
 
 .ar-target-input {
-  min-width: 180px;
+  min-width: 140px;
+  max-width: 180px;
 }
 
 .ar-search {
-  min-width: 160px;
-  flex: 1 1 180px;
+  width: 180px;
+  min-width: 130px;
+  flex: 0 1 200px;
+}
+
+.ar-disclosure-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  width: 100%;
+  padding: 11px 16px;
+  border: 0;
+  border-top: 1px solid var(--separator);
+  background: transparent;
+  color: var(--text-2);
+  font-size: 13px;
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.14s ease, color 0.14s ease;
+}
+
+.ar-disclosure-row:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.ar-disclosure-title {
+  font-weight: 500;
+}
+
+.ar-disclosure-meta {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: 12px;
+  color: var(--text-3, var(--text-2));
+}
+
+.ar-editor-disclosure {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 10px 0 4px;
+  border: 0;
+  border-top: 1px solid var(--separator);
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.ar-editor-disclosure:hover {
+  color: var(--text);
+}
+
+.ar-chevron {
+  transition: transform 0.15s ease;
+}
+
+.ar-chevron.open {
+  transform: rotate(90deg);
 }
 
 .ar-empty {
-  padding: 20px 16px;
+  padding: 24px 16px;
   font-size: 13px;
   color: var(--text-2);
   text-align: center;
@@ -1836,35 +2031,81 @@ watch(
 .ar-rule-row {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 12px;
   padding: 12px 16px;
   border-top: 1px solid var(--separator);
   min-width: 0;
 }
 
+.ar-rule-row.disabled {
+  opacity: 0.56;
+}
+
 .app-rules-panel.compact .ar-rule-row {
-  flex-direction: column;
-  align-items: stretch;
+  flex-wrap: wrap;
+}
+
+.ar-avatar {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: 8px;
+  background: var(--surface-2);
+  color: var(--text-2);
+  font-size: 12.5px;
+  font-weight: 600;
+  flex: none;
+}
+
+.ar-avatar.sm {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  font-size: 12px;
 }
 
 .ar-rule-info {
+  flex: 1 1 auto;
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 2px;
 }
 
 .ar-rule-head {
   display: flex;
-  align-items: center;
+  align-items: baseline;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 8px;
 }
 
 .ar-rule-name {
   font-weight: 600;
   font-size: 13.5px;
   color: var(--text);
+}
+
+.ar-action-text {
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.ar-action-text.proxy {
+  color: var(--accent-ink);
+}
+
+.ar-action-text.direct {
+  color: var(--good-ink);
+}
+
+.ar-action-text.block {
+  color: var(--fair-ink);
+}
+
+.ar-action-text.muted,
+.ar-rule-extras {
+  color: var(--text-2);
 }
 
 .ar-rule-sub {
@@ -1875,7 +2116,6 @@ watch(
   white-space: nowrap;
 }
 
-.ar-badge,
 .ar-chip {
   font-size: 11px;
   line-height: 1.4;
@@ -1885,26 +2125,9 @@ watch(
   color: var(--text-2);
 }
 
-.ar-badge.proxy {
-  background: var(--accent-soft);
-  color: var(--accent-ink);
-}
-
-.ar-badge.direct {
-  background: var(--good-soft);
-  color: var(--good-ink);
-}
-
-.ar-badge.block,
-.ar-chip.warn {
-  background: var(--fair-soft);
-  color: var(--fair-ink);
-}
-
 .ar-rule-actions {
   display: flex;
   align-items: center;
-  flex-wrap: wrap;
   gap: 6px;
   flex: none;
 }
@@ -2079,10 +2302,22 @@ watch(
   gap: 12px;
 }
 
+.ar-picker-toolbar {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  flex-wrap: wrap;
+}
+
+.ar-picker-search {
+  flex: 1 1 200px;
+  min-width: 160px;
+}
+
 .ar-picker-list {
   display: flex;
   flex-direction: column;
-  max-height: 420px;
+  max-height: 430px;
   overflow: auto;
 }
 
@@ -2096,18 +2331,73 @@ watch(
   min-width: 0;
 }
 
-.ar-picker-app {
+.ar-picker-item {
   display: flex;
   align-items: center;
-  gap: 10px;
+  gap: 12px;
+  width: 100%;
+  padding: 9px 10px;
+  border: 0;
+  border-radius: 8px;
+  background: transparent;
+  color: var(--text);
+  text-align: left;
+  cursor: pointer;
+  transition: background 0.12s ease;
+  min-width: 0;
+}
+
+.ar-picker-item:hover:not(:disabled) {
+  background: var(--surface-2);
+}
+
+.ar-picker-item:disabled {
+  opacity: 0.48;
+  cursor: not-allowed;
+}
+
+.ar-app-slot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  flex: none;
 }
 
 .ar-app-icon {
-  width: 24px;
-  height: 24px;
+  width: 26px;
+  height: 26px;
   border-radius: 6px;
   object-fit: contain;
+}
+
+.ar-picker-meta {
+  flex: 1 1 auto;
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ar-picker-tag {
+  font-size: 11.5px;
+  color: var(--text-2);
   flex: none;
+}
+
+.ar-picker-tag.warn {
+  color: var(--fair-ink);
+}
+
+.ar-picker-arrow {
+  color: var(--text-3, var(--text-2));
+  opacity: 0;
+  flex: none;
+  transition: opacity 0.12s ease;
+}
+
+.ar-picker-item:hover:not(:disabled) .ar-picker-arrow {
+  opacity: 1;
 }
 
 .ar-proc-group {
@@ -2115,13 +2405,23 @@ watch(
   flex-direction: column;
 }
 
-.ar-instance-row {
+.ar-instance-item {
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 10px;
-  padding: 6px 4px 6px 20px;
+  width: 100%;
+  padding: 6px 10px 6px 50px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-2);
+  text-align: left;
+  cursor: pointer;
+}
+
+.ar-instance-item:hover:not(:disabled) {
   background: var(--surface-2);
-  border-top: 1px solid var(--separator);
+  color: var(--text);
 }
 </style>

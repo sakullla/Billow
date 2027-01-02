@@ -695,17 +695,27 @@ describe('T9 settings integration, platform/kernel gating & R1–R12 workflows',
         expect(store.busy.settings).toBeFalsy()
       })
 
-      // NodesPane: Exit Guard default OFF + desktop notification test button.
+      // NodesPane: Exit Guard default OFF (collapsed) -> enabling reveals notification test button.
       store.settingsTab.value = 'nodes'
       await flushPromises()
       expect(wrapper.find('[data-testid="nodes-exit-guard-section"]').exists()).toBe(true)
+      expect(wrapper.find('[data-testid="exit-guard-test-notif"]').exists()).toBe(false)
+      await wrapper.get('[data-testid="exit-guard-master-toggle"]').trigger('click')
+      await vi.waitFor(() => {
+        expect(wrapper.find('[data-testid="exit-guard-test-notif"]').exists()).toBe(true)
+      })
       await wrapper.get('[data-testid="exit-guard-test-notif"]').trigger('click')
       await flushPromises()
       expect(notifSpy).toHaveBeenCalledTimes(1)
 
-      // GeneralPane: CLI Shims quick add + passthrough toggle; MCP Server tier, loopback HTTP & token reset.
+      // GeneralPane: CLI Shims default collapsed -> enabling reveals quick-add chips; MCP Server tier & audit appear once enabled.
       store.settingsTab.value = 'general'
       await flushPromises()
+      expect(wrapper.find('[data-testid="cli-shims-discover"]').exists()).toBe(false)
+      await wrapper.get('[data-testid="cli-shims-path-toggle"]').trigger('click')
+      await vi.waitFor(() => {
+        expect(wrapper.find('[data-testid="cli-shim-quick-claude"]').exists()).toBe(true)
+      })
       await wrapper.get('[data-testid="cli-shim-quick-claude"]').trigger('click')
       await vi.waitFor(() => {
         expect(wrapper.find('[data-testid="cli-shim-item"][data-shim-name="claude"]').exists()).toBe(true)

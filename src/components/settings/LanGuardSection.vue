@@ -32,11 +32,11 @@ const statusBadge = computed(() => {
 
 const description = computed(() => {
   if (!settings.value.enabled) {
-    return tr('独立于场景规则；在公用或未受信任网络下自动将局域网端口收窄至 127.0.0.1，不改写原开关')
+    return tr('在公用或未信任网络下自动将局域网端口收窄至本机')
   }
   return status.value.detail || (status.value.narrowed
-    ? tr('当前网络已临时收窄至 127.0.0.1，恢复信任网络后自动放开')
-    : tr('当前网络受信任，维持已保存的局域网监听配置'))
+    ? tr('已临时收窄至 127.0.0.1，回到信任网络后自动恢复')
+    : tr('当前网络受信任，维持原局域网共享设置'))
 })
 
 function cloneSettings(): LanGuardSettings {

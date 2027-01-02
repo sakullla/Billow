@@ -4077,22 +4077,22 @@ function onMore(item: MenuItem) {
         <div class="pt-filters" role="group" :aria-label="tr('进程树筛选')">
           <button
             type="button"
-            class="btn sm"
-            :class="{ primary: processTreeFilter === 'controlled' }"
+            class="pt-seg"
+            :class="{ active: processTreeFilter === 'controlled' }"
             data-testid="pt-filter-controlled"
             @click="processTreeFilter = 'controlled'"
           >{{ tr('受控进程') }}</button>
           <button
             type="button"
-            class="btn sm"
-            :class="{ primary: processTreeFilter === 'cli' }"
+            class="pt-seg"
+            :class="{ active: processTreeFilter === 'cli' }"
             data-testid="pt-filter-cli"
             @click="processTreeFilter = 'cli'"
           >{{ tr('CLI 与托管') }}</button>
           <button
             type="button"
-            class="btn sm"
-            :class="{ primary: processTreeFilter === 'all' }"
+            class="pt-seg"
+            :class="{ active: processTreeFilter === 'all' }"
             data-testid="pt-filter-all"
             @click="processTreeFilter = 'all'"
           >{{ tr('全部活跃') }}</button>
@@ -4138,13 +4138,14 @@ function onMore(item: MenuItem) {
           <div class="pt-main min0">
             <div class="pt-head">
               <span class="pt-name">{{ item.node.name }}</span>
-              <span class="pt-chip mono">PID {{ item.node.pid }}</span>
-              <span class="pt-chip">{{ matchOriginLabel(item.node.origin) }}</span>
-              <span v-if="item.node.tombstone" class="pt-chip warn">{{ tr('已退出桥接') }}</span>
-              <span v-if="item.node.target" class="pt-chip mono">{{ item.node.target }}</span>
-              <span v-if="item.node.active_connections > 0" class="pt-chip ok">
+              <span class="pt-pid mono">#{{ item.node.pid }}</span>
+              <span class="pt-summary">
+                {{ [matchOriginLabel(item.node.origin), item.node.target].filter(Boolean).join(' · ') }}
+              </span>
+              <span v-if="item.node.active_connections > 0" class="pt-stat ok">
                 {{ tr('{0} 连接', { 0: item.node.active_connections }) }}
               </span>
+              <span v-if="item.node.tombstone" class="pt-stat warn">{{ tr('已退出桥接') }}</span>
             </div>
             <div v-if="item.node.redacted_cmdline" class="pt-meta mono">{{ item.node.redacted_cmdline }}</div>
             <div v-if="item.node.cwd" class="pt-meta mono">CWD: {{ item.node.cwd }}</div>
@@ -5389,7 +5390,30 @@ function onMore(item: MenuItem) {
   display: flex;
   align-items: center;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 4px;
+}
+
+.pt-seg {
+  padding: 4px 10px;
+  border: 0;
+  border-radius: 6px;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background 0.12s ease, color 0.12s ease;
+}
+
+.pt-seg:hover {
+  background: var(--surface-2);
+  color: var(--text);
+}
+
+.pt-seg.active {
+  background: var(--surface-2);
+  color: var(--text);
+  font-weight: 600;
 }
 
 .pt-check {
@@ -5398,7 +5422,7 @@ function onMore(item: MenuItem) {
   gap: 5px;
   font-size: 12.5px;
   color: var(--text-2);
-  margin-left: 4px;
+  margin-left: 8px;
   cursor: pointer;
 }
 
@@ -5413,7 +5437,7 @@ function onMore(item: MenuItem) {
   align-items: flex-start;
   justify-content: space-between;
   gap: 12px;
-  padding: 10px 14px;
+  padding: 11px 14px;
   border-bottom: 1px solid var(--separator);
   min-width: 0;
 }
@@ -5421,14 +5445,14 @@ function onMore(item: MenuItem) {
 .pt-main {
   display: flex;
   flex-direction: column;
-  gap: 4px;
+  gap: 3px;
 }
 
 .pt-head {
   display: flex;
-  align-items: center;
+  align-items: baseline;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 8px;
 }
 
 .pt-name {
@@ -5437,21 +5461,22 @@ function onMore(item: MenuItem) {
   color: var(--text);
 }
 
-.pt-chip {
-  font-size: 11px;
-  padding: 1px 6px;
-  border-radius: 999px;
-  background: var(--surface-2);
+.pt-pid,
+.pt-summary {
+  font-size: 12px;
   color: var(--text-2);
 }
 
-.pt-chip.warn {
-  background: var(--fair-soft);
+.pt-stat {
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.pt-stat.warn {
   color: var(--fair-ink);
 }
 
-.pt-chip.ok {
-  background: var(--good-soft);
+.pt-stat.ok {
   color: var(--good-ink);
 }
 

@@ -634,6 +634,7 @@ pub fn normalize_and_dedup_installed_apps(
     extra_kernel_paths: &[&Path],
 ) -> Vec<DesktopInstalledApp> {
     let mut by_key: BTreeMap<String, DesktopInstalledApp> = BTreeMap::new();
+    let mut path_to_key: BTreeMap<String, String> = BTreeMap::new();
     for mut app in raw {
         app.name = app.name.trim().to_string();
         app.process_name = app.process_name.trim().to_string();
@@ -667,11 +668,23 @@ pub fn normalize_and_dedup_installed_apps(
             extra_kernel_paths,
         ) || is_protected_process(&app.name, app.path.as_deref(), extra_kernel_paths);
 
-        let key = format!(
-            "{}::{}",
-            app.name.to_ascii_lowercase(),
-            app.process_name.to_ascii_lowercase()
-        );
+        let norm_path = app
+            .path
+            .as_deref()
+            .map(|p| p.replace('/', "\\").to_ascii_lowercase());
+        let key = norm_path
+            .as_ref()
+            .and_then(|p| path_to_key.get(p).cloned())
+            .unwrap_or_else(|| {
+                format!(
+                    "{}::{}",
+                    app.name.to_ascii_lowercase(),
+                    app.process_name.to_ascii_lowercase()
+                )
+            });
+        if let Some(p) = norm_path {
+            path_to_key.entry(p).or_insert_with(|| key.clone());
+        }
         match by_key.get_mut(&key) {
             Some(existing) => {
                 existing.protected |= app.protected;
@@ -955,8 +968,140 @@ pub fn parse_linux_desktop_dirs(
     normalize_and_dedup_installed_apps(apps, extra_kernel_paths)
 }
 
+fn is_windows_helper_executable(stem: &str) -> bool {
+    let lower = stem.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return true;
+    }
+    matches!(
+        lower.as_str(),
+        "7z" | "7za"
+            | "7zr"
+            | "7zfm"
+            | "7zg"
+            | "conhost"
+            | "createdump"
+            | "cscript"
+            | "wscript"
+            | "msiexec"
+            | "regsvr32"
+            | "rundll32"
+            | "elevate"
+            | "squirrel"
+            | "update"
+    ) || lower.contains("unins")
+        || lower.contains("uninstall")
+        || lower.contains("crashpad")
+        || lower.contains("crashhandler")
+        || lower.contains("crashreporter")
+        || lower.contains("updater")
+        || lower.contains("vcredist")
+        || lower.contains("vc_redist")
+        || lower.contains("telemetry")
+        || lower.contains("watchdog")
+        || lower.starts_with("setup")
+        || lower.starts_with("install")
+        || lower.ends_with("helper")
+        || lower.ends_with("_helper")
+        || lower.ends_with("-helper")
+        || lower.ends_with("updater")
+        || lower.ends_with("migrator")
+        || lower.ends_with("reporter")
+}
+
+fn is_windows_noise_shortcut(stem: &str) -> bool {
+    let lower = stem.trim().to_ascii_lowercase();
+    lower.is_empty()
+        || lower.contains("uninstall")
+        || lower.contains("卸载")
+        || lower.contains("readme")
+        || lower.contains("website")
+        || lower.contains("homepage")
+        || lower.contains("manual")
+        || lower.contains("documentation")
+        || lower.contains("release notes")
+        || lower.contains("help")
+        || lower.contains("帮助")
+        || lower.contains("修复")
+        || lower.contains("repair")
+}
+
+/// Scans Windows Start Menu directories (depth <= 3) for `.lnk` shortcuts that
+/// resolve to real `.exe` applications, giving users familiar app display names
+/// instead of raw subdirectory utility binaries.
+pub fn parse_windows_start_menu_dirs(
+    dirs: &[PathBuf],
+    extra_kernel_paths: &[&Path],
+) -> Vec<DesktopInstalledApp> {
+    let mut apps = Vec::new();
+    let mut stack: Vec<(PathBuf, usize)> = dirs.iter().cloned().map(|d| (d, 0)).collect();
+
+    while let Some((dir, depth)) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&dir) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            if entry.file_type().is_ok_and(|t| t.is_dir()) {
+                if depth < 3 {
+                    stack.push((path, depth + 1));
+                }
+                continue;
+            }
+            let is_lnk = path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("lnk"));
+            if !is_lnk {
+                continue;
+            }
+            let Some(shortcut_name) = path.file_stem().and_then(|s| s.to_str()).map(str::trim) else {
+                continue;
+            };
+            if is_windows_noise_shortcut(shortcut_name) {
+                continue;
+            }
+            let Ok(bytes) = std::fs::read(&path) else {
+                continue;
+            };
+            let Some(target) = parse_lnk_bytes(&bytes) else {
+                continue;
+            };
+            let target_path = Path::new(&target);
+            let is_exe = target_path
+                .extension()
+                .and_then(|e| e.to_str())
+                .is_some_and(|e| e.eq_ignore_ascii_case("exe"));
+            if !is_exe {
+                continue;
+            }
+            let Some(file_name) = target_path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            let target_stem = target_path
+                .file_stem()
+                .and_then(|s| s.to_str())
+                .unwrap_or(file_name);
+            if is_windows_helper_executable(target_stem) {
+                continue;
+            }
+            apps.push(DesktopInstalledApp {
+                name: shortcut_name.to_string(),
+                process_name: file_name.to_string(),
+                path: Some(target),
+                app_id: None,
+                icon: None,
+                protected: false,
+                package_family: None,
+                is_msix: false,
+            });
+        }
+    }
+    normalize_and_dedup_installed_apps(apps, extra_kernel_paths)
+}
+
 /// Scans Windows application installation directories (depth <= 2) for top-level
-/// `.exe` binaries, skipping common uninstaller/updater helpers.
+/// `.exe` binaries, skipping common uninstaller/updater/CLI helper binaries.
 pub fn parse_windows_app_dirs(
     dirs: &[PathBuf],
     extra_kernel_paths: &[&Path],
@@ -991,13 +1136,7 @@ pub fn parse_windows_app_dirs(
                 .and_then(|s| s.to_str())
                 .unwrap_or(file_name)
                 .trim();
-            let lower = stem.to_ascii_lowercase();
-            if lower.contains("unins")
-                || lower.contains("uninstall")
-                || lower.contains("crashpad")
-                || lower.contains("updater")
-                || lower.starts_with("setup")
-            {
+            if is_windows_helper_executable(stem) {
                 continue;
             }
             apps.push(DesktopInstalledApp {
@@ -1114,7 +1253,78 @@ fn attr_str(attr: &quick_xml::events::attributes::Attribute<'_>) -> String {
         .unwrap_or_else(|_| raw.to_string())
 }
 
+fn is_unreadable_package_display_name(name: &str) -> bool {
+    let s = name.trim();
+    if s.is_empty() {
+        return true;
+    }
+    // Raw GUID / UUID: 8-4-4-4-12 hex
+    let parts: Vec<&str> = s.split('-').collect();
+    if parts.len() == 5
+        && parts[0].len() == 8
+        && parts[1].len() == 4
+        && parts[2].len() == 4
+        && parts[3].len() == 4
+        && parts[4].len() == 12
+        && parts
+            .iter()
+            .all(|p| p.bytes().all(|b| b.is_ascii_hexdigit()))
+    {
+        return true;
+    }
+    // Store hex publisher.product IDs like `60520B029E250.60128636A533`
+    if let Some((left, right)) = s.split_once('.') {
+        if left.len() >= 8
+            && right.len() >= 6
+            && left.bytes().all(|b| b.is_ascii_hexdigit())
+            && right.bytes().all(|b| b.is_ascii_hexdigit())
+        {
+            return true;
+        }
+    }
+    false
+}
+
+fn is_windows_inbox_system_msix(identity_or_family: &str) -> bool {
+    let lower = identity_or_family.trim().to_ascii_lowercase();
+    const SYSTEM_PREFIXES: &[&str] = &[
+        "windows.",
+        "microsoft.windows.shell",
+        "microsoft.windows.startmenu",
+        "microsoft.windows.cloud",
+        "microsoft.windows.search",
+        "microsoft.windows.oobe",
+        "microsoft.windows.sechealth",
+        "microsoft.windows.capture",
+        "microsoft.windows.assignedaccess",
+        "microsoft.windows.contentdelivery",
+        "microsoft.windows.parental",
+        "microsoft.windows.people",
+        "microsoft.windows.pinning",
+        "microsoft.windows.xgpu",
+        "microsoft.windows.apprep",
+        "microsoft.aad.",
+        "microsoft.accountscontrol",
+        "microsoft.asynctextservice",
+        "microsoft.bioenrollment",
+        "microsoft.creddialoghost",
+        "microsoft.ecapp",
+        "microsoft.lockapp",
+        "microsoft.win32webviewhost",
+        "microsoft.ui.xaml",
+        "microsoft.vclibs",
+        "microsoft.net.",
+        "microsoft.windowsappruntime",
+        "microsoft.services.store",
+        "microsoft.advertising",
+        "ncsiuwpapp",
+    ];
+    SYSTEM_PREFIXES.iter().any(|p| lower.starts_with(p))
+}
+
 /// Parses a Windows `AppxManifest.xml` into installed MSIX app entries (R3).
+/// Filters out framework/resource packages, hidden `AppListEntry="none"` system
+/// shell hosts, inbox dialogs, and unreadable raw GUID/hex package identifiers.
 pub fn parse_windows_msix_manifest(
     manifest_xml: &str,
     install_dir: Option<&Path>,
@@ -1131,9 +1341,13 @@ pub fn parse_windows_msix_manifest(
     let mut identity_publisher = String::new();
     let mut display_name = String::new();
     let mut logo_rel = String::new();
-    let mut executables: Vec<(String, Option<String>)> = Vec::new();
+    let mut is_framework_or_resource = false;
+    // (executable, optional display_name, hidden_from_app_list)
+    let mut executables: Vec<(String, Option<String>, bool)> = Vec::new();
     let mut in_display_name = false;
     let mut in_logo = false;
+    let mut in_framework = false;
+    let mut in_resource_package = false;
     let mut buf = Vec::new();
 
     loop {
@@ -1154,6 +1368,8 @@ pub fn parse_windows_msix_manifest(
                     }
                     "DisplayName" => in_display_name = true,
                     "Logo" => in_logo = true,
+                    "Framework" => in_framework = true,
+                    "ResourcePackage" => in_resource_package = true,
                     "Application" => {
                         let mut exe = String::new();
                         for attr in e.attributes().flatten() {
@@ -1162,17 +1378,20 @@ pub fn parse_windows_msix_manifest(
                             }
                         }
                         if !exe.is_empty() {
-                            executables.push((exe, None));
+                            executables.push((exe, None, false));
                         }
                     }
                     "VisualElements" => {
                         let mut ve_display = None;
                         let mut ve_logo = None;
+                        let mut hidden = false;
                         for attr in e.attributes().flatten() {
                             let k = attr.key.local_name();
                             let v = attr_str(&attr);
                             if k.as_ref() == "DisplayName" && !v.starts_with("ms-resource:") && !v.is_empty() {
                                 ve_display = Some(v);
+                            } else if k.as_ref() == "AppListEntry" && v.eq_ignore_ascii_case("none") {
+                                hidden = true;
                             } else if (k.as_ref() == "Square44x44Logo" || k.as_ref() == "Square150x150Logo")
                                 && ve_logo.is_none()
                                 && !v.is_empty()
@@ -1184,6 +1403,7 @@ pub fn parse_windows_msix_manifest(
                             if last.1.is_none() {
                                 last.1 = ve_display;
                             }
+                            last.2 |= hidden;
                         }
                         if logo_rel.is_empty() {
                             if let Some(l) = ve_logo {
@@ -1216,17 +1436,20 @@ pub fn parse_windows_msix_manifest(
                             }
                         }
                         if !exe.is_empty() {
-                            executables.push((exe, None));
+                            executables.push((exe, None, false));
                         }
                     }
                     "VisualElements" => {
                         let mut ve_display = None;
                         let mut ve_logo = None;
+                        let mut hidden = false;
                         for attr in e.attributes().flatten() {
                             let k = attr.key.local_name();
                             let v = attr_str(&attr);
                             if k.as_ref() == "DisplayName" && !v.starts_with("ms-resource:") && !v.is_empty() {
                                 ve_display = Some(v);
+                            } else if k.as_ref() == "AppListEntry" && v.eq_ignore_ascii_case("none") {
+                                hidden = true;
                             } else if (k.as_ref() == "Square44x44Logo" || k.as_ref() == "Square150x150Logo")
                                 && ve_logo.is_none()
                                 && !v.is_empty()
@@ -1238,6 +1461,7 @@ pub fn parse_windows_msix_manifest(
                             if last.1.is_none() {
                                 last.1 = ve_display;
                             }
+                            last.2 |= hidden;
                         }
                         if logo_rel.is_empty() {
                             if let Some(l) = ve_logo {
@@ -1258,6 +1482,8 @@ pub fn parse_windows_msix_manifest(
                     display_name = s.to_string();
                 } else if in_logo && logo_rel.is_empty() && !s.is_empty() {
                     logo_rel = s.to_string();
+                } else if (in_framework || in_resource_package) && s.eq_ignore_ascii_case("true") {
+                    is_framework_or_resource = true;
                 }
             }
             Ok(Event::End(ref e)) => {
@@ -1266,12 +1492,20 @@ pub fn parse_windows_msix_manifest(
                     in_display_name = false;
                 } else if local_name.as_ref() == "Logo" {
                     in_logo = false;
+                } else if local_name.as_ref() == "Framework" {
+                    in_framework = false;
+                } else if local_name.as_ref() == "ResourcePackage" {
+                    in_resource_package = false;
                 }
             }
             Ok(Event::Eof) | Err(_) => break,
             _ => {}
         }
         buf.clear();
+    }
+
+    if is_framework_or_resource {
+        return Vec::new();
     }
 
     let family = package_family_override
@@ -1293,9 +1527,16 @@ pub fn parse_windows_msix_manifest(
         return Vec::new();
     };
 
+    if is_windows_inbox_system_msix(&package_family) || is_windows_inbox_system_msix(&identity_name) {
+        return Vec::new();
+    }
+
     let icon = install_dir.and_then(|dir| resolve_msix_logo_icon(dir, &logo_rel));
     let mut apps = Vec::new();
-    for (exe_rel, app_display) in executables {
+    for (exe_rel, app_display, hidden) in executables {
+        if hidden {
+            continue;
+        }
         let cleaned_rel = exe_rel.trim().replace('/', "\\");
         let process_name = cleaned_rel
             .rsplit(['\\', '/'])
@@ -1315,6 +1556,9 @@ pub fn parse_windows_msix_manifest(
             .or_else(|| (!display_name.is_empty()).then(|| display_name.clone()))
             .or_else(|| (!identity_name.is_empty()).then(|| identity_name.clone()))
             .unwrap_or_else(|| process_name.clone());
+        if is_unreadable_package_display_name(&name) {
+            continue;
+        }
         apps.push(DesktopInstalledApp {
             name,
             process_name,
@@ -1837,6 +2081,30 @@ fn scan_host_installed_apps(extra_kernel_paths: &[&Path]) -> Vec<DesktopInstalle
 
     #[cfg(target_os = "windows")]
     {
+        // Prefer Start Menu shortcuts first for clean human-readable app names,
+        // then filtered user MSIX packages, then top-level installed binaries.
+        let mut start_menu_dirs = Vec::new();
+        if let Some(pd) = std::env::var_os("ProgramData") {
+            start_menu_dirs.push(
+                PathBuf::from(pd)
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("Start Menu")
+                    .join("Programs"),
+            );
+        }
+        if let Some(roaming) = std::env::var_os("APPDATA") {
+            start_menu_dirs.push(
+                PathBuf::from(roaming)
+                    .join("Microsoft")
+                    .join("Windows")
+                    .join("Start Menu")
+                    .join("Programs"),
+            );
+        }
+        let mut combined = parse_windows_start_menu_dirs(&start_menu_dirs, extra_kernel_paths);
+        combined.extend(windows::enumerate_installed_msix_apps(extra_kernel_paths));
+
         let mut dirs = Vec::new();
         for env_key in ["ProgramFiles", "ProgramFiles(x86)"] {
             if let Some(val) = std::env::var_os(env_key) {
@@ -1846,8 +2114,7 @@ fn scan_host_installed_apps(extra_kernel_paths: &[&Path]) -> Vec<DesktopInstalle
         if let Some(local) = std::env::var_os("LOCALAPPDATA") {
             dirs.push(PathBuf::from(local).join("Programs"));
         }
-        let mut combined = parse_windows_app_dirs(&dirs, extra_kernel_paths);
-        combined.extend(windows::enumerate_installed_msix_apps(extra_kernel_paths));
+        combined.extend(parse_windows_app_dirs(&dirs, extra_kernel_paths));
         return normalize_and_dedup_installed_apps(combined, extra_kernel_paths);
     }
 
@@ -3270,5 +3537,72 @@ mod tests {
                 .contains("super-secret-xyz"),
             "shared runtime cmdline must be sanitized"
         );
+    }
+
+    #[test]
+    fn filters_windows_system_msix_guid_names_and_helper_binaries() {
+        // Hidden AppListEntry="none" (e.g. Action Center / PrintDialog) is dropped.
+        let hidden_xml = r#"<?xml version="1.0"?>
+        <Package>
+          <Identity Name="Microsoft.Windows.ShellExperienceHost" Publisher="CN=Microsoft Windows, O=Microsoft Corporation" Version="1.0.0.0"/>
+          <Properties><DisplayName>Action Center</DisplayName></Properties>
+          <Applications>
+            <Application Id="App" Executable="ShellExperienceHost.exe">
+              <uap:VisualElements DisplayName="Action Center" AppListEntry="none"/>
+            </Application>
+          </Applications>
+        </Package>"#;
+        assert!(parse_windows_msix_manifest(hidden_xml, None, None, &[]).is_empty());
+
+        // Raw GUID & Store hex IDs without readable DisplayName are dropped.
+        let guid_xml = r#"<?xml version="1.0"?>
+        <Package>
+          <Identity Name="1527c705-839a-4832-9118-54d4Bd6a0c89" Publisher="CN=Microsoft Windows" Version="1.0.0.0"/>
+          <Applications>
+            <Application Id="App" Executable="FilePicker.exe">
+              <uap:VisualElements DisplayName="ms-resource:DisplayName"/>
+            </Application>
+          </Applications>
+        </Package>"#;
+        assert!(parse_windows_msix_manifest(guid_xml, None, None, &[]).is_empty());
+
+        let hex_xml = r#"<?xml version="1.0"?>
+        <Package>
+          <Identity Name="60520B029E250.60128636A533" Publisher="CN=Vendor" Version="1.0.0.0"/>
+          <Applications>
+            <Application Id="App" Executable="App.exe">
+              <uap:VisualElements DisplayName="ms-resource:Title"/>
+            </Application>
+          </Applications>
+        </Package>"#;
+        assert!(parse_windows_msix_manifest(hex_xml, None, None, &[]).is_empty());
+
+        // Real user Store app (e.g. Windows Terminal) is kept cleanly.
+        let real_xml = r#"<?xml version="1.0"?>
+        <Package>
+          <Identity Name="Microsoft.WindowsTerminal" Publisher="CN=Microsoft Corporation, O=Microsoft Corporation, L=Redmond, S=Washington, C=US" Version="1.20.0.0"/>
+          <Properties><DisplayName>Windows Terminal</DisplayName></Properties>
+          <Applications>
+            <Application Id="App" Executable="WindowsTerminal.exe">
+              <uap:VisualElements DisplayName="Windows Terminal"/>
+            </Application>
+          </Applications>
+        </Package>"#;
+        let real_apps = parse_windows_msix_manifest(real_xml, None, None, &[]);
+        assert_eq!(real_apps.len(), 1);
+        assert_eq!(real_apps[0].name, "Windows Terminal");
+
+        // Helper binaries like 7z/7zr/crashpad/helper are filtered out of Program Files scans.
+        let dir = tempfile::tempdir().unwrap();
+        let sub = dir.path().join("Nvidia");
+        std::fs::create_dir_all(&sub).unwrap();
+        std::fs::write(sub.join("7z.exe"), b"").unwrap();
+        std::fs::write(sub.join("7zr.exe"), b"").unwrap();
+        std::fs::write(sub.join("7zFM.exe"), b"").unwrap();
+        std::fs::write(sub.join("CrashpadHandler.exe"), b"").unwrap();
+        std::fs::write(sub.join("Cursor.exe"), b"").unwrap();
+        let found = parse_windows_app_dirs(&[dir.path().to_path_buf()], &[]);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].name, "Cursor");
     }
 }

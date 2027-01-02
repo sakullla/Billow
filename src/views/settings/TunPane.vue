@@ -794,7 +794,7 @@ watch(
           />
         </SettingsRow>
         <SettingsRow
-          v-if="splitSupported"
+          v-if="splitSupported && desktopSplit.enabled"
           nav
           nested
           :title="tr('管理应用分流')"
@@ -806,8 +806,8 @@ watch(
           v-if="splitSupported"
           nav
           nested
-          :title="tr('精细分应用路由与副通道')"
-          :description="tr('在「规则 › 应用」管理逐应用规则、MSIX、共享运行时过滤与大流量副通道')"
+          :title="tr('按应用分流规则')"
+          :description="tr('在「规则 › 应用」按应用指定代理或直连')"
           :value="appRoutingSummary"
           setting="app-routing-entry"
           data-testid="open-app-rules-page"

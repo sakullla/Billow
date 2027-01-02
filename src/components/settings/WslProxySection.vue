@@ -87,7 +87,7 @@ async function refreshStatus() {
 async function saveWsl(patch: Partial<WslInboundConfig>) {
   const next: WslInboundConfig = { ...wslConfig.value, ...patch }
   const res = await store.setWslProxy(next)
-  if (res) await refreshStatus()
+  if (res) void refreshStatus()
 }
 
 function commitPort() {
@@ -166,9 +166,9 @@ const modeLabel = computed(() => {
 
 const detectionSummary = computed(() => {
   const det = status.value?.detection
-  if (!det) return tr('自动探测 WSL 2 网络模式与宿主机虚拟网卡，流量独立标注为「WSL 代理」')
-  if (!det.wsl_installed) return det.detail || tr('当前未检测到已安装的 WSL 2 环境')
-  const parts = [tr('模式：{0}', { 0: modeLabel.value })]
+  if (!det) return tr('自动探测 WSL 2 网络模式并提供独立代理端口')
+  if (!det.wsl_installed) return det.detail || tr('未检测到已安装的 WSL 2')
+  const parts = [modeLabel.value]
   if (det.adapter) parts.push(`${det.adapter.name} (${det.adapter.ipv4})`)
   else if (det.proxy_host) parts.push(det.proxy_host)
   return parts.join(' · ')
@@ -177,7 +177,7 @@ const detectionSummary = computed(() => {
 const statusBadge = computed(() => {
   if (!wslConfig.value.enabled) return undefined
   if (status.value?.active) return tr('运行中')
-  return tr('已启用')
+  return undefined
 })
 
 onMounted(() => {
@@ -303,7 +303,11 @@ onMounted(() => {
         />
       </SettingsRow>
 
-      <SettingsRow :title="tr('Windows 防火墙同步')" :description="status?.detection.firewall_subnets.length ? status.detection.firewall_subnets.join(', ') : tr('按探测到的 WSL 子网自动管理入站放行规则')">
+      <SettingsRow
+        v-if="status && !status.firewall_synced"
+        :title="tr('Windows 防火墙放行')"
+        :description="status?.detection.firewall_subnets.length ? tr('未放行 WSL 子网：{0}', { 0: status.detection.firewall_subnets.join(', ') }) : tr('同步 WSL 入站防火墙规则')"
+      >
         <button
           type="button"
           class="btn sm"
@@ -311,20 +315,20 @@ onMounted(() => {
           data-testid="wsl-firewall-sync"
           @click="syncFirewall"
         >
-          {{ status?.firewall_synced ? tr('重新同步') : tr('立即同步') }}
+          {{ tr('立即放行') }}
         </button>
       </SettingsRow>
 
       <div v-if="status?.shell_export_command" class="srow srow-form wsl-env-box" data-testid="wsl-env-box">
         <div class="wsl-env-head">
-          <span class="small strong">{{ tr('WSL 终端环境变量命令') }}</span>
+          <span class="small strong">{{ tr('WSL 终端代理命令') }}</span>
           <button
             type="button"
-            class="btn sm tonal"
+            class="btn ghost sm"
             data-testid="wsl-copy-env"
             @click="copyShellCommand"
           >
-            <Icon name="copy" :size="14" />{{ tr('一键复制命令') }}
+            <Icon name="copy" :size="13" />{{ tr('复制命令') }}
           </button>
         </div>
         <code class="wsl-cmd mono small" data-testid="wsl-env-command">{{ status.shell_export_command }}</code>
@@ -344,14 +348,15 @@ onMounted(() => {
 .wsl-env-box {
   display: flex;
   flex-direction: column;
+  align-items: stretch;
   gap: 8px;
 }
 .wsl-env-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
+  width: 100%;
   gap: 8px;
-  flex-wrap: wrap;
 }
 .wsl-cmd {
   display: block;

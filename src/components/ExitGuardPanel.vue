@@ -193,6 +193,7 @@ function onScopeInboundChange() {
 
 // ── Rule editor modal ──
 const editorOpen = ref(false)
+const editorAdvancedOpen = ref(false)
 const editingId = ref<string | null>(null)
 const editorError = ref<string | null>(null)
 const form = reactive({
@@ -266,6 +267,13 @@ function loadForm(rule: ExitGuardRule) {
   form.circuitBreakOnFailoverExhausted = rule.circuitBreakOnFailoverExhausted
   form.intervalSecs = rule.intervalSecs ?? config.value.defaultIntervalSecs
   form.checkOnNodeChange = rule.checkOnNodeChange
+  editorAdvancedOpen.value = Boolean(
+    rule.maxRisk ||
+      rule.rejectDatacenter ||
+      rule.driftLock !== 'off' ||
+      rule.preCheckGate ||
+      (rule.intervalSecs && rule.intervalSecs !== config.value.defaultIntervalSecs),
+  )
 }
 
 async function saveRule() {
@@ -361,155 +369,169 @@ async function saveRule() {
 <template>
   <div class="eg-panel" :class="{ compact: props.compact }" data-testid="exit-guard-panel">
     <ListRow
-      :title="tr('启用 AI 与出口风控守护')"
-      :subtitle="tr('默认关闭，开启后仅针对下方规则巡检出口国家、AI 可用性与风险漂移')"
+      :title="tr('出口风控守护')"
+      :subtitle="tr('巡检出口国家、AI 可用性与 IP 风险漂移')"
     >
       <template #actions>
         <Toggle
           :model-value="config.enabled"
           :disabled="busy"
-          :label="tr('启用 AI 与出口风控守护')"
+          :label="tr('出口风控守护')"
           data-testid="exit-guard-master-toggle"
           @update:model-value="toggleEnabled"
         />
       </template>
     </ListRow>
 
-    <ListRow
-      v-if="isDesktop"
-      :title="tr('桌面原生通知')"
-      :subtitle="tr('触发告警、自动切备、熔断阻断或恢复时通过系统通知提醒')"
-    >
-      <template #actions>
-        <div class="eg-inline-actions">
-          <button
-            type="button"
-            class="btn small"
-            :disabled="busy"
-            data-testid="exit-guard-test-notif"
-            @click="store.testDesktopNotification()"
-          >
-            {{ tr('测试通知') }}
-          </button>
-          <Toggle
-            :model-value="config.desktopNotifications"
-            :disabled="busy"
-            :label="tr('桌面原生通知')"
-            data-testid="exit-guard-notif-toggle"
-            @update:model-value="toggleDesktopNotifications"
-          />
-        </div>
-      </template>
-    </ListRow>
+    <template v-if="config.enabled || config.rules.length">
+      <ListRow
+        v-if="isDesktop"
+        :title="tr('桌面通知')"
+        :subtitle="tr('触发告警、切备或熔断时发送系统通知')"
+      >
+        <template #actions>
+          <div class="eg-inline-actions">
+            <button
+              type="button"
+              class="btn ghost small"
+              :disabled="busy"
+              data-testid="exit-guard-test-notif"
+              @click="store.testDesktopNotification()"
+            >
+              {{ tr('测试') }}
+            </button>
+            <Toggle
+              :model-value="config.desktopNotifications"
+              :disabled="busy"
+              :label="tr('桌面通知')"
+              data-testid="exit-guard-notif-toggle"
+              @update:model-value="toggleDesktopNotifications"
+            />
+          </div>
+        </template>
+      </ListRow>
 
-    <ListRow
-      :title="tr('守护策略规则')"
-      :subtitle="config.rules.length
-        ? tr('已配置 {0} 条规则，支持告警、熔断或自动切备', { 0: config.rules.length })
-        : tr('尚未添加守护规则；开启后按规则监控指定策略组或应用出口')"
-    >
-      <template #actions>
-        <div class="eg-inline-actions">
-          <button
-            v-if="config.enabled && config.rules.length"
-            type="button"
-            class="btn small"
-            :disabled="busy"
-            data-testid="exit-guard-check-now"
-            @click="store.exitGuardCheckNow()"
-          >
-            {{ tr('立即巡检') }}
-          </button>
-          <button
-            v-if="config.enabled && config.rules.length"
-            type="button"
-            class="btn small"
-            :disabled="busy"
-            data-testid="exit-guard-pause-all"
-            @click="globalPaused ? store.exitGuardResume() : store.exitGuardPause()"
-          >
-            {{ globalPaused ? tr('恢复守卫') : tr('暂停 30 分钟') }}
-          </button>
-          <button
-            type="button"
-            class="btn small"
-            :disabled="busy"
-            data-testid="exit-guard-add-rule"
-            @click="openCreate"
-          >
-            {{ tr('添加守护规则') }}
-          </button>
-        </div>
-      </template>
-    </ListRow>
+      <ListRow
+        :title="tr('守护规则')"
+        :subtitle="config.rules.length
+          ? tr('已配置 {0} 条规则', { 0: config.rules.length })
+          : tr('添加规则以监控指定策略组或应用出口')"
+      >
+        <template #actions>
+          <div class="eg-inline-actions">
+            <button
+              v-if="config.enabled && config.rules.length"
+              type="button"
+              class="btn ghost small"
+              :disabled="busy"
+              data-testid="exit-guard-check-now"
+              @click="store.exitGuardCheckNow()"
+            >
+              {{ tr('巡检') }}
+            </button>
+            <button
+              v-if="config.enabled && config.rules.length"
+              type="button"
+              class="btn ghost small"
+              :disabled="busy"
+              data-testid="exit-guard-pause-all"
+              @click="globalPaused ? store.exitGuardResume() : store.exitGuardPause()"
+            >
+              {{ globalPaused ? tr('恢复') : tr('暂停 30 分钟') }}
+            </button>
+            <button
+              type="button"
+              class="btn small"
+              :disabled="busy"
+              data-testid="exit-guard-add-rule"
+              @click="openCreate"
+            >
+              {{ tr('添加规则') }}
+            </button>
+          </div>
+        </template>
+      </ListRow>
 
-    <div v-if="!isRust && config.rules.some((r) => r.action === 'circuit_break')" class="eg-note">
-      <Icon name="info" :size="15" />
-      <span>{{ tr('当前为 Mihomo 内核：熔断阻断仅 Billow Rust 版原生支持，Mihomo 将降级为告警或自动切备。') }}</span>
-    </div>
+      <div v-if="!isRust && config.rules.some((r) => r.action === 'circuit_break')" class="eg-note">
+        <Icon name="info" :size="15" />
+        <span>{{ tr('当前为 Mihomo 内核：熔断阻断仅 Billow Rust 版支持，将降级为告警或自动切备。') }}</span>
+      </div>
 
-    <div v-for="rule in config.rules" :key="rule.id" class="eg-rule-row" :data-testid="`exit-guard-rule-${rule.id}`">
-      <div class="eg-rule-main min0">
-        <div class="eg-rule-head">
-          <span class="eg-rule-name">{{ rule.name || rule.id }}</span>
-          <span class="eg-badge" :class="phaseTone(runtimeByRule.get(rule.id)?.phase)">
-            {{ phaseLabel(runtimeByRule.get(rule.id)?.phase) }}
-          </span>
-          <span class="eg-chip">{{ actionLabel(rule.action) }}</span>
-          <span v-if="rule.driftLock !== 'off'" class="eg-chip">{{ driftLabel(rule.driftLock) }}</span>
-        </div>
-        <div class="eg-rule-meta">
-          <span>{{ scopeSummary(rule) }}</span>
-          <span v-if="rule.allowedCountries.length">· {{ tr('国家：{0}', { 0: rule.allowedCountries.join('/') }) }}</span>
-          <span v-if="rule.requiredAiServices.length">· AI: {{ rule.requiredAiServices.join(', ') }}</span>
-          <span v-if="rule.baseline?.ip">· {{ tr('基线：{0}', { 0: rule.baseline.countryCode ? `${rule.baseline.countryCode} (${rule.baseline.ip})` : rule.baseline.ip }) }}</span>
-        </div>
-        <div v-if="runtimeByRule.get(rule.id)?.lastObservation?.ip" class="eg-rule-obs mono">
-          {{ tr('当前出口：{0}', {
-            0: [
+      <div v-for="rule in config.rules" :key="rule.id" class="eg-rule-row" :class="{ disabled: !rule.enabled }" :data-testid="`exit-guard-rule-${rule.id}`">
+        <div class="eg-rule-main min0">
+          <div class="eg-rule-head">
+            <span class="eg-rule-name">{{ rule.name || rule.id }}</span>
+            <span class="eg-status" :class="phaseTone(runtimeByRule.get(rule.id)?.phase)">
+              {{ phaseLabel(runtimeByRule.get(rule.id)?.phase) }}
+            </span>
+            <span class="eg-rule-action-label">{{ actionLabel(rule.action) }}</span>
+            <span v-if="rule.driftLock !== 'off'" class="eg-rule-action-label">· {{ driftLabel(rule.driftLock) }}</span>
+          </div>
+          <div class="eg-rule-meta">
+            <span>{{ scopeSummary(rule) }}</span>
+            <span v-if="rule.allowedCountries.length"> · {{ rule.allowedCountries.join('/') }}</span>
+            <span v-if="rule.requiredAiServices.length"> · {{ rule.requiredAiServices.join(', ') }}</span>
+            <span v-if="rule.baseline?.ip" class="mono"> · {{ rule.baseline.countryCode ? `${rule.baseline.countryCode} ${rule.baseline.ip}` : rule.baseline.ip }}</span>
+          </div>
+          <div v-if="runtimeByRule.get(rule.id)?.lastObservation?.ip" class="eg-rule-obs mono">
+            {{ [
               runtimeByRule.get(rule.id)?.activeNode,
               runtimeByRule.get(rule.id)?.lastObservation?.countryCode,
               runtimeByRule.get(rule.id)?.lastObservation?.ip,
-            ].filter(Boolean).join(' · '),
-          }) }}
+            ].filter(Boolean).join(' · ') }}
+          </div>
+        </div>
+
+        <div class="eg-rule-actions">
+          <button
+            v-if="config.enabled && rule.enabled && runtimeByRule.get(rule.id)?.lastObservation?.ip"
+            type="button"
+            class="btn ghost small"
+            :disabled="busy"
+            @click="store.exitGuardAdoptBaseline(rule.id)"
+          >
+            {{ tr('采纳基线') }}
+          </button>
+          <button
+            v-if="config.enabled && rule.enabled"
+            type="button"
+            class="btn ghost small"
+            :disabled="busy"
+            @click="runtimeByRule.get(rule.id)?.phase === 'paused'
+              ? store.exitGuardResume(rule.id)
+              : store.exitGuardPause(rule.id)"
+          >
+            {{ runtimeByRule.get(rule.id)?.phase === 'paused' ? tr('恢复') : tr('暂停') }}
+          </button>
+          <button
+            type="button"
+            class="icon-btn sm"
+            :disabled="busy"
+            :title="tr('编辑')"
+            :aria-label="tr('编辑')"
+            @click="openEdit(rule)"
+          >
+            <Icon name="edit" :size="14" />
+          </button>
+          <button
+            type="button"
+            class="icon-btn sm danger-text"
+            :disabled="busy"
+            :title="tr('删除')"
+            :aria-label="tr('删除')"
+            @click="deleteRule(rule.id)"
+          >
+            <Icon name="trash" :size="14" />
+          </button>
+          <Toggle
+            :model-value="rule.enabled"
+            :disabled="busy"
+            :label="rule.name || rule.id"
+            @update:model-value="(val) => toggleRuleEnabled(rule.id, val)"
+          />
         </div>
       </div>
-
-      <div class="eg-rule-actions">
-        <button
-          v-if="config.enabled && rule.enabled && runtimeByRule.get(rule.id)?.lastObservation?.ip"
-          type="button"
-          class="btn small"
-          :disabled="busy"
-          @click="store.exitGuardAdoptBaseline(rule.id)"
-        >
-          {{ tr('采纳基线') }}
-        </button>
-        <button
-          v-if="config.enabled && rule.enabled"
-          type="button"
-          class="btn small"
-          :disabled="busy"
-          @click="runtimeByRule.get(rule.id)?.phase === 'paused'
-            ? store.exitGuardResume(rule.id)
-            : store.exitGuardPause(rule.id)"
-        >
-          {{ runtimeByRule.get(rule.id)?.phase === 'paused' ? tr('恢复') : tr('暂停 30 分钟') }}
-        </button>
-        <button type="button" class="btn small" :disabled="busy" @click="openEdit(rule)">
-          {{ tr('编辑') }}
-        </button>
-        <button type="button" class="btn small" :disabled="busy" @click="deleteRule(rule.id)">
-          {{ tr('删除') }}
-        </button>
-        <Toggle
-          :model-value="rule.enabled"
-          :disabled="busy"
-          :label="rule.name || rule.id"
-          @update:model-value="(val) => toggleRuleEnabled(rule.id, val)"
-        />
-      </div>
-    </div>
+    </template>
 
     <Modal
       v-if="editorOpen"
@@ -529,8 +551,12 @@ async function saveRule() {
             <input v-model="form.name" class="input" type="text" :placeholder="tr('例如：AI 开发出口守护')" />
           </label>
           <label class="eg-field">
-            <span>{{ tr('巡检周期（秒）') }}</span>
-            <input v-model.number="form.intervalSecs" class="input" type="number" min="30" max="3600" />
+            <span>{{ tr('违规处置动作') }}</span>
+            <select v-model="form.action" class="input">
+              <option value="alert_only">{{ tr('仅告警') }}</option>
+              <option value="circuit_break">{{ tr('熔断阻断') }}</option>
+              <option value="auto_failover">{{ tr('自动切备') }}</option>
+            </select>
           </label>
         </div>
 
@@ -540,7 +566,7 @@ async function saveRule() {
 
         <div class="eg-field-grid">
           <label class="eg-field">
-            <span>{{ tr('保护对象类型') }}</span>
+            <span>{{ tr('保护对象') }}</span>
             <select v-model="form.scopeKind" class="input" data-testid="exit-guard-scope-kind" @change="onScopeKindChange">
               <option value="group">{{ tr('策略组') }}</option>
               <option value="app_rule">{{ tr('应用规则') }}</option>
@@ -575,7 +601,7 @@ async function saveRule() {
         </div>
 
         <label v-if="form.scopeKind !== 'group'" class="eg-field" data-testid="exit-guard-scope-group-field">
-          <span>{{ tr('关联策略组（用于探测、自动切备与熔断）') }}</span>
+          <span>{{ tr('关联策略组') }}</span>
           <input
             v-model="form.scopeGroup"
             class="input"
@@ -587,46 +613,17 @@ async function saveRule() {
 
         <div class="eg-field-grid">
           <label class="eg-field">
-            <span>{{ tr('允许国家/地区白名单（ISO 代码）') }}</span>
+            <span>{{ tr('允许国家/地区（ISO 代码）') }}</span>
             <input v-model="form.countriesText" class="input" type="text" placeholder="JP, US, SG" />
           </label>
-          <label class="eg-field">
-            <span>{{ tr('最大 IP 风险阈值') }}</span>
-            <select v-model="form.maxRisk" class="input">
-              <option value="">{{ tr('不限制') }}</option>
-              <option value="low">{{ tr('低风险') }}</option>
-              <option value="medium">{{ tr('中风险') }}</option>
-              <option value="high">{{ tr('高风险') }}</option>
-            </select>
-          </label>
-        </div>
-
-        <div class="eg-field">
-          <span>{{ tr('必需可用的 AI 服务') }}</span>
-          <div class="eg-checks">
-            <label class="eg-check"><input v-model="form.aiChatgpt" type="checkbox" /> ChatGPT</label>
-            <label class="eg-check"><input v-model="form.aiClaude" type="checkbox" /> Claude</label>
-            <label class="eg-check"><input v-model="form.aiGemini" type="checkbox" /> Gemini</label>
+          <div class="eg-field">
+            <span>{{ tr('必需可用的 AI 服务') }}</span>
+            <div class="eg-checks">
+              <label class="eg-check"><input v-model="form.aiChatgpt" type="checkbox" /> ChatGPT</label>
+              <label class="eg-check"><input v-model="form.aiClaude" type="checkbox" /> Claude</label>
+              <label class="eg-check"><input v-model="form.aiGemini" type="checkbox" /> Gemini</label>
+            </div>
           </div>
-        </div>
-
-        <div class="eg-field-grid">
-          <label class="eg-field">
-            <span>{{ tr('出口漂移锁定') }}</span>
-            <select v-model="form.driftLock" class="input">
-              <option value="off">{{ tr('关闭') }}</option>
-              <option value="country">{{ tr('锁定国家') }}</option>
-              <option value="exact_ip">{{ tr('锁定精确 IP') }}</option>
-            </select>
-          </label>
-          <label class="eg-field">
-            <span>{{ tr('违规处置动作') }}</span>
-            <select v-model="form.action" class="input">
-              <option value="alert_only">{{ tr('仅告警') }}</option>
-              <option value="circuit_break">{{ tr('熔断阻断') }}</option>
-              <option value="auto_failover">{{ tr('自动切备') }}</option>
-            </select>
-          </label>
         </div>
 
         <div v-if="form.action === 'auto_failover'" class="eg-field-grid">
@@ -635,20 +632,56 @@ async function saveRule() {
             <input v-model="form.fallbackGroup" class="input" list="eg-group-list" :placeholder="tr('留空则使用当前组候选')" />
           </label>
           <label class="eg-field">
-            <span>{{ tr('备用节点列表（逗号分隔）') }}</span>
+            <span>{{ tr('备用节点（逗号分隔）') }}</span>
             <input v-model="form.fallbackNodesText" class="input" :placeholder="tr('节点 A, 节点 B')" />
           </label>
         </div>
 
-        <div class="eg-toggles">
-          <label class="eg-check"><input v-model="form.rejectDatacenter" type="checkbox" /> {{ tr('拒绝机房 IP（Datacenter）') }}</label>
-          <label class="eg-check"><input v-model="form.preCheckGate" type="checkbox" /> {{ tr('启动或切换节点前验放行（通过前阻断）') }}</label>
-          <label class="eg-check"><input v-model="form.checkOnNodeChange" type="checkbox" /> {{ tr('切换节点后自动复检') }}</label>
-          <label v-if="form.action === 'auto_failover'" class="eg-check">
-            <input v-model="form.circuitBreakOnFailoverExhausted" type="checkbox" />
-            {{ tr('无合规备选节点时自动熔断') }}
-          </label>
-        </div>
+        <button
+          type="button"
+          class="eg-disclosure"
+          :aria-expanded="editorAdvancedOpen"
+          @click="editorAdvancedOpen = !editorAdvancedOpen"
+        >
+          <span>{{ tr('高级检测项（周期、风险阈值、漂移锁定）') }}</span>
+          <Icon name="chevron-right" :size="14" class="eg-chevron" :class="{ open: editorAdvancedOpen }" />
+        </button>
+
+        <template v-if="editorAdvancedOpen">
+          <div class="eg-field-grid">
+            <label class="eg-field">
+              <span>{{ tr('巡检周期（秒）') }}</span>
+              <input v-model.number="form.intervalSecs" class="input" type="number" min="30" max="3600" />
+            </label>
+            <label class="eg-field">
+              <span>{{ tr('最大 IP 风险阈值') }}</span>
+              <select v-model="form.maxRisk" class="input">
+                <option value="">{{ tr('不限制') }}</option>
+                <option value="low">{{ tr('低风险') }}</option>
+                <option value="medium">{{ tr('中风险') }}</option>
+                <option value="high">{{ tr('高风险') }}</option>
+              </select>
+            </label>
+            <label class="eg-field">
+              <span>{{ tr('出口漂移锁定') }}</span>
+              <select v-model="form.driftLock" class="input">
+                <option value="off">{{ tr('关闭') }}</option>
+                <option value="country">{{ tr('锁定国家') }}</option>
+                <option value="exact_ip">{{ tr('锁定精确 IP') }}</option>
+              </select>
+            </label>
+          </div>
+
+          <div class="eg-toggles">
+            <label class="eg-check"><input v-model="form.rejectDatacenter" type="checkbox" /> {{ tr('拒绝机房 IP') }}</label>
+            <label class="eg-check"><input v-model="form.preCheckGate" type="checkbox" /> {{ tr('启动或切换节点前验放行') }}</label>
+            <label class="eg-check"><input v-model="form.checkOnNodeChange" type="checkbox" /> {{ tr('切换节点后自动复检') }}</label>
+            <label v-if="form.action === 'auto_failover'" class="eg-check">
+              <input v-model="form.circuitBreakOnFailoverExhausted" type="checkbox" />
+              {{ tr('无合规备选节点时自动熔断') }}
+            </label>
+          </div>
+        </template>
       </div>
 
       <template #footer>
@@ -717,6 +750,60 @@ async function saveRule() {
   font-weight: 600;
   font-size: 13.5px;
   color: var(--text);
+}
+
+.eg-rule-row.disabled {
+  opacity: 0.56;
+}
+
+.eg-status {
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.eg-status.ok {
+  color: var(--good-ink);
+}
+
+.eg-status.warn {
+  color: var(--fair-ink);
+}
+
+.eg-status.bad {
+  color: var(--poor-ink);
+}
+
+.eg-status.muted,
+.eg-rule-action-label {
+  font-size: 12px;
+  color: var(--text-2);
+}
+
+.eg-disclosure {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 10px 0 4px;
+  border: 0;
+  border-top: 1px solid var(--separator);
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.eg-disclosure:hover {
+  color: var(--text);
+}
+
+.eg-chevron {
+  transition: transform 0.15s ease;
+}
+
+.eg-chevron.open {
+  transform: rotate(90deg);
 }
 
 .eg-badge,

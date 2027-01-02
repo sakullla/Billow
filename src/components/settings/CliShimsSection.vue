@@ -192,17 +192,17 @@ onMounted(() => {
 <template>
   <div class="sgroup-part" data-testid="cli-shims-section">
     <SettingsRow
-      :title="tr('CLI 命令托管（Shim）')"
+      :title="tr('CLI 命令托管')"
       :description="cfg.shims.length
-        ? tr('已托管 {0} 个命令（{1} 个代理中），开启 PATH 后新开终端自动生效', { 0: cfg.shims.length, 1: activeCount })
-        : tr('为 claude、codex、git、curl 等常用 CLI 创建透明代理托管入口')"
-      :badge="cfg.pathEnabled ? tr('PATH 已启用') : tr('PATH 未启用')"
+        ? tr('已托管 {0} 个命令（{1} 个代理中）', { 0: cfg.shims.length, 1: activeCount })
+        : tr('为常用终端命令创建透明代理入口')"
       setting="cli-shims"
       :stacked="compact"
       data-testid="cli-shims-row"
     >
       <div class="shim-head-actions">
         <button
+          v-if="cfg.pathEnabled || cfg.shims.length"
           type="button"
           class="btn sm tonal"
           :disabled="busy"
@@ -221,100 +221,101 @@ onMounted(() => {
       </div>
     </SettingsRow>
 
-    <div class="srow srow-form shim-discover" data-testid="cli-shims-discover">
-      <div class="shim-discover-head">
-        <span class="muted small">{{ tr('常用 AI / 开发 CLI 快速添加') }}</span>
-        <div class="shim-cmd-links">
+    <template v-if="cfg.pathEnabled || cfg.shims.length">
+      <div class="srow srow-form shim-discover" data-testid="cli-shims-discover">
+        <div class="shim-discover-head">
+          <span class="muted small">{{ tr('快速添加常用 CLI') }}</span>
+          <div class="shim-cmd-links">
+            <button
+              type="button"
+              class="btn ghost sm"
+              data-testid="cli-shim-copy-sync"
+              @click="copyCliCommand('billow shim sync')"
+            >
+              <Icon name="copy" :size="13" />sync
+            </button>
+            <button
+              type="button"
+              class="btn ghost sm"
+              data-testid="cli-shim-copy-doctor"
+              @click="copyCliCommand('billow shim doctor --json')"
+            >
+              <Icon name="copy" :size="13" />doctor
+            </button>
+          </div>
+        </div>
+        <div class="shim-preset-chips">
           <button
+            v-for="name in POPULAR_CLIS"
+            :key="name"
             type="button"
-            class="btn ghost sm"
-            data-testid="cli-shim-copy-sync"
-            @click="copyCliCommand('billow shim sync')"
+            class="chip-btn mono"
+            :class="{ active: existingNames.has(name) }"
+            :disabled="busy || existingNames.has(name)"
+            :data-testid="`cli-shim-quick-${name}`"
+            @click="quickAddCli(name)"
           >
-            <Icon name="copy" :size="13" />billow shim sync
-          </button>
-          <button
-            type="button"
-            class="btn ghost sm"
-            data-testid="cli-shim-copy-doctor"
-            @click="copyCliCommand('billow shim doctor --json')"
-          >
-            <Icon name="copy" :size="13" />billow shim doctor
+            <Icon :name="existingNames.has(name) ? 'check' : 'plus'" :size="12" />{{ name }}
           </button>
         </div>
       </div>
-      <div class="shim-preset-chips">
-        <button
-          v-for="name in POPULAR_CLIS"
-          :key="name"
-          type="button"
-          class="chip-btn mono"
-          :class="{ active: existingNames.has(name) }"
-          :disabled="busy || existingNames.has(name)"
-          :data-testid="`cli-shim-quick-${name}`"
-          @click="quickAddCli(name)"
-        >
-          <Icon :name="existingNames.has(name) ? 'check' : 'plus'" :size="12" />{{ name }}
-        </button>
-      </div>
-    </div>
 
-    <div
-      v-for="item in cfg.shims"
-      :key="item.name"
-      class="srow shim-item"
-      data-testid="cli-shim-item"
-      :data-shim-name="item.name"
-    >
-      <div class="srow-main min0">
-        <div class="shim-item-head">
-          <span class="srow-title mono">{{ item.name }}</span>
-          <span class="shim-badge" :class="item.enabled ? 'ok' : 'muted'">
-            {{ item.enabled ? tr('代理中') : tr('直通模式') }}
-          </span>
-          <span v-if="item.strict" class="shim-badge warn">--strict</span>
-          <span v-if="!item.inheritChildren" class="shim-badge">--no-children</span>
+      <div
+        v-for="item in cfg.shims"
+        :key="item.name"
+        class="srow shim-item"
+        data-testid="cli-shim-item"
+        :data-shim-name="item.name"
+      >
+        <div class="srow-main min0">
+          <div class="shim-item-head">
+            <span class="srow-title mono">{{ item.name }}</span>
+            <span class="shim-status" :class="item.enabled ? 'ok' : 'muted'">
+              {{ item.enabled ? tr('代理中') : tr('直通模式') }}
+            </span>
+            <span v-if="item.strict" class="shim-status warn">strict</span>
+          </div>
+          <div class="srow-desc">
+            {{ item.target ? tr('目标：{0}', { 0: item.target }) : tr('跟随默认分流') }}
+            <span v-if="item.cwd"> · {{ item.cwd }}</span>
+            <span v-if="item.notes"> · {{ item.notes }}</span>
+          </div>
         </div>
-        <div class="srow-desc">
-          {{ item.target ? tr('目标：{0}', { 0: item.target }) : tr('跟随默认分流') }}
-          <span v-if="item.cwd"> · CWD: {{ item.cwd }}</span>
-          <span v-if="item.notes"> · {{ item.notes }}</span>
+        <div class="shim-item-actions">
+          <button
+            type="button"
+            class="btn ghost sm"
+            :disabled="busy"
+            data-testid="cli-shim-mode-toggle"
+            @click="toggleShimMode(item.name, !item.enabled)"
+          >
+            {{ item.enabled ? tr('直通') : tr('代理') }}
+          </button>
+          <button
+            type="button"
+            class="icon-btn sm"
+            :disabled="busy"
+            :title="tr('编辑')"
+            :aria-label="tr('编辑')"
+            data-testid="cli-shim-edit"
+            @click="openEdit(item)"
+          >
+            <Icon name="edit" :size="14" />
+          </button>
+          <button
+            type="button"
+            class="icon-btn sm danger-text"
+            :disabled="busy"
+            :title="tr('删除')"
+            :aria-label="tr('删除')"
+            data-testid="cli-shim-delete"
+            @click="removeShim(item.name)"
+          >
+            <Icon name="trash" :size="14" />
+          </button>
         </div>
       </div>
-      <div class="shim-item-actions">
-        <button
-          type="button"
-          class="btn sm"
-          :disabled="busy"
-          data-testid="cli-shim-mode-toggle"
-          @click="toggleShimMode(item.name, !item.enabled)"
-        >
-          {{ item.enabled ? tr('切换直通') : tr('启用代理') }}
-        </button>
-        <button
-          type="button"
-          class="icon-btn sm"
-          :disabled="busy"
-          :title="tr('编辑')"
-          :aria-label="tr('编辑')"
-          data-testid="cli-shim-edit"
-          @click="openEdit(item)"
-        >
-          <Icon name="edit" :size="14" />
-        </button>
-        <button
-          type="button"
-          class="icon-btn sm danger-text"
-          :disabled="busy"
-          :title="tr('删除')"
-          :aria-label="tr('删除')"
-          data-testid="cli-shim-delete"
-          @click="removeShim(item.name)"
-        >
-          <Icon name="trash" :size="14" />
-        </button>
-      </div>
-    </div>
+    </template>
 
     <EditorDialog
       :open="editorOpen"
@@ -446,6 +447,19 @@ onMounted(() => {
   align-items: center;
   flex-wrap: wrap;
   gap: 6px;
+}
+.shim-status {
+  font-size: 12px;
+  font-weight: 500;
+}
+.shim-status.ok {
+  color: var(--good-ink);
+}
+.shim-status.warn {
+  color: var(--fair-ink);
+}
+.shim-status.muted {
+  color: var(--text-2);
 }
 .shim-badge {
   font-size: 11px;

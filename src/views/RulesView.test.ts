@@ -38,6 +38,11 @@ describe('RulesView › Apps tab (R3)', () => {
       expect(wrapper.find('[data-testid="app-rules-panel"]').exists()).toBe(true)
     })
 
+    // Default OFF: hides policy rows, rules list, and toolbar until enabled.
+    expect(store.appRouting.value.enabled).toBe(false)
+    expect(wrapper.find('[data-testid="app-rules-default-policy"]').exists()).toBe(false)
+    expect(wrapper.find('[data-testid="app-rules-add"]').exists()).toBe(false)
+
     // Enable per-app routing and switch default policy.
     await wrapper.get('[data-testid="app-rules-master-toggle"]').trigger('click')
     await vi.waitFor(() => {
@@ -48,7 +53,9 @@ describe('RulesView › Apps tab (R3)', () => {
       expect(store.appRouting.value.default_policy).toBe('proxy')
     })
 
-    // Global LAN/NAS whitelist rejects DNS ports 53 / 853.
+    // Expand advanced policy disclosure and verify LAN/NAS whitelist rejects DNS ports 53 / 853.
+    await wrapper.get('[data-testid="app-rules-advanced-toggle"]').trigger('click')
+    await flushPromises()
     await wrapper.get('[data-testid="app-rules-lan-whitelist-btn"]').trigger('click')
     await flushPromises()
     const modal = document.body.querySelector('.modal')!
@@ -63,13 +70,15 @@ describe('RulesView › Apps tab (R3)', () => {
     await flushPromises()
     expect(modal.textContent).toContain('53 / 853')
 
-    // Close whitelist modal, open new app rule editor, verify CWD `..` traversal is rejected.
+    // Close whitelist modal, open new app rule editor, expand advanced matching, verify CWD `..` traversal is rejected.
     document.body.querySelector<HTMLElement>('.modal-head .icon-btn')?.click()
     await flushPromises()
     await wrapper.get('[data-testid="app-rules-add"]').trigger('click')
     await flushPromises()
     const editor = document.body.querySelector('.modal')!
     expect(editor).not.toBeNull()
+    document.body.querySelector<HTMLElement>('[data-testid="app-rule-advanced-toggle"]')!.click()
+    await flushPromises()
     const textareas = editor.querySelectorAll<HTMLTextAreaElement>('textarea')
     // Process name
     textareas[0]!.value = 'node.exe'

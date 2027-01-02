@@ -211,8 +211,8 @@ watch(isWindowsDesktop, (win) => {
   <template v-if="isWindowsDesktop">
     <SettingsRow
       nested
-      :title="tr('Windows 持久化 WFP 网络锁')"
-      :description="tr('基于微软原生用户态 WFP（零新增驱动），服务停止、崩溃或系统重启后仍持续阻断直连泄漏')"
+      :title="tr('持久化防泄漏锁')"
+      :description="tr('比普通 Kill Switch 更严格：关闭应用或重启电脑后仍阻断直连')"
       :badge="persistentBadge"
       setting="persistent-kill-switch"
       data-testid="persistent-kill-switch-row"
@@ -248,8 +248,8 @@ watch(isWindowsDesktop, (win) => {
     <SettingsRow
       v-if="persistentEnabled"
       nested
-      :title="tr('防泄漏离线时放行内网白名单直连')"
-      :description="tr('默认关闭；仅按权重放行全局内网白名单交集，Block 规则与 53/853/IPv6 阻断绝对优先')"
+      :title="tr('离线阻断时放行内网白名单')"
+      :description="tr('仅放行全局内网白名单交集，DNS 与阻止规则仍优先')"
       setting="kill-switch-offline-lan"
       data-testid="kill-switch-offline-lan-row"
     >
@@ -265,7 +265,7 @@ watch(isWindowsDesktop, (win) => {
     <SettingsRow
       nested
       :title="tr('紧急解除网络锁')"
-      :description="tr('清除全部 Billow 持久化 WFP 规则并重置持久网络锁与 Block 规则（亦可管理员执行 billow-service unlock-all）')"
+      :description="tr('清除全部持久化 WFP 规则并恢复联网')"
       setting="emergency-unlock-all"
       data-testid="emergency-unlock-all-row"
     >
@@ -287,13 +287,14 @@ watch(isWindowsDesktop, (win) => {
       </template>
       <button
         type="button"
-        class="btn sm danger"
+        class="btn sm"
+        :class="{ danger: Boolean(persistentStatus?.active) }"
         :disabled="unlockBusy"
         data-testid="emergency-unlock-all-btn"
         @click="confirmingUnlockAll = true"
       >
         <span v-if="unlockBusy" class="spinner xs" aria-hidden="true" />
-        {{ tr('紧急解除网络锁') }}
+        {{ tr('解除网络锁') }}
       </button>
     </SettingsRow>
   </template>
