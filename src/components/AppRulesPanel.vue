@@ -20,11 +20,11 @@ import {
   type SplitLaneRule,
   type StaticAppProxy,
 } from '../lib/types'
-import GroupedList from './GroupedList.vue'
 import Icon from './Icon.vue'
-import ListRow from './ListRow.vue'
+import Menu, { type MenuItem } from './Menu.vue'
 import Modal from './Modal.vue'
 import Segmented from './Segmented.vue'
+import SelectField, { type SelectOption } from './SelectField.vue'
 import Toggle from './Toggle.vue'
 
 const props = withDefaults(defineProps<{ compact?: boolean }>(), { compact: false })
@@ -40,19 +40,17 @@ const isWindows = computed(() => store.isWindows.value)
 const isMobile = computed(() => store.isAndroid.value || store.isIos.value)
 const isSandboxPacketTunnel = computed(() => snap.value.packet_tunnel && store.isMac.value)
 
-const groupNames = computed(() =>
-  store.nodeCatalog.value
-    .filter((g) => !g.hidden && g.name !== 'GLOBAL')
-    .map((g) => g.name),
+const visibleGroups = computed(() =>
+  store.nodeCatalog.value.filter((g) => !g.hidden && g.name !== 'GLOBAL'),
 )
-const allNodeNames = computed(() => {
+const allNodeItems = computed(() => {
   const seen = new Set<string>()
-  const out: string[] = []
+  const out: { name: string; group: string; nodeType: string }[] = []
   for (const g of store.nodeCatalog.value) {
     for (const n of g.nodes) {
       if (n.name && !seen.has(n.name)) {
         seen.add(n.name)
-        out.push(n.name)
+        out.push({ name: n.name, group: g.name, nodeType: n.node_type })
       }
     }
   }
@@ -66,8 +64,11 @@ const staticProxyNames = computed(() =>
 )
 
 const query = ref('')
-const advancedPolicyOpen = ref(false)
 const editorAdvancedOpen = ref(false)
+const globalMenuOpen = ref(false)
+const globalMenuAnchor = ref<HTMLElement | null>(null)
+const openRowMenuId = ref<string | null>(null)
+const openRowMenuAnchor = ref<HTMLElement | null>(null)
 
 const ACTION_OPTIONS = computed(() => [
   { id: 'proxy' as AppRuleAction, label: tr('代理') },
@@ -75,23 +76,121 @@ const ACTION_OPTIONS = computed(() => [
   { id: 'block' as AppRuleAction, label: tr('阻止') },
 ])
 
-const PICKER_TABS = computed(() => [
-  { id: 'apps' as const, label: tr('已安装应用 ({0})', { 0: installedApps.value.length }) },
-  { id: 'processes' as const, label: tr('运行中进程 ({0})', { 0: runningProcesses.value.length }) },
+const INLINE_ACTION_OPTIONS = computed<SelectOption[]>(() => [
+  { value: 'proxy', label: tr('代理') },
+  { value: 'direct', label: tr('直连') },
+  { value: 'block', label: tr('阻止') },
 ])
 
-const advancedPolicySummary = computed(() => {
-  const parts: string[] = []
-  parts.push(config.value.drop_quic_by_default ? tr('阻断 QUIC') : tr('允许 QUIC'))
-  if (config.value.lan_bypass_whitelist.length) {
-    parts.push(tr('{0} 条内网白名单', { 0: config.value.lan_bypass_whitelist.length }))
+const DEFAULT_POLICY_OPTIONS = computed<SelectOption[]>(() => [
+  { value: 'direct', label: tr('默认直连') },
+  { value: 'proxy', label: tr('默认代理') },
+  { value: 'block', label: tr('默认阻止') },
+])
+
+const TARGET_TYPE_OPTIONS = computed<SelectOption[]>(() => [
+  { value: 'default', label: tr('跟随默认分流') },
+  { value: 'group', label: tr('指定策略组') },
+  { value: 'node', label: tr('指定具体节点') },
+  { value: 'custom_node', label: tr('自建节点') },
+  { value: 'static_node', label: tr('跨订阅静态节点') },
+])
+
+const FILTER_LOGIC_OPTIONS = computed(() => [
+  { id: 'and' as RuntimeFilterLogic, label: tr('同时满足 (AND)') },
+  { id: 'or' as RuntimeFilterLogic, label: tr('满足任一 (OR)') },
+])
+
+const QUIC_POLICY_OPTIONS = computed<SelectOption[]>(() => [
+  { value: 'default', label: tr('跟随全局默认') },
+  { value: 'allow', label: tr('允许 QUIC 走代理') },
+  { value: 'block', label: tr('阻断 QUIC 回退 TCP') },
+])
+
+const LANE_ACTION_OPTIONS = computed<SelectOption[]>(() => [
+  { value: 'direct', label: tr('受控直连') },
+  { value: 'default_rules', label: tr('跟随默认分流') },
+  { value: 'target', label: tr('指定备用目标') },
+  { value: 'block', label: tr('阻止') },
+])
+
+const globalMenuItems = computed<MenuItem[]>(() => [
+  {
+    id: 'custom-new',
+    label: tr('自定义新建'),
+    icon: 'edit',
+    testId: 'app-rules-add',
+  },
+  {
+    id: 'drop-quic',
+    label: tr('代理应用默认阻断 QUIC'),
+    checked: config.value.drop_quic_by_default,
+    divider: true,
+    testId: 'app-rules-drop-quic',
+  },
+  {
+    id: 'lan-whitelist',
+    label: tr('内网 / NAS 直连白名单'),
+    icon: 'shield',
+    badge: config.value.lan_bypass_whitelist.length || undefined,
+    testId: 'app-rules-lan-whitelist-btn',
+  },
+  {
+    id: 'static-proxies',
+    label: tr('跨订阅静态节点'),
+    icon: 'pin',
+    badge: (config.value.static_proxies ?? []).length || undefined,
+    testId: 'app-rules-static-proxies-btn',
+  },
+])
+
+function onGlobalMenuSelect(item: MenuItem) {
+  globalMenuOpen.value = false
+  if (item.id === 'custom-new') openCreateRule()
+  else if (item.id === 'drop-quic') void toggleDropQuic(!config.value.drop_quic_by_default)
+  else if (item.id === 'lan-whitelist') openLanWhitelist()
+  else if (item.id === 'static-proxies') openStaticProxies()
+}
+
+function rowMenuItems(rule: AppRule): MenuItem[] {
+  return [
+    {
+      id: 'edit',
+      label: tr('编辑'),
+      icon: 'edit',
+      testId: `app-rule-edit-${rule.id}`,
+    },
+    {
+      id: 'delete',
+      label: tr('删除'),
+      icon: 'trash',
+      danger: true,
+      divider: true,
+      testId: `app-rule-delete-${rule.id}`,
+    },
+  ]
+}
+
+function toggleRowMenu(ruleId: string, event: MouseEvent) {
+  if (openRowMenuId.value === ruleId) {
+    closeRowMenu()
+    return
   }
-  const staticCount = (config.value.static_proxies ?? []).length
-  if (staticCount) {
-    parts.push(tr('{0} 个静态节点', { 0: staticCount }))
-  }
-  return parts.join(' · ')
-})
+  const el = event.currentTarget instanceof HTMLElement ? event.currentTarget.closest<HTMLElement>('.menu-anchor') : null
+  openRowMenuAnchor.value = el
+  openRowMenuId.value = ruleId
+}
+
+function closeRowMenu() {
+  openRowMenuId.value = null
+  openRowMenuAnchor.value = null
+}
+
+function onRowMenuSelect(rule: AppRule, item: MenuItem) {
+  closeRowMenu()
+  if (item.id === 'edit') openEditRule(rule)
+  else if (item.id === 'delete') void removeRule(rule.id)
+}
 
 function appInitial(name: string): string {
   const trimmed = name.trim()
@@ -107,14 +206,147 @@ function shortPathLabel(raw?: string | null): string {
   return `${parts[parts.length - 2]}/${parts[parts.length - 1]}`
 }
 
+function ruleIcon(rule: AppRule): string | null {
+  return store.resolveDesktopAppIcon({
+    processNames: rule.process_names,
+    processPaths: rule.process_paths,
+    msixPackageFamilies: rule.msix_package_families,
+  })
+}
+
+function processIcon(proc: DesktopProcessEntry): string | null {
+  return store.resolveDesktopAppIcon({
+    processName: proc.name,
+    processPath: proc.path,
+    packageFamily: proc.msix_package_family,
+  })
+}
+
 function ruleExtrasSummary(rule: AppRule): string {
   const parts: string[] = []
   if (rule.split_lanes.length) parts.push(tr('{0} 条副通道', { 0: rule.split_lanes.length }))
   if (rule.cmdline_patterns.length || rule.cwd_prefixes.length) parts.push(tr('命令行/目录过滤'))
-  if (rule.kill_switch && isWindows.value) parts.push('Kill Switch')
+  if (rule.kill_switch && isWindows.value) parts.push(tr('持久化网络锁'))
   if (rule.allow_quic === true) parts.push(tr('允许 QUIC'))
   return parts.join(' · ')
 }
+
+function matchSummary(rule: AppRule): string {
+  const parts: string[] = []
+  if (rule.process_names.length) parts.push(rule.process_names.slice(0, 2).join(', '))
+  if (rule.msix_package_families.length) parts.push(`MSIX: ${rule.msix_package_families[0]}`)
+  if (rule.process_paths.length && !rule.process_names.length) {
+    parts.push(shortPathLabel(rule.process_paths[0]))
+  }
+  if (rule.dir_prefixes.length) parts.push(`${tr('目录')}: ${shortPathLabel(rule.dir_prefixes[0])}`)
+  return parts.join(' · ') || rule.id
+}
+
+function encodeTarget(targetType: AppRuleTargetType, target?: string | null): string {
+  if (targetType === 'default' || !target?.trim()) return 'default:'
+  return `${targetType}:${target.trim()}`
+}
+
+function decodeTarget(encoded: string): { target_type: AppRuleTargetType; target: string | null } {
+  const idx = encoded.indexOf(':')
+  if (idx <= 0) return { target_type: 'default', target: null }
+  const type = encoded.slice(0, idx) as AppRuleTargetType
+  const val = encoded.slice(idx + 1).trim()
+  if (type === 'default' || !val) return { target_type: 'default', target: null }
+  return { target_type: type, target: val }
+}
+
+const sharedTargetOptions = computed<SelectOption[]>(() => {
+  const out: SelectOption[] = [
+    { value: 'default:', label: tr('跟随默认分流') },
+  ]
+  for (const g of visibleGroups.value) {
+    out.push({
+      value: `group:${g.name}`,
+      label: g.name,
+      hint: tr('策略组'),
+      groupName: g.name,
+      groupIcon: g.icon,
+      groupType: g.kind,
+    })
+  }
+  for (const name of staticProxyNames.value) {
+    out.push({
+      value: `static_node:${name}`,
+      label: name,
+      hint: tr('静态节点'),
+      icon: 'pin',
+    })
+  }
+  for (const name of customNodeNames.value) {
+    out.push({
+      value: `custom_node:${name}`,
+      label: name,
+      hint: tr('自建节点'),
+    })
+  }
+  for (const item of allNodeItems.value) {
+    out.push({
+      value: `node:${item.name}`,
+      label: item.name,
+      hint: item.nodeType || tr('节点'),
+    })
+  }
+  return out
+})
+
+function inlineTargetOptionsFor(rule: AppRule): SelectOption[] {
+  const currentVal = encodeTarget(rule.target_type, rule.target)
+  const base = sharedTargetOptions.value
+  if (currentVal === 'default:' || base.some((opt) => opt.value === currentVal)) {
+    return base
+  }
+  return [
+    ...base,
+    {
+      value: currentVal,
+      label: rule.target?.trim() || currentVal,
+      hint: tr('未找到'),
+    },
+  ]
+}
+
+const defaultTargetOptions = computed<SelectOption[]>(() => {
+  const out: SelectOption[] = [
+    { value: '', label: tr('默认分流') },
+  ]
+  const seen = new Set<string>([''])
+  for (const g of visibleGroups.value) {
+    if (!seen.has(g.name)) {
+      seen.add(g.name)
+      out.push({
+        value: g.name,
+        label: g.name,
+        hint: tr('策略组'),
+        groupName: g.name,
+        groupIcon: g.icon,
+        groupType: g.kind,
+      })
+    }
+  }
+  for (const name of staticProxyNames.value) {
+    if (!seen.has(name)) {
+      seen.add(name)
+      out.push({ value: name, label: name, hint: tr('静态节点'), icon: 'pin' })
+    }
+  }
+  for (const item of allNodeItems.value) {
+    if (!seen.has(item.name)) {
+      seen.add(item.name)
+      out.push({ value: item.name, label: item.name, hint: item.nodeType || tr('节点') })
+    }
+  }
+  const cur = config.value.default_target?.trim() ?? ''
+  if (cur && !seen.has(cur)) {
+    out.push({ value: cur, label: cur, hint: tr('未找到') })
+  }
+  return out
+})
 
 const filteredRules = computed(() => {
   const q = query.value.trim().toLowerCase()
@@ -137,8 +369,28 @@ const filteredRules = computed(() => {
   })
 })
 
+const installedApps = ref<DesktopInstalledApp[]>([])
+const runningProcesses = ref<DesktopProcessEntry[]>([])
+
+const quickStartApps = computed(() =>
+  installedApps.value.filter((app) => !app.protected).slice(0, 6),
+)
+
+async function loadInstalledAppsForIcons() {
+  if (isMobile.value || isSandboxPacketTunnel.value) return
+  try {
+    const res = await store.listDesktopInstalledApps(false)
+    if (res.supported) {
+      installedApps.value = res.apps
+    }
+  } catch {
+    // Best-effort icon & quick-start preload.
+  }
+}
+
 onMounted(() => {
   void store.refreshAppRouting()
+  void loadInstalledAppsForIcons()
 })
 
 function cloneConfig(): AppRoutingConfig {
@@ -183,32 +435,58 @@ async function toggleRuleEnabled(ruleId: string, enabled: boolean) {
   await saveConfig(next)
 }
 
+async function inlineChangeAction(rule: AppRule, nextAction: AppRuleAction) {
+  if (rule.action === nextAction) return
+  const next = cloneConfig()
+  const target = next.rules.find((r) => r.id === rule.id)
+  if (!target) return
+  target.action = nextAction
+  if (nextAction !== 'proxy') {
+    target.target_type = 'default'
+    target.target = null
+  }
+  if (nextAction === 'direct') {
+    target.kill_switch = false
+  }
+  await saveConfig(next)
+}
+
+async function inlineChangeTarget(rule: AppRule, encoded: string) {
+  const decoded = decodeTarget(encoded)
+  if (rule.target_type === decoded.target_type && (rule.target ?? null) === decoded.target) return
+  const next = cloneConfig()
+  const target = next.rules.find((r) => r.id === rule.id)
+  if (!target) return
+  target.target_type = decoded.target_type
+  target.target = decoded.target
+  if ((decoded.target ?? '').toUpperCase() === 'DIRECT') {
+    target.kill_switch = false
+  }
+  await saveConfig(next)
+}
+
 async function removeRule(ruleId: string) {
   const next = cloneConfig()
   next.rules = next.rules.filter((r) => r.id !== ruleId)
   await saveConfig(next)
 }
 
-function actionLabel(action: AppRuleAction): string {
-  if (action === 'direct') return tr('直连')
-  if (action === 'block') return tr('阻止')
-  return tr('代理')
-}
-
-function targetSummary(rule: AppRule): string {
-  if (rule.action === 'direct') return 'DIRECT'
-  if (rule.action === 'block') return 'REJECT'
-  if (rule.target_type === 'default' || !rule.target) return tr('默认分流')
-  return rule.target
-}
-
-function matchSummary(rule: AppRule): string {
-  const parts: string[] = []
-  if (rule.process_names.length) parts.push(rule.process_names.slice(0, 3).join(', '))
-  if (rule.msix_package_families.length) parts.push(`MSIX: ${rule.msix_package_families[0]}`)
-  if (rule.process_paths.length && !rule.process_names.length) parts.push(rule.process_paths[0]!)
-  if (rule.dir_prefixes.length) parts.push(`${tr('目录')}: ${rule.dir_prefixes[0]}`)
-  return parts.join(' · ') || rule.id
+async function quickAddInstalledApp(app: DesktopInstalledApp) {
+  if (app.protected || busy.value) return
+  const next = cloneConfig()
+  next.enabled = true
+  const built = defaultAppRule({
+    id: `app-rule-${Date.now().toString(36)}-${Math.random().toString(36).slice(2, 6)}`,
+    name: app.name || app.process_name,
+    action: 'proxy',
+    target_type: 'default',
+    target: null,
+    process_names: app.process_name ? [app.process_name] : [],
+    process_paths: app.path ? [app.path] : [],
+    msix_package_families: app.package_family ? [app.package_family] : [],
+  })
+  next.rules.push(built)
+  await saveConfig(next)
 }
 
 function presetLabel(id: string): string {
@@ -291,11 +569,36 @@ const staticModalOpen = ref(false)
 const staticDraft = ref<StaticAppProxy[]>([])
 const editingStaticIndex = ref<number | null>(null)
 const staticError = ref<string | null>(null)
+const staticYamlOpen = ref(false)
+const pinNodeName = ref('')
+const pinAlias = ref('')
 const staticForm = reactive({
   id: '',
   name: '',
   source_profile: '',
   raw_yaml: '',
+})
+
+const pinNodeOptions = computed<SelectOption[]>(() => {
+  const seen = new Set<string>()
+  const out: SelectOption[] = []
+  for (const item of allNodeItems.value) {
+    if (!seen.has(item.name)) {
+      seen.add(item.name)
+      out.push({
+        value: item.name,
+        label: item.name,
+        hint: item.nodeType || item.group,
+      })
+    }
+  }
+  for (const name of customNodeNames.value) {
+    if (!seen.has(name)) {
+      seen.add(name)
+      out.push({ value: name, label: name, hint: tr('自建节点') })
+    }
+  }
+  return out
 })
 
 function resetStaticForm() {
@@ -454,16 +757,41 @@ function summarizeStaticProxyYaml(rawYaml: string): string {
   return maskStaticYamlSecrets(rawYaml).slice(0, 120)
 }
 
-function openStaticProxies() {
-  staticError.value = null
+function syncStaticDraftFromConfig() {
   staticDraft.value = (config.value.static_proxies ?? []).map((sp) => ({
     id: sp.id,
     name: sp.name,
     source_profile: sp.source_profile ?? '',
     raw_yaml: sp.raw_yaml,
   }))
+}
+
+function openStaticProxies() {
+  staticError.value = null
+  syncStaticDraftFromConfig()
   resetStaticForm()
+  staticYamlOpen.value = pinNodeOptions.value.length === 0
+  pinAlias.value = ''
+  pinNodeName.value = pinNodeOptions.value[0]?.value ? String(pinNodeOptions.value[0].value) : ''
   staticModalOpen.value = true
+}
+
+async function pinSelectedNode() {
+  staticError.value = null
+  const nodeName = pinNodeName.value.trim()
+  if (!nodeName) return
+  const alias = pinAlias.value.trim() || null
+  const res = await store.snapshotStaticAppProxy(nodeName, alias, store.current.value?.name ?? null)
+  if (!res) {
+    staticError.value = store.lastRunError.value ?? tr('保存失败')
+    return
+  }
+  syncStaticDraftFromConfig()
+  const pinnedName = alias || nodeName
+  pinAlias.value = ''
+  if (editorOpen.value && form.target_type === 'static_node' && !form.target.trim()) {
+    form.target = pinnedName
+  }
 }
 
 function startEditStaticProxy(idx: number) {
@@ -475,6 +803,7 @@ function startEditStaticProxy(idx: number) {
   staticForm.name = item.name
   staticForm.source_profile = item.source_profile ?? ''
   staticForm.raw_yaml = item.raw_yaml
+  staticYamlOpen.value = true
 }
 
 function commitStaticProxy() {
@@ -574,6 +903,88 @@ const form = reactive({
   split_lanes: [] as SplitLaneRule[],
 })
 
+const editorTargetOptions = computed<SelectOption[]>(() => {
+  const out: SelectOption[] = []
+  const seen = new Set<string>()
+  const add = (opt: SelectOption) => {
+    const key = String(opt.value)
+    if (seen.has(key)) return
+    seen.add(key)
+    out.push(opt)
+  }
+
+  if (form.target_type === 'group') {
+    for (const g of visibleGroups.value) {
+      add({ value: g.name, label: g.name, groupName: g.name, groupIcon: g.icon, groupType: g.kind })
+    }
+  } else if (form.target_type === 'node') {
+    for (const item of allNodeItems.value) {
+      add({ value: item.name, label: item.name, hint: item.nodeType || item.group })
+    }
+  } else if (form.target_type === 'custom_node') {
+    for (const name of customNodeNames.value) {
+      add({ value: name, label: name, hint: tr('自建节点') })
+    }
+  } else if (form.target_type === 'static_node') {
+    for (const name of staticProxyNames.value) {
+      add({ value: name, label: name, icon: 'pin', hint: tr('静态节点') })
+    }
+  }
+
+  const cur = form.target.trim()
+  if (cur && !seen.has(cur)) {
+    out.push({ value: cur, label: cur, hint: tr('未找到') })
+  }
+  return out
+})
+
+const laneTargetOptions = computed<SelectOption[]>(() => {
+  const out: SelectOption[] = []
+  const seen = new Set<string>()
+  for (const g of visibleGroups.value) {
+    if (!seen.has(g.name)) {
+      seen.add(g.name)
+      out.push({
+        value: g.name,
+        label: g.name,
+        hint: tr('策略组'),
+        groupName: g.name,
+        groupIcon: g.icon,
+        groupType: g.kind,
+      })
+    }
+  }
+  for (const name of staticProxyNames.value) {
+    if (!seen.has(name)) {
+      seen.add(name)
+      out.push({ value: name, label: name, hint: tr('静态节点'), icon: 'pin' })
+    }
+  }
+  for (const item of allNodeItems.value) {
+    if (!seen.has(item.name)) {
+      seen.add(item.name)
+      out.push({ value: item.name, label: item.name, hint: item.nodeType || tr('节点') })
+    }
+  }
+  const cur = laneForm.target.trim()
+  if (cur && !seen.has(cur)) {
+    out.push({ value: cur, label: cur, hint: tr('未找到') })
+  }
+  return out
+})
+
+function onFormTargetTypeChange(nextType: AppRuleTargetType) {
+  form.target_type = nextType
+  if (nextType === 'default') {
+    form.target = ''
+    return
+  }
+  const validValues = new Set(editorTargetOptions.value.map((opt) => String(opt.value)))
+  if (!validValues.has(form.target.trim())) {
+    form.target = ''
+  }
+}
+
 function splitLines(raw: string): string[] {
   return Array.from(
     new Set(
@@ -625,9 +1036,7 @@ watch([formHasRuntimeFilters, formTargetsDirect, formHasWfpIdentity], ([hasRunti
   }
 })
 
-function onKillSwitchToggle(event: Event) {
-  const input = event.target as HTMLInputElement
-  const next = input.checked
+function onKillSwitchToggle(next: boolean) {
   if (!next) {
     form.kill_switch = false
     killSwitchConfirmed.value = false
@@ -635,7 +1044,6 @@ function onKillSwitchToggle(event: Event) {
   }
   if (formKillSwitchDisabledReason.value) {
     form.kill_switch = false
-    input.checked = false
     return
   }
   if (killSwitchConfirmed.value) {
@@ -643,7 +1051,6 @@ function onKillSwitchToggle(event: Event) {
     return
   }
   form.kill_switch = false
-  input.checked = false
   killSwitchConfirmPendingSave.value = false
   killSwitchConfirmOpen.value = true
 }
@@ -720,6 +1127,8 @@ function loadRuleForm(rule: AppRule) {
     presets: [...lane.presets],
   }))
   resolvePathInput.value = ''
+  editingLaneIndex.value = null
+  previewPresetId.value = null
   editorAdvancedOpen.value = Boolean(
     rule.dir_prefixes.length ||
       rule.cmdline_patterns.length ||
@@ -967,21 +1376,58 @@ async function submitRule() {
   else editorError.value = store.lastRunError.value ?? tr('保存应用规则失败')
 }
 
-// ── Installed Apps & Running Processes Picker Modal ──
+// ── Installed Apps, Running Processes & Local File Picker Modal (with Batch Multi-Select) ──
+interface PickerCandidate {
+  key: string
+  name: string
+  subtitle: string
+  icon?: string | null
+  process_names: string[]
+  process_paths: string[]
+  dir_prefixes: string[]
+  msix_package_families: string[]
+  cmdline_patterns: string[]
+  cwd_prefixes: string[]
+}
+
 const pickerOpen = ref(false)
-const pickerTab = ref<'apps' | 'processes'>('apps')
+const pickerMode = ref<'batch' | 'single'>('batch')
+const pickerTab = ref<'apps' | 'processes' | 'file'>('apps')
 const pickerSearch = ref('')
 const pickerLoading = ref(false)
-const installedApps = ref<DesktopInstalledApp[]>([])
-const runningProcesses = ref<DesktopProcessEntry[]>([])
 const pickerReason = ref<string | null>(null)
+const selectedCandidates = ref<Map<string, PickerCandidate>>(new Map())
+const batchAction = ref<AppRuleAction>('proxy')
+const batchTargetEncoded = ref<string>('default:')
+const expandedProcNames = ref<Set<string>>(new Set())
+const pickerFilePath = ref('')
+const pickerFileResolving = ref(false)
+const pickerFileError = ref<string | null>(null)
+const resolvedFileCandidates = ref<PickerCandidate[]>([])
 
-async function openPicker(initialTab: 'apps' | 'processes' = 'apps') {
+const PICKER_TABS = computed(() => [
+  { id: 'apps' as const, label: tr('已安装应用 ({0})', { 0: installedApps.value.length }) },
+  { id: 'processes' as const, label: tr('运行中进程 ({0})', { 0: runningProcesses.value.length }) },
+  { id: 'file' as const, label: tr('本地文件') },
+])
+
+async function openPicker(
+  initialTab: 'apps' | 'processes' | 'file' = 'apps',
+  mode: 'batch' | 'single' = 'batch',
+) {
+  pickerMode.value = mode
   pickerTab.value = initialTab
   pickerSearch.value = ''
+  pickerReason.value = null
+  pickerFilePath.value = ''
+  pickerFileError.value = null
+  resolvedFileCandidates.value = []
+  selectedCandidates.value = new Map()
+  batchAction.value = 'proxy'
+  batchTargetEncoded.value = 'default:'
+  expandedProcNames.value = new Set()
   pickerOpen.value = true
   pickerLoading.value = true
-  pickerReason.value = null
   try {
     const [appsRes, procRes] = await Promise.all([
       store.listDesktopInstalledApps(false),
@@ -1023,48 +1469,203 @@ const filteredRunningProcesses = computed(() => {
   )
 })
 
-function pickInstalledApp(app: DesktopInstalledApp) {
-  if (app.protected) return
-  if (!editorOpen.value) {
-    openCreateRule({ processName: app.process_name, processPath: app.path })
-  } else {
-    if (!form.name.trim()) form.name = app.name
-    if (app.process_name) form.processNamesText = appendLine(form.processNamesText, app.process_name)
-    if (app.path) form.processPathsText = appendLine(form.processPathsText, app.path)
+function isProcExpanded(proc: DesktopProcessEntry): boolean {
+  if (expandedProcNames.value.has(proc.name)) return true
+  const q = pickerSearch.value.trim().toLowerCase()
+  if (!q) return false
+  return (proc.active_instances ?? []).some(
+    (inst) =>
+      (inst.cmdline_sanitized ?? '').toLowerCase().includes(q) ||
+      (inst.cwd ?? '').toLowerCase().includes(q),
+  )
+}
+
+function toggleProcExpand(procName: string) {
+  const next = new Set(expandedProcNames.value)
+  if (next.has(procName)) next.delete(procName)
+  else next.add(procName)
+  expandedProcNames.value = next
+}
+
+function installedAppKey(app: DesktopInstalledApp): string {
+  return `app:${app.name}|${app.process_name}|${app.package_family ?? ''}|${app.path ?? ''}`
+}
+
+function runningProcKey(proc: DesktopProcessEntry, inst?: ActiveRuntimeInstance): string {
+  return inst ? `proc:${proc.name}#${inst.pid}` : `proc:${proc.name}`
+}
+
+function candidateFromApp(app: DesktopInstalledApp): PickerCandidate {
+  return {
+    key: installedAppKey(app),
+    name: app.name || app.process_name,
+    subtitle: app.process_name || shortPathLabel(app.path),
+    icon: app.icon,
+    process_names: app.process_name ? [app.process_name] : [],
+    process_paths: app.path ? [app.path] : [],
+    dir_prefixes: [],
+    msix_package_families: app.package_family ? [app.package_family] : [],
+    cmdline_patterns: [],
+    cwd_prefixes: [],
   }
-  if (!form.name.trim()) form.name = app.name
-  if (app.package_family) {
-    form.msixFamiliesText = appendLine(form.msixFamiliesText, app.package_family)
+}
+
+function candidateFromProcess(proc: DesktopProcessEntry, inst?: ActiveRuntimeInstance): PickerCandidate {
+  const path = inst?.path ?? proc.path
+  const msix = inst?.msix_package_family ?? proc.msix_package_family
+  return {
+    key: runningProcKey(proc, inst),
+    name: inst ? `${proc.name} (${inst.pid})` : proc.name,
+    subtitle: inst ? inst.cmdline_sanitized || shortPathLabel(path) || proc.name : shortPathLabel(path) || proc.name,
+    icon: processIcon(proc),
+    process_names: proc.name ? [proc.name] : [],
+    process_paths: path ? [path] : [],
+    dir_prefixes: [],
+    msix_package_families: msix ? [msix] : [],
+    cmdline_patterns: inst?.cmdline_sanitized ? [inst.cmdline_sanitized] : [],
+    cwd_prefixes: inst?.cwd ? [inst.cwd] : [],
+  }
+}
+
+function toggleCandidate(candidate: PickerCandidate) {
+  const next = new Map(selectedCandidates.value)
+  if (next.has(candidate.key)) next.delete(candidate.key)
+  else next.set(candidate.key, candidate)
+  selectedCandidates.value = next
+}
+
+function applySingleCandidateToEditor(candidate: PickerCandidate) {
+  if (!editorOpen.value) {
+    openCreateRule({
+      processName: candidate.process_names[0] ?? null,
+      processPath: candidate.process_paths[0] ?? null,
+    })
+  }
+  if (!form.name.trim()) form.name = candidate.name
+  for (const pn of candidate.process_names) form.processNamesText = appendLine(form.processNamesText, pn)
+  for (const pp of candidate.process_paths) form.processPathsText = appendLine(form.processPathsText, pp)
+  for (const dp of candidate.dir_prefixes) {
+    form.dirPrefixesText = appendLine(form.dirPrefixesText, dp)
+    editorAdvancedOpen.value = true
+  }
+  for (const mf of candidate.msix_package_families) {
+    form.msixFamiliesText = appendLine(form.msixFamiliesText, mf)
+  }
+  for (const cl of candidate.cmdline_patterns) {
+    form.cmdlinePatternsText = appendLine(form.cmdlinePatternsText, cl)
+    editorAdvancedOpen.value = true
+  }
+  for (const cwd of candidate.cwd_prefixes) {
+    form.cwdPrefixesText = appendLine(form.cwdPrefixesText, cwd)
+    editorAdvancedOpen.value = true
   }
   pickerOpen.value = false
 }
 
-function pickRunningProcess(proc: DesktopProcessEntry, instance?: ActiveRuntimeInstance) {
-  if (proc.protected || instance?.protected) return
-  if (!editorOpen.value) {
-    openCreateRule({ processName: proc.name, processPath: instance?.path ?? proc.path })
-  } else {
-    if (!form.name.trim()) form.name = proc.name
-    form.processNamesText = appendLine(form.processNamesText, proc.name)
-    if (instance?.path ?? proc.path) {
-      form.processPathsText = appendLine(form.processPathsText, (instance?.path ?? proc.path)!)
-    }
+function onPickInstalledApp(app: DesktopInstalledApp) {
+  if (app.protected) return
+  const candidate = candidateFromApp(app)
+  if (pickerMode.value === 'single') {
+    applySingleCandidateToEditor(candidate)
+    return
   }
-  if (instance?.msix_package_family ?? proc.msix_package_family) {
-    form.msixFamiliesText = appendLine(
-      form.msixFamiliesText,
-      (instance?.msix_package_family ?? proc.msix_package_family)!,
+  toggleCandidate(candidate)
+}
+
+function onPickRunningProcess(proc: DesktopProcessEntry, inst?: ActiveRuntimeInstance) {
+  if (proc.protected || inst?.protected) return
+  const candidate = candidateFromProcess(proc, inst)
+  if (pickerMode.value === 'single') {
+    applySingleCandidateToEditor(candidate)
+    return
+  }
+  toggleCandidate(candidate)
+}
+
+async function resolvePickerFile() {
+  const path = pickerFilePath.value.trim()
+  if (!path || pickerFileResolving.value) return
+  pickerFileResolving.value = true
+  pickerFileError.value = null
+  try {
+    const resolved = await store.resolveAppFile(path)
+    if (!resolved) {
+      pickerFileError.value = store.lastRunError.value ?? tr('未找到')
+      return
+    }
+    const effectiveAction = pickerMode.value === 'single' ? form.action : batchAction.value
+    if (resolved.protected && effectiveAction !== 'direct') {
+      pickerFileError.value = tr('「{0}」属于受保护的 Billow 或内核组件，禁止配置为代理或阻止规则', {
+        0: resolved.display_name,
+      })
+      return
+    }
+    const candidate: PickerCandidate = {
+      key: `file:${resolved.path || path}`,
+      name: resolved.display_name || resolved.process_name || shortPathLabel(resolved.path || path),
+      subtitle: resolved.path || resolved.package_family || resolved.process_name || path,
+      icon: store.resolveDesktopAppIcon({
+        processName: resolved.process_name,
+        processPath: resolved.path,
+        packageFamily: resolved.package_family,
+      }),
+      process_names: resolved.kind !== 'directory' && resolved.process_name ? [resolved.process_name] : [],
+      process_paths: resolved.kind !== 'directory' && resolved.path ? [resolved.path] : [],
+      dir_prefixes: resolved.kind === 'directory' && resolved.path ? [resolved.path] : [],
+      msix_package_families: resolved.package_family ? [resolved.package_family] : [],
+      cmdline_patterns: [],
+      cwd_prefixes: [],
+    }
+    if (pickerMode.value === 'single') {
+      applySingleCandidateToEditor(candidate)
+      return
+    }
+    if (!resolvedFileCandidates.value.some((item) => item.key === candidate.key)) {
+      resolvedFileCandidates.value.push(candidate)
+    }
+    const next = new Map(selectedCandidates.value)
+    next.set(candidate.key, candidate)
+    selectedCandidates.value = next
+    pickerFilePath.value = ''
+  } finally {
+    pickerFileResolving.value = false
+  }
+}
+
+async function commitBatchPicker() {
+  if (!selectedCandidates.value.size || busy.value) return
+  const decoded = batchAction.value === 'proxy' ? decodeTarget(batchTargetEncoded.value) : { target_type: 'default' as AppRuleTargetType, target: null }
+  const next = cloneConfig()
+  next.enabled = true
+  const baseTs = Date.now().toString(36)
+  let seq = 0
+  for (const cand of selectedCandidates.value.values()) {
+    next.rules.push(
+      defaultAppRule({
+        id: `app-rule-${baseTs}-${++seq}`,
+        name: cand.name,
+        action: batchAction.value,
+        target_type: decoded.target_type,
+        target: decoded.target,
+        process_names: [...cand.process_names],
+        process_paths: [...cand.process_paths],
+        dir_prefixes: [...cand.dir_prefixes],
+        msix_package_families: [...cand.msix_package_families],
+        cmdline_patterns: [...cand.cmdline_patterns],
+        cwd_prefixes: [...cand.cwd_prefixes],
+      }),
     )
   }
-  if (instance?.cwd) {
-    form.cwdPrefixesText = appendLine(form.cwdPrefixesText, instance.cwd)
-    editorAdvancedOpen.value = true
+  const ok = await saveConfig(next)
+  if (ok) {
+    pickerOpen.value = false
+    selectedCandidates.value = new Map()
   }
-  if (instance?.cmdline_sanitized) {
-    form.cmdlinePatternsText = appendLine(form.cmdlinePatternsText, instance.cmdline_sanitized)
-    editorAdvancedOpen.value = true
-  }
+}
+
+function openCustomFromPicker() {
   pickerOpen.value = false
+  openCreateRule()
 }
 
 // ── Consume cross-page AppRuleActionRequest (from ConnectionsView / ProcessTree) ──
@@ -1101,36 +1702,35 @@ watch(
 
 <template>
   <div class="app-rules-panel" :class="{ compact: props.compact }" data-testid="app-rules-panel">
-    <!-- Platform / Mode / Engine notices -->
-    <div v-if="isMobile" class="ar-notice info">
-      <Icon name="info" :size="16" />
-      <div class="min0">
-        <span>{{ tr('精细应用规则与副通道仅适用于桌面端。') }}</span>
-        <button
-          v-if="store.isAndroid.value"
-          type="button"
-          class="btn small"
-          @click="store.openPage('apps')"
-        >
-          {{ tr('前往 Android 应用访问控制') }}
-        </button>
-      </div>
+    <!-- Mobile fallback notice -->
+    <div v-if="isMobile" class="ar-strip info">
+      <Icon name="info" :size="15" />
+      <span class="min0 grow">{{ tr('精细应用规则与副通道仅适用于桌面端。') }}</span>
+      <button
+        v-if="store.isAndroid.value"
+        type="button"
+        class="btn ghost sm"
+        @click="store.openPage('apps')"
+      >
+        {{ tr('前往 Android 应用访问控制') }}
+      </button>
     </div>
 
     <template v-else>
-      <div v-if="isSandboxPacketTunnel" class="ar-notice warn">
-        <Icon name="alert" :size="16" />
-        <span>{{ tr('macOS App Sandbox Packet Tunnel 模式不支持按进程识别，应用规则仅在桌面原生 TUN 模式下生效。') }}</span>
+      <!-- Compact single-line notices -->
+      <div v-if="isSandboxPacketTunnel" class="ar-strip warn">
+        <Icon name="alert" :size="15" />
+        <span class="min0">{{ tr('macOS App Sandbox Packet Tunnel 模式不支持按进程识别，应用规则仅在桌面原生 TUN 模式下生效。') }}</span>
       </div>
-      <div v-else-if="!snap.tun && config.enabled" class="ar-notice info" data-testid="app-rules-tun-hint">
-        <Icon name="info" :size="16" />
-        <span class="min0">{{ tr('当前未开启 TUN，按应用分流将在开启桌面 TUN 后生效。') }}</span>
-        <button type="button" class="btn small" @click="store.openSettings('tun')">
+      <div v-else-if="!snap.tun && config.enabled" class="ar-strip info" data-testid="app-rules-tun-hint">
+        <Icon name="info" :size="15" />
+        <span class="min0 grow">{{ tr('当前未开启 TUN，按应用分流将在开启桌面 TUN 后生效。') }}</span>
+        <button type="button" class="btn ghost sm" @click="store.openSettings('tun')">
           {{ tr('前往 TUN 设置') }}
         </button>
       </div>
-      <div v-if="!isRust && degradations.length" class="ar-notice warn" data-testid="app-rules-degradations">
-        <Icon name="alert" :size="16" />
+      <div v-if="!isRust && degradations.length" class="ar-strip warn ar-degrade-strip" data-testid="app-rules-degradations">
+        <Icon name="alert" :size="15" />
         <div class="min0">
           <strong>{{ tr('Mihomo 内核降级提示（仅 Billow Rust 版支持完整特性）') }}</strong>
           <ul class="ar-degrade-list">
@@ -1139,136 +1739,187 @@ watch(
         </div>
       </div>
 
-      <!-- Master Toggle & Compact Policy Card (Collapsed to a single row when OFF) -->
-      <GroupedList>
-        <ListRow
-          :title="tr('启用应用分流')"
-          :subtitle="tr('按应用独立指定代理、直连或阻止')"
-        >
-          <template #actions>
-            <Toggle
-              :model-value="config.enabled"
-              :disabled="busy"
-              :label="tr('启用应用分流')"
-              data-testid="app-rules-master-toggle"
-              @update:model-value="toggleMaster"
-            />
-          </template>
-        </ListRow>
-
-        <template v-if="config.enabled">
-          <ListRow
-            :title="tr('未命中应用')"
-            :subtitle="tr('未配置规则的应用默认走此策略')"
-          >
-            <template #actions>
-              <div class="ar-inline-controls">
-                <select
-                  class="input sm ar-select"
-                  :value="config.default_policy"
-                  :disabled="busy"
-                  data-testid="app-rules-default-policy"
-                  @change="changeDefaultPolicy(($event.target as HTMLSelectElement).value as DefaultAppPolicy)"
-                >
-                  <option value="direct">{{ tr('默认直连') }}</option>
-                  <option value="proxy">{{ tr('默认代理') }}</option>
-                  <option value="block">{{ tr('默认阻止') }}</option>
-                </select>
-                <input
-                  v-if="config.default_policy === 'proxy'"
-                  class="input sm ar-target-input"
-                  type="text"
-                  list="ar-group-options"
-                  :value="config.default_target ?? ''"
-                  :placeholder="tr('默认分流（可选）')"
-                  :disabled="busy"
-                  @change="changeDefaultTarget(($event.target as HTMLInputElement).value)"
-                />
-              </div>
-            </template>
-          </ListRow>
-
-          <button
-            type="button"
-            class="ar-disclosure-row"
-            :aria-expanded="advancedPolicyOpen"
-            data-testid="app-rules-advanced-toggle"
-            @click="advancedPolicyOpen = !advancedPolicyOpen"
-          >
-            <span class="ar-disclosure-title">{{ tr('高级策略') }}</span>
-            <span class="ar-disclosure-meta">
-              <span>{{ advancedPolicySummary }}</span>
-              <Icon name="chevron-right" :size="14" class="ar-chevron" :class="{ open: advancedPolicyOpen }" />
+      <!-- Top single-line compact status bar -->
+      <div class="card ar-bar" :class="{ 'is-off': !config.enabled }" data-testid="app-rules-status-bar">
+        <template v-if="!config.enabled">
+          <div class="ar-bar-off-main min0">
+            <span class="ar-bar-title">{{ tr('启用应用分流') }}</span>
+            <span class="ar-bar-sub">
+              {{ config.rules.length
+                ? tr('已配置 {0} 条规则', { 0: config.rules.length })
+                : tr('按应用独立指定代理、直连或阻止') }}
             </span>
-          </button>
-
-          <template v-if="advancedPolicyOpen">
-            <ListRow
-              :title="tr('代理应用默认阻断 QUIC')"
-              :subtitle="tr('阻断 UDP/443 以稳定回退代理 TCP')"
-            >
-              <template #actions>
-                <Toggle
-                  :model-value="config.drop_quic_by_default"
-                  :disabled="busy"
-                  :label="tr('代理应用默认阻断 QUIC')"
-                  @update:model-value="toggleDropQuic"
-                />
-              </template>
-            </ListRow>
-
-            <ListRow
-              :title="tr('内网 / NAS 直连白名单')"
-              :subtitle="config.lan_bypass_whitelist.length
-                ? tr('已配置 {0} 条私有网段', { 0: config.lan_bypass_whitelist.length })
-                : tr('可选，允许指定局域网段直连')"
-            >
-              <template #actions>
-                <button type="button" class="btn small" data-testid="app-rules-lan-whitelist-btn" @click="openLanWhitelist">
-                  {{ tr('管理') }}
-                </button>
-              </template>
-            </ListRow>
-
-            <ListRow
-              :title="tr('跨订阅静态节点')"
-              :subtitle="(config.static_proxies ?? []).length
-                ? tr('已保存 {0} 个节点快照', { 0: (config.static_proxies ?? []).length })
-                : tr('切换订阅后仍可供应用固定出站')"
-            >
-              <template #actions>
-                <button type="button" class="btn small" data-testid="app-rules-static-proxies-btn" @click="openStaticProxies">
-                  {{ tr('管理') }}
-                </button>
-              </template>
-            </ListRow>
-          </template>
+          </div>
+          <Toggle
+            :model-value="config.enabled"
+            :disabled="busy"
+            :label="tr('启用应用分流')"
+            data-testid="app-rules-master-toggle"
+            @update:model-value="toggleMaster"
+          />
         </template>
-      </GroupedList>
 
-      <!-- Per-App Rules List (Only shown when enabled) -->
-      <GroupedList v-if="config.enabled" :title="config.rules.length ? tr('应用规则 ({0})', { 0: config.rules.length }) : tr('应用规则')">
-        <template #action>
-          <div class="ar-toolbar">
-            <input
-              v-if="config.rules.length"
-              v-model="query"
-              class="input sm ar-search"
-              type="search"
-              data-page-search
-              :placeholder="tr('搜索应用或进程')"
-            />
-            <button type="button" class="btn small primary" data-testid="app-rules-pick-app" @click="openPicker('apps')">
+        <template v-else>
+          <div class="ar-bar-left min0">
+            <div class="ar-bar-switch">
+              <Toggle
+                :model-value="config.enabled"
+                :disabled="busy"
+                :label="tr('启用应用分流')"
+                data-testid="app-rules-master-toggle"
+                @update:model-value="toggleMaster"
+              />
+              <span class="ar-bar-title">{{ tr('应用分流') }}</span>
+              <span v-if="config.rules.length" class="ar-bar-count tabular">{{ config.rules.length }}</span>
+            </div>
+
+            <span class="ar-bar-sep" aria-hidden="true" />
+
+            <div class="ar-bar-policy">
+              <SelectField
+                :model-value="config.default_policy"
+                :options="DEFAULT_POLICY_OPTIONS"
+                :sheet="compact"
+                size="sm"
+                :label="tr('未命中应用')"
+                class="ar-policy-select"
+                data-testid="app-rules-default-policy"
+                @update:model-value="changeDefaultPolicy($event as DefaultAppPolicy)"
+              />
+              <SelectField
+                v-if="config.default_policy === 'proxy'"
+                :model-value="config.default_target ?? ''"
+                :options="defaultTargetOptions"
+                :sheet="compact"
+                size="sm"
+                node-names
+                :label="tr('出站目标')"
+                class="ar-policy-target"
+                data-testid="app-rules-default-target"
+                @update:model-value="changeDefaultTarget(String($event))"
+              />
+            </div>
+          </div>
+
+          <div class="ar-bar-right">
+            <div v-if="config.rules.length" class="search ar-search-box">
+              <Icon name="search" :size="14" />
+              <input
+                v-model="query"
+                type="search"
+                data-page-search
+                :placeholder="tr('搜索应用或进程')"
+                :aria-label="tr('搜索应用或进程')"
+              />
+              <button
+                v-if="query"
+                type="button"
+                class="icon-btn xs"
+                :aria-label="tr('清空')"
+                @click="query = ''"
+              >
+                <Icon name="x" :size="12" />
+              </button>
+            </div>
+
+            <button
+              type="button"
+              class="btn primary sm"
+              :disabled="busy"
+              data-testid="app-rules-pick-app"
+              @click="openPicker('apps', 'batch')"
+            >
               <Icon name="plus" :size="14" />{{ tr('添加应用') }}
             </button>
-            <button type="button" class="btn small" data-testid="app-rules-add" @click="openCreateRule()">
-              {{ tr('手动新建') }}
-            </button>
+
+            <div ref="globalMenuAnchor" class="menu-anchor" @keydown.esc.stop.prevent="globalMenuOpen = false">
+              <button
+                type="button"
+                class="icon-btn sm"
+                aria-haspopup="menu"
+                :aria-expanded="globalMenuOpen"
+                :aria-label="tr('全局选项')"
+                :title="tr('全局选项')"
+                data-testid="app-rules-global-menu-btn"
+                @click="globalMenuOpen = !globalMenuOpen"
+              >
+                <Icon name="more" :size="16" />
+              </button>
+              <Menu
+                :open="globalMenuOpen"
+                :items="globalMenuItems"
+                :label="tr('全局选项')"
+                :anchor="globalMenuAnchor"
+                @select="onGlobalMenuSelect"
+                @close="globalMenuOpen = false"
+              />
+            </div>
           </div>
         </template>
+      </div>
 
+      <!-- Airy onboarding when no rules yet -->
+      <section v-if="!config.rules.length" class="ar-onboard" data-testid="app-rules-onboarding">
+        <p class="ar-onboard-lead">
+          {{ config.enabled
+            ? tr('点击「添加应用」快速选择已安装应用或运行中进程')
+            : tr('尚未添加应用规则，可从已安装应用、运行中进程或本地文件快速创建') }}
+        </p>
+
+        <div v-if="quickStartApps.length" class="ar-quick-grid" data-testid="app-rules-quick-apps">
+          <button
+            v-for="app in quickStartApps"
+            :key="installedAppKey(app)"
+            type="button"
+            class="ar-quick-item"
+            :disabled="busy"
+            :title="app.path || app.process_name"
+            @click="quickAddInstalledApp(app)"
+          >
+            <span class="ar-app-slot sm" aria-hidden="true">
+              <img v-if="app.icon" :src="app.icon" alt="" class="ar-app-icon sm" />
+              <span v-else class="ar-avatar sm">{{ appInitial(app.name) }}</span>
+            </span>
+            <span class="ar-quick-name ellipsis">{{ app.name }}</span>
+            <Icon name="plus" :size="13" class="ar-quick-plus" />
+          </button>
+        </div>
+
+        <div class="ar-onboard-actions">
+          <button
+            v-if="!config.enabled"
+            type="button"
+            class="btn sm"
+            :disabled="busy"
+            @click="openPicker('apps', 'batch')"
+          >
+            <Icon name="apps" :size="14" />{{ tr('选择已安装应用') }}
+          </button>
+          <button
+            type="button"
+            class="btn ghost sm"
+            :disabled="busy"
+            @click="openPicker('processes', 'batch')"
+          >
+            {{ tr('选择运行中进程') }}
+          </button>
+          <button
+            v-if="config.enabled"
+            type="button"
+            class="btn ghost sm"
+            :disabled="busy"
+            @click="openCreateRule()"
+          >
+            {{ tr('自定义新建') }}
+          </button>
+        </div>
+      </section>
+
+      <!-- Per-App Rules List (when enabled & rules exist) -->
+      <div v-else-if="config.enabled" class="card ar-list-card" data-testid="app-rules-list">
         <div v-if="!filteredRules.length" class="ar-empty">
-          <span>{{ config.rules.length ? tr('没有匹配的应用规则') : tr('点击「添加应用」快速选择已安装应用或运行中进程') }}</span>
+          <span>{{ tr('没有匹配的应用规则') }}</span>
+          <button type="button" class="btn ghost sm" @click="query = ''">{{ tr('清空筛选') }}</button>
         </div>
 
         <div
@@ -1278,61 +1929,89 @@ watch(
           :class="{ disabled: !rule.enabled }"
           :data-testid="`app-rule-row-${rule.id}`"
         >
-          <span class="ar-avatar" aria-hidden="true">{{ appInitial(rule.name) }}</span>
-          <div class="ar-rule-info min0">
-            <div class="ar-rule-head">
-              <span class="ar-rule-name">{{ rule.name }}</span>
-              <span class="ar-action-text" :class="rule.action">
-                {{ rule.action === 'proxy' ? `${actionLabel(rule.action)} · ${targetSummary(rule)}` : actionLabel(rule.action) }}
+          <div class="ar-rule-identity min0">
+            <span class="ar-app-slot" aria-hidden="true">
+              <img
+                v-if="ruleIcon(rule)"
+                :src="ruleIcon(rule)!"
+                alt=""
+                class="ar-app-icon"
+                :data-testid="`app-rule-icon-${rule.id}`"
+              />
+              <span v-else class="ar-avatar">{{ appInitial(rule.name) }}</span>
+            </span>
+            <div class="ar-rule-info min0">
+              <span class="ar-rule-name ellipsis">{{ rule.name }}</span>
+              <span class="ar-rule-sub">
+                <span class="mono">{{ matchSummary(rule) }}</span>
+                <span v-if="ruleExtrasSummary(rule)" class="ar-rule-extras"> · {{ ruleExtrasSummary(rule) }}</span>
               </span>
-            </div>
-            <div class="ar-rule-sub">
-              <span class="mono">{{ matchSummary(rule) }}</span>
-              <span v-if="ruleExtrasSummary(rule)" class="ar-rule-extras"> · {{ ruleExtrasSummary(rule) }}</span>
             </div>
           </div>
 
+          <div class="ar-rule-controls">
+            <SelectField
+              :model-value="rule.action"
+              :options="INLINE_ACTION_OPTIONS"
+              :sheet="compact"
+              size="sm"
+              :label="tr('处理方式')"
+              class="ar-inline-action"
+              :class="rule.action"
+              :disabled="busy"
+              :data-testid="`app-rule-inline-action-${rule.id}`"
+              @update:model-value="inlineChangeAction(rule, $event as AppRuleAction)"
+            />
+            <SelectField
+              v-if="rule.action === 'proxy'"
+              :model-value="encodeTarget(rule.target_type, rule.target)"
+              :options="inlineTargetOptionsFor(rule)"
+              :sheet="compact"
+              size="sm"
+              node-names
+              :label="tr('出站目标')"
+              class="ar-inline-target"
+              :disabled="busy"
+              :data-testid="`app-rule-inline-target-${rule.id}`"
+              @update:model-value="inlineChangeTarget(rule, String($event))"
+            />
+          </div>
+
           <div class="ar-rule-actions">
-            <button
-              type="button"
-              class="icon-btn sm"
-              :disabled="busy"
-              :title="tr('编辑')"
-              :aria-label="tr('编辑')"
-              @click="openEditRule(rule)"
-            >
-              <Icon name="edit" :size="14" />
-            </button>
-            <button
-              type="button"
-              class="icon-btn sm danger-text"
-              :disabled="busy"
-              :title="tr('删除')"
-              :aria-label="tr('删除')"
-              @click="removeRule(rule.id)"
-            >
-              <Icon name="trash" :size="14" />
-            </button>
             <Toggle
               :model-value="rule.enabled"
               :disabled="busy"
               :label="rule.name"
+              :data-testid="`app-rule-toggle-${rule.id}`"
               @update:model-value="(v) => toggleRuleEnabled(rule.id, v)"
             />
+            <div class="menu-anchor" @keydown.esc.stop.prevent="closeRowMenu">
+              <button
+                type="button"
+                class="icon-btn sm"
+                :disabled="busy"
+                aria-haspopup="menu"
+                :aria-expanded="openRowMenuId === rule.id"
+                :aria-label="tr('更多操作')"
+                :title="tr('更多操作')"
+                :data-testid="`app-rule-more-${rule.id}`"
+                @click="toggleRowMenu(rule.id, $event)"
+              >
+                <Icon name="more" :size="16" />
+              </button>
+              <Menu
+                :open="openRowMenuId === rule.id"
+                :items="rowMenuItems(rule)"
+                :label="rule.name"
+                :anchor="openRowMenuId === rule.id ? openRowMenuAnchor : null"
+                @select="(item) => onRowMenuSelect(rule, item)"
+                @close="closeRowMenu"
+              />
+            </div>
           </div>
         </div>
-      </GroupedList>
+      </div>
     </template>
-
-    <datalist id="ar-group-options">
-      <option v-for="g in groupNames" :key="g" :value="g" />
-    </datalist>
-    <datalist id="ar-node-options">
-      <option v-for="n in allNodeNames" :key="n" :value="n" />
-    </datalist>
-    <datalist id="ar-custom-node-options">
-      <option v-for="n in customNodeNames" :key="n" :value="n" />
-    </datalist>
 
     <!-- Rule Editor Modal -->
     <Modal
@@ -1341,23 +2020,28 @@ watch(
       :title="editingRuleId ? tr('编辑应用规则') : tr('新建应用规则')"
       detent="tall"
       wide
-      data-testid="app-rule-editor-modal"
       @close="editorOpen = false"
     >
-      <div class="ar-form">
+      <div class="ar-form" data-testid="app-rule-editor-modal">
         <p v-if="editorError" class="ar-error" role="alert">{{ editorError }}</p>
 
-        <!-- Quick app / process picker bar -->
+        <!-- Quick app / process fill buttons -->
         <div class="ar-picker-bar">
-          <button type="button" class="btn small" @click="openPicker('apps')">{{ tr('选择已安装应用') }}</button>
-          <button type="button" class="btn small" @click="openPicker('processes')">{{ tr('选择运行中进程') }}</button>
+          <button type="button" class="btn ghost sm" @click="openPicker('apps', 'single')">
+            <Icon name="apps" :size="14" />{{ tr('选择已安装应用') }}
+          </button>
+          <button type="button" class="btn ghost sm" @click="openPicker('processes', 'single')">
+            {{ tr('选择运行中进程') }}
+          </button>
         </div>
 
+        <!-- Block 1: App identity -->
         <div class="ar-grid">
           <label class="ar-field">
             <span>{{ tr('应用 / 规则名称') }}</span>
             <input v-model="form.name" class="input" type="text" :placeholder="tr('例如：Cursor')" />
           </label>
+          <!-- Block 2: Action -->
           <div class="ar-field">
             <span>{{ tr('处理方式') }}</span>
             <Segmented
@@ -1375,54 +2059,46 @@ watch(
           <textarea v-model="form.processNamesText" class="input ar-textarea mono" rows="2" placeholder="Cursor.exe" />
         </label>
 
+        <!-- Block 3: Outbound target -->
         <div v-if="form.action === 'proxy'" class="ar-grid">
-          <label class="ar-field">
+          <div class="ar-field">
             <span>{{ tr('出站目标') }}</span>
-            <select v-model="form.target_type" class="input">
-              <option value="default">{{ tr('跟随默认分流') }}</option>
-              <option value="group">{{ tr('指定策略组') }}</option>
-              <option value="node">{{ tr('指定具体节点') }}</option>
-              <option value="custom_node">{{ tr('自建节点') }}</option>
-              <option value="static_node">{{ tr('跨订阅静态节点') }}</option>
-            </select>
-          </label>
-          <div v-if="form.target_type === 'static_node'" class="ar-field">
-            <label for="ar-static-target-select">{{ tr('静态节点') }}</label>
-            <div class="ar-inline-select" data-testid="app-rule-static-target-row">
-              <select
-                id="ar-static-target-select"
-                v-model="form.target"
-                class="input"
-                data-testid="app-rule-static-target"
-              >
-                <option value="">{{ staticProxyNames.length ? tr('请选择静态节点') : tr('尚未配置静态节点') }}</option>
-                <option v-for="n in staticProxyNames" :key="n" :value="n">{{ n }}</option>
-                <option
-                  v-if="form.target.trim() && !staticProxyNames.includes(form.target.trim())"
-                  :value="form.target.trim()"
-                >
-                  {{ form.target.trim() }} ({{ tr('未找到') }})
-                </option>
-              </select>
+            <SelectField
+              :model-value="form.target_type"
+              :options="TARGET_TYPE_OPTIONS"
+              :sheet="compact"
+              :label="tr('出站目标')"
+              data-testid="app-rule-target-type"
+              @update:model-value="onFormTargetTypeChange($event as AppRuleTargetType)"
+            />
+          </div>
+          <div v-if="form.target_type !== 'default'" class="ar-field">
+            <span>{{ form.target_type === 'static_node' ? tr('静态节点') : tr('目标名称') }}</span>
+            <div class="ar-inline-select" :data-testid="form.target_type === 'static_node' ? 'app-rule-static-target-row' : undefined">
+              <SelectField
+                :model-value="form.target"
+                :options="editorTargetOptions"
+                :sheet="compact"
+                node-names
+                :label="form.target_type === 'static_node' ? tr('静态节点') : tr('目标名称')"
+                class="ar-flex-select"
+                :data-testid="form.target_type === 'static_node' ? 'app-rule-static-target' : 'app-rule-target-select'"
+                @update:model-value="form.target = String($event)"
+              />
               <button
+                v-if="form.target_type === 'static_node'"
                 type="button"
-                class="btn small"
+                class="btn sm"
                 data-testid="app-rule-manage-static-proxies"
                 @click="openStaticProxies"
               >
                 {{ tr('管理') }}
               </button>
             </div>
+            <p v-if="form.target_type === 'static_node' && !staticProxyNames.length" class="ar-hint">
+              {{ tr('尚未配置静态节点') }}
+            </p>
           </div>
-          <label v-else-if="form.target_type !== 'default'" class="ar-field">
-            <span>{{ tr('目标名称') }}</span>
-            <input
-              v-model="form.target"
-              class="input"
-              :list="form.target_type === 'group' ? 'ar-group-options' : form.target_type === 'custom_node' ? 'ar-custom-node-options' : 'ar-node-options'"
-              :placeholder="tr('输入或选择目标')"
-            />
-          </label>
         </div>
 
         <!-- Collapsible advanced matching, runtime filters, safety flags & split-lanes -->
@@ -1438,24 +2114,22 @@ watch(
         </button>
 
         <template v-if="editorAdvancedOpen">
-          <div class="ar-picker-bar">
-            <div class="ar-resolve-box">
-              <input
-                v-model="resolvePathInput"
-                class="input"
-                type="text"
-                :placeholder="tr('输入本地 .exe / .lnk / .msix / 目录路径并解析')"
-              />
-              <button
-                type="button"
-                class="btn small"
-                :disabled="!resolvePathInput.trim() || resolvingPath"
-                data-testid="app-rule-resolve-btn"
-                @click="resolveLocalAppFile"
-              >
-                {{ tr('解析路径') }}
-              </button>
-            </div>
+          <div class="ar-resolve-box">
+            <input
+              v-model="resolvePathInput"
+              class="input"
+              type="text"
+              :placeholder="tr('输入本地 .exe / .lnk / .msix / 目录路径并解析')"
+            />
+            <button
+              type="button"
+              class="btn sm"
+              :disabled="!resolvePathInput.trim() || resolvingPath"
+              data-testid="app-rule-resolve-btn"
+              @click="resolveLocalAppFile"
+            >
+              {{ tr('解析路径') }}
+            </button>
           </div>
 
           <div class="ar-grid">
@@ -1477,10 +2151,13 @@ watch(
           <!-- Shared runtime filters -->
           <div class="ar-section-head">
             <strong>{{ tr('共享运行时过滤（node / python / pwsh 等）') }}</strong>
-            <select v-model="form.filter_logic" class="input sm ar-mini-select">
-              <option value="and">{{ tr('同时满足 (AND)') }}</option>
-              <option value="or">{{ tr('满足任一 (OR)') }}</option>
-            </select>
+            <Segmented
+              :model-value="form.filter_logic"
+              :options="FILTER_LOGIC_OPTIONS"
+              size="sm"
+              :label="tr('组合逻辑')"
+              @update:model-value="(v) => (form.filter_logic = v)"
+            />
           </div>
           <div class="ar-grid">
             <label class="ar-field">
@@ -1493,45 +2170,78 @@ watch(
             </label>
           </div>
 
-          <!-- Behavior & safety flags -->
+          <!-- QUIC policy & note -->
           <div class="ar-grid">
-            <label class="ar-field">
+            <div class="ar-field">
               <span>{{ tr('QUIC 策略') }}</span>
-              <select v-model="form.allowQuicMode" class="input">
-                <option value="default">{{ tr('跟随全局默认') }}</option>
-                <option value="allow">{{ tr('允许 QUIC 走代理') }}</option>
-                <option value="block">{{ tr('阻断 QUIC 回退 TCP') }}</option>
-              </select>
-            </label>
+              <SelectField
+                :model-value="form.allowQuicMode"
+                :options="QUIC_POLICY_OPTIONS"
+                :sheet="compact"
+                :label="tr('QUIC 策略')"
+                @update:model-value="form.allowQuicMode = $event as 'default' | 'allow' | 'block'"
+              />
+            </div>
             <label class="ar-field">
               <span>{{ tr('备注（可选）') }}</span>
               <input v-model="form.note" class="input" type="text" />
             </label>
           </div>
 
-          <div class="ar-checks">
-            <label class="ar-check"><input v-model="form.inherit_children" type="checkbox" /> {{ tr('继承子进程') }}</label>
-            <label class="ar-check"><input v-model="form.fail_closed" type="checkbox" /> {{ tr('目标失效时阻断') }}</label>
-            <label v-if="form.action === 'proxy'" class="ar-check"><input v-model="form.bypass_tailscale" type="checkbox" /> {{ tr('放行 Tailscale 直连') }}</label>
-            <label v-if="form.action === 'proxy'" class="ar-check"><input v-model="form.bypass_lan_whitelist" type="checkbox" /> {{ tr('放行内网白名单') }}</label>
-            <label v-if="isWindows" class="ar-check" :title="formKillSwitchDisabledReason ?? undefined">
-              <input
-                type="checkbox"
-                :checked="form.kill_switch"
-                :disabled="Boolean(formKillSwitchDisabledReason)"
-                data-testid="app-rule-kill-switch-toggle"
-                @change="onKillSwitchToggle($event)"
+          <!-- Behavior & safety flags using native Toggle -->
+          <div class="ar-toggle-list">
+            <div class="ar-toggle-row">
+              <span>{{ tr('继承子进程') }}</span>
+              <Toggle
+                :model-value="form.inherit_children"
+                :label="tr('继承子进程')"
+                @update:model-value="form.inherit_children = $event"
               />
-              {{ tr('按应用持久化网络锁') }}
-            </label>
+            </div>
+            <div class="ar-toggle-row">
+              <span>{{ tr('目标失效时阻断') }}</span>
+              <Toggle
+                :model-value="form.fail_closed"
+                :label="tr('目标失效时阻断')"
+                @update:model-value="form.fail_closed = $event"
+              />
+            </div>
+            <div v-if="form.action === 'proxy'" class="ar-toggle-row">
+              <span>{{ tr('放行 Tailscale 直连') }}</span>
+              <Toggle
+                :model-value="form.bypass_tailscale"
+                :label="tr('放行 Tailscale 直连')"
+                @update:model-value="form.bypass_tailscale = $event"
+              />
+            </div>
+            <div v-if="form.action === 'proxy'" class="ar-toggle-row">
+              <span>{{ tr('放行内网白名单') }}</span>
+              <Toggle
+                :model-value="form.bypass_lan_whitelist"
+                :label="tr('放行内网白名单')"
+                @update:model-value="form.bypass_lan_whitelist = $event"
+              />
+            </div>
+            <div v-if="isWindows" class="ar-toggle-row" :title="formKillSwitchDisabledReason ?? undefined">
+              <div class="min0">
+                <span>{{ tr('按应用持久化网络锁') }}</span>
+                <p v-if="formKillSwitchDisabledReason" class="ar-hint">{{ formKillSwitchDisabledReason }}</p>
+              </div>
+              <Toggle
+                :model-value="form.kill_switch"
+                :disabled="Boolean(formKillSwitchDisabledReason)"
+                :label="tr('按应用持久化网络锁')"
+                data-testid="app-rule-kill-switch-toggle"
+                @update:model-value="onKillSwitchToggle"
+              />
+            </div>
           </div>
-          <p v-if="isWindows && formKillSwitchDisabledReason" class="ar-hint">{{ formKillSwitchDisabledReason }}</p>
 
           <!-- Split-lanes (up to 16) -->
           <div v-if="form.action === 'proxy'" class="ar-split-section">
             <div class="ar-section-head">
               <strong>{{ tr('大流量副通道 ({0}/16)', { 0: form.split_lanes.length }) }}</strong>
-              <button type="button" class="btn small" data-testid="app-rule-add-split-lane" @click="startAddSplitLane()">
+              <button type="button" class="btn sm" data-testid="app-rule-add-split-lane" @click="startAddSplitLane()">
                 {{ tr('添加副通道') }}
               </button>
             </div>
@@ -1551,10 +2261,10 @@ watch(
                 </div>
               </div>
               <div class="ar-rule-actions">
-                <button type="button" class="btn ghost small" :disabled="idx === 0" @click="moveSplitLane(idx, -1)">↑</button>
-                <button type="button" class="btn ghost small" :disabled="idx === form.split_lanes.length - 1" @click="moveSplitLane(idx, 1)">↓</button>
-                <button type="button" class="icon-btn sm" @click="startEditSplitLane(idx)"><Icon name="edit" :size="14" /></button>
-                <button type="button" class="icon-btn sm danger-text" @click="removeSplitLane(idx)"><Icon name="trash" :size="14" /></button>
+                <button type="button" class="btn ghost sm" :disabled="idx === 0" @click="moveSplitLane(idx, -1)">↑</button>
+                <button type="button" class="btn ghost sm" :disabled="idx === form.split_lanes.length - 1" @click="moveSplitLane(idx, 1)">↓</button>
+                <button type="button" class="icon-btn sm" :aria-label="tr('编辑')" @click="startEditSplitLane(idx)"><Icon name="edit" :size="14" /></button>
+                <button type="button" class="icon-btn sm danger-text" :aria-label="tr('删除')" @click="removeSplitLane(idx)"><Icon name="trash" :size="14" /></button>
               </div>
             </div>
 
@@ -1565,35 +2275,44 @@ watch(
                   <span>{{ tr('副通道名称') }}</span>
                   <input v-model="laneForm.name" class="input" type="text" :placeholder="tr('例如：开发包下载')" />
                 </label>
-                <label class="ar-field">
+                <div class="ar-field">
                   <span>{{ tr('副通道出站') }}</span>
-                  <select v-model="laneForm.action" class="input">
-                    <option value="direct">{{ tr('受控直连') }}</option>
-                    <option value="default_rules">{{ tr('跟随默认分流') }}</option>
-                    <option value="target">{{ tr('指定备用目标') }}</option>
-                    <option value="block">{{ tr('阻止') }}</option>
-                  </select>
-                </label>
+                  <SelectField
+                    :model-value="laneForm.action"
+                    :options="LANE_ACTION_OPTIONS"
+                    :sheet="compact"
+                    :label="tr('副通道出站')"
+                    @update:model-value="laneForm.action = $event as SplitLaneAction"
+                  />
+                </div>
               </div>
-              <label v-if="laneForm.action === 'target'" class="ar-field">
+              <div v-if="laneForm.action === 'target'" class="ar-field">
                 <span>{{ tr('备用目标') }}</span>
-                <input v-model="laneForm.target" class="input" list="ar-group-options" :placeholder="tr('输入或选择策略组/节点')" />
-              </label>
+                <SelectField
+                  :model-value="laneForm.target"
+                  :options="laneTargetOptions"
+                  :sheet="compact"
+                  node-names
+                  :label="tr('备用目标')"
+                  @update:model-value="laneForm.target = String($event)"
+                />
+              </div>
               <div class="ar-field">
                 <span>{{ tr('内置高流量预设') }}</span>
                 <div class="ar-preset-list">
                   <div v-for="preset in presets" :key="preset.id" class="ar-preset-item">
-                    <label class="ar-check">
-                      <input
-                        type="checkbox"
-                        :checked="laneForm.presets.includes(preset.id as SplitLanePreset)"
-                        @change="toggleLanePreset(preset.id as SplitLanePreset)"
+                    <div class="ar-preset-main min0">
+                      <Toggle
+                        :model-value="laneForm.presets.includes(preset.id as SplitLanePreset)"
+                        :label="presetLabel(preset.id)"
+                        :data-testid="`split-lane-preset-${preset.id}`"
+                        @update:model-value="toggleLanePreset(preset.id as SplitLanePreset)"
                       />
-                      <span>{{ presetLabel(preset.id) }}</span>
-                    </label>
+                      <span class="ar-preset-name">{{ presetLabel(preset.id) }}</span>
+                    </div>
                     <button
                       type="button"
-                      class="btn ghost small"
+                      class="btn ghost sm"
                       @click="previewPresetId = previewPresetId === preset.id ? null : preset.id"
                     >
                       {{ previewPresetId === preset.id ? tr('收起') : tr('预览 ({0})', { 0: preset.domains.length }) }}
@@ -1618,8 +2337,8 @@ watch(
                 </label>
               </div>
               <div class="ar-rule-actions">
-                <button type="button" class="btn small" @click="editingLaneIndex = null">{{ tr('取消') }}</button>
-                <button type="button" class="btn small primary" data-testid="split-lane-commit" @click="commitSplitLane">
+                <button type="button" class="btn sm" @click="editingLaneIndex = null">{{ tr('取消') }}</button>
+                <button type="button" class="btn sm primary" data-testid="split-lane-commit" @click="commitSplitLane">
                   {{ tr('确认副通道') }}
                 </button>
               </div>
@@ -1636,17 +2355,16 @@ watch(
       </template>
     </Modal>
 
-    <!-- Installed Apps & Running Processes Picker Modal -->
+    <!-- Installed Apps, Running Processes & Local File Picker Modal -->
     <Modal
       v-if="pickerOpen"
       :open="pickerOpen"
       :title="tr('选择应用')"
       detent="tall"
       wide
-      data-testid="app-rule-picker-modal"
       @close="pickerOpen = false"
     >
-      <div class="ar-picker">
+      <div class="ar-picker" data-testid="app-rule-picker-modal">
         <div class="ar-picker-toolbar">
           <Segmented
             :model-value="pickerTab"
@@ -1655,15 +2373,65 @@ watch(
             :label="tr('应用来源')"
             @update:model-value="(v) => (pickerTab = v)"
           />
-          <input
-            v-model="pickerSearch"
-            class="input sm ar-picker-search"
-            type="search"
-            :placeholder="tr('搜索名称或进程…')"
-          />
+          <div v-if="pickerTab !== 'file'" class="search ar-picker-search">
+            <Icon name="search" :size="14" />
+            <input
+              v-model="pickerSearch"
+              type="search"
+              :placeholder="tr('搜索名称或进程…')"
+              :aria-label="tr('搜索名称或进程…')"
+            />
+          </div>
         </div>
 
-        <p v-if="pickerLoading" class="ar-hint">{{ tr('正在读取列表…') }}</p>
+        <template v-if="pickerTab === 'file'">
+          <p v-if="pickerFileError" class="ar-error" role="alert">{{ pickerFileError }}</p>
+          <div class="ar-resolve-box">
+            <input
+              v-model="pickerFilePath"
+              class="input"
+              type="text"
+              :placeholder="tr('输入本地 .exe / .lnk / .msix / 目录路径并解析')"
+              data-testid="picker-file-input"
+              @keydown.enter.prevent="resolvePickerFile"
+            />
+            <button
+              type="button"
+              class="btn sm primary"
+              :disabled="!pickerFilePath.trim() || pickerFileResolving"
+              data-testid="picker-resolve-btn"
+              @click="resolvePickerFile"
+            >
+              {{ tr('解析路径') }}
+            </button>
+          </div>
+          <div v-if="resolvedFileCandidates.length" class="ar-picker-list">
+            <button
+              v-for="cand in resolvedFileCandidates"
+              :key="cand.key"
+              type="button"
+              role="checkbox"
+              :aria-checked="selectedCandidates.has(cand.key)"
+              class="ar-picker-item"
+              :class="{ selected: selectedCandidates.has(cand.key) }"
+              @click="toggleCandidate(cand)"
+            >
+              <span class="ar-check-box" :class="{ checked: selectedCandidates.has(cand.key) }" aria-hidden="true">
+                <Icon v-if="selectedCandidates.has(cand.key)" name="check" :size="12" :stroke="2.6" />
+              </span>
+              <span class="ar-app-slot sm" aria-hidden="true">
+                <img v-if="cand.icon" :src="cand.icon" alt="" class="ar-app-icon sm" />
+                <span v-else class="ar-avatar sm">{{ appInitial(cand.name) }}</span>
+              </span>
+              <span class="ar-picker-meta min0">
+                <span class="ar-rule-name ellipsis">{{ cand.name }}</span>
+                <span class="ar-rule-sub mono">{{ cand.subtitle }}</span>
+              </span>
+            </button>
+          </div>
+        </template>
+
+        <p v-else-if="pickerLoading" class="ar-hint">{{ tr('正在读取列表…') }}</p>
         <p v-else-if="pickerReason" class="ar-hint">
           {{ pickerReason === 'sandbox' ? tr('当前沙盒模式不支持枚举系统进程') : tr('当前平台不支持枚举应用进程') }}
         </p>
@@ -1674,23 +2442,35 @@ watch(
           </div>
           <button
             v-for="app in filteredInstalledApps"
-            :key="`${app.name}-${app.process_name}-${app.package_family ?? ''}`"
+            :key="installedAppKey(app)"
             type="button"
+            :role="pickerMode === 'batch' ? 'checkbox' : undefined"
+            :aria-checked="pickerMode === 'batch' ? selectedCandidates.has(installedAppKey(app)) : undefined"
             class="ar-picker-item"
+            :class="{ selected: pickerMode === 'batch' && selectedCandidates.has(installedAppKey(app)) }"
             :disabled="app.protected"
             :title="app.path || app.package_family || app.process_name"
-            @click="pickInstalledApp(app)"
+            :data-testid="`picker-app-${app.process_name || app.name}`"
+            @click="onPickInstalledApp(app)"
           >
-            <span class="ar-app-slot" aria-hidden="true">
-              <img v-if="app.icon" :src="app.icon" alt="" class="ar-app-icon" />
+            <span
+              v-if="pickerMode === 'batch'"
+              class="ar-check-box"
+              :class="{ checked: selectedCandidates.has(installedAppKey(app)) }"
+              aria-hidden="true"
+            >
+              <Icon v-if="selectedCandidates.has(installedAppKey(app))" name="check" :size="12" :stroke="2.6" />
+            </span>
+            <span class="ar-app-slot sm" aria-hidden="true">
+              <img v-if="app.icon" :src="app.icon" alt="" class="ar-app-icon sm" />
               <span v-else class="ar-avatar sm">{{ appInitial(app.name) }}</span>
             </span>
             <span class="ar-picker-meta min0">
-              <span class="ar-rule-name">{{ app.name }}</span>
+              <span class="ar-rule-name ellipsis">{{ app.name }}</span>
               <span class="ar-rule-sub mono">{{ app.process_name || shortPathLabel(app.path) }}</span>
             </span>
             <span v-if="app.protected" class="ar-picker-tag warn">{{ tr('受保护') }}</span>
-            <Icon v-else name="chevron-right" :size="14" class="ar-picker-arrow" />
+            <Icon v-else-if="pickerMode === 'single'" name="chevron-right" :size="14" class="ar-picker-arrow" />
           </button>
         </div>
 
@@ -1699,41 +2479,133 @@ watch(
             <span>{{ tr('未找到匹配的进程') }}</span>
           </div>
           <div v-for="proc in filteredRunningProcesses" :key="proc.name" class="ar-proc-group">
-            <button
-              type="button"
-              class="ar-picker-item"
-              :disabled="proc.protected"
-              :title="proc.path || proc.msix_package_family || proc.name"
-              @click="pickRunningProcess(proc)"
-            >
-              <span class="ar-app-slot" aria-hidden="true">
-                <span class="ar-avatar sm">{{ appInitial(proc.name) }}</span>
-              </span>
-              <span class="ar-picker-meta min0">
-                <span class="ar-rule-name">{{ proc.name }}</span>
-                <span class="ar-rule-sub mono">{{ shortPathLabel(proc.path) || proc.name }}</span>
-              </span>
-              <span v-if="proc.protected" class="ar-picker-tag warn">{{ tr('受保护') }}</span>
-              <span v-else-if="proc.is_shared_runtime" class="ar-picker-tag">{{ tr('共享运行时') }}</span>
-              <Icon v-else name="chevron-right" :size="14" class="ar-picker-arrow" />
-            </button>
-            <button
-              v-for="inst in proc.active_instances ?? []"
-              :key="inst.pid"
-              type="button"
-              class="ar-instance-item"
-              :disabled="inst.protected"
-              @click="pickRunningProcess(proc, inst)"
-            >
-              <span class="ar-picker-meta min0">
-                <span class="ar-rule-sub mono">PID {{ inst.pid }} · {{ inst.cmdline_sanitized || inst.name }}</span>
-                <span v-if="inst.cwd" class="ar-rule-sub mono">{{ inst.cwd }}</span>
-              </span>
-              <span class="ar-picker-tag">{{ tr('按此实例') }}</span>
-            </button>
+            <div class="ar-proc-row">
+              <button
+                type="button"
+                :role="pickerMode === 'batch' ? 'checkbox' : undefined"
+                :aria-checked="pickerMode === 'batch' ? selectedCandidates.has(runningProcKey(proc)) : undefined"
+                class="ar-picker-item"
+                :class="{ selected: pickerMode === 'batch' && selectedCandidates.has(runningProcKey(proc)) }"
+                :disabled="proc.protected"
+                :title="proc.path || proc.msix_package_family || proc.name"
+                @click="onPickRunningProcess(proc)"
+              >
+                <span
+                  v-if="pickerMode === 'batch'"
+                  class="ar-check-box"
+                  :class="{ checked: selectedCandidates.has(runningProcKey(proc)) }"
+                  aria-hidden="true"
+                >
+                  <Icon v-if="selectedCandidates.has(runningProcKey(proc))" name="check" :size="12" :stroke="2.6" />
+                </span>
+                <span class="ar-app-slot sm" aria-hidden="true">
+                  <img v-if="processIcon(proc)" :src="processIcon(proc)!" alt="" class="ar-app-icon sm" />
+                  <span v-else class="ar-avatar sm">{{ appInitial(proc.name) }}</span>
+                </span>
+                <span class="ar-picker-meta min0">
+                  <span class="ar-rule-name ellipsis">{{ proc.name }}</span>
+                  <span class="ar-rule-sub mono">{{ shortPathLabel(proc.path) || proc.name }}</span>
+                </span>
+                <span v-if="proc.protected" class="ar-picker-tag warn">{{ tr('受保护') }}</span>
+                <span v-else-if="proc.is_shared_runtime" class="ar-picker-tag">{{ tr('共享运行时') }}</span>
+                <Icon v-else-if="pickerMode === 'single'" name="chevron-right" :size="14" class="ar-picker-arrow" />
+              </button>
+              <button
+                v-if="(proc.active_instances?.length ?? 0) > 0"
+                type="button"
+                class="btn ghost sm ar-expand-btn"
+                :aria-expanded="isProcExpanded(proc)"
+                :data-testid="`picker-expand-proc-${proc.name}`"
+                @click="toggleProcExpand(proc.name)"
+              >
+                <Icon name="chevron-right" :size="13" class="ar-chevron" :class="{ open: isProcExpanded(proc) }" />
+                {{ isProcExpanded(proc) ? tr('收起') : tr('展开') }} ({{ proc.active_instances!.length }})
+              </button>
+            </div>
+            <template v-if="(proc.active_instances?.length ?? 0) > 0 && isProcExpanded(proc)">
+              <button
+                v-for="inst in proc.active_instances"
+                :key="inst.pid"
+                type="button"
+                :role="pickerMode === 'batch' ? 'checkbox' : undefined"
+                :aria-checked="pickerMode === 'batch' ? selectedCandidates.has(runningProcKey(proc, inst)) : undefined"
+                class="ar-instance-item"
+                :class="{ selected: pickerMode === 'batch' && selectedCandidates.has(runningProcKey(proc, inst)) }"
+                :disabled="inst.protected"
+                @click="onPickRunningProcess(proc, inst)"
+              >
+                <span
+                  v-if="pickerMode === 'batch'"
+                  class="ar-check-box"
+                  :class="{ checked: selectedCandidates.has(runningProcKey(proc, inst)) }"
+                  aria-hidden="true"
+                >
+                  <Icon v-if="selectedCandidates.has(runningProcKey(proc, inst))" name="check" :size="12" :stroke="2.6" />
+                </span>
+                <span class="ar-picker-meta min0">
+                  <span class="ar-rule-sub mono">PID {{ inst.pid }} · {{ inst.cmdline_sanitized || inst.name }}</span>
+                  <span v-if="inst.cwd" class="ar-rule-sub mono">{{ inst.cwd }}</span>
+                </span>
+                <span class="ar-picker-tag">{{ tr('按此实例') }}</span>
+              </button>
+            </template>
+          </div>
+        </div>
+
+        <!-- Batch action & target bar -->
+        <div v-if="pickerMode === 'batch'" class="ar-batch-bar" data-testid="picker-batch-bar">
+          <span class="ar-batch-label">
+            {{ selectedCandidates.size
+              ? tr('已选 {0} 个应用', { 0: selectedCandidates.size })
+              : tr('统一动作与出站目标') }}
+          </span>
+          <div class="ar-batch-controls">
+            <Segmented
+              :model-value="batchAction"
+              :options="ACTION_OPTIONS"
+              size="sm"
+              :label="tr('处理方式')"
+              data-testid="picker-batch-action"
+              @update:model-value="(v) => (batchAction = v)"
+            />
+            <SelectField
+              v-if="batchAction === 'proxy'"
+              :model-value="batchTargetEncoded"
+              :options="sharedTargetOptions"
+              :sheet="compact"
+              size="sm"
+              node-names
+              :label="tr('出站目标')"
+              class="ar-batch-target"
+              data-testid="picker-batch-target"
+              @update:model-value="batchTargetEncoded = String($event)"
+            />
           </div>
         </div>
       </div>
+
+      <template #footer>
+        <button
+          v-if="pickerMode === 'batch'"
+          type="button"
+          class="btn ghost sm ar-footer-lead"
+          data-testid="picker-custom-new"
+          @click="openCustomFromPicker"
+        >
+          {{ tr('自定义新建') }}
+        </button>
+        <button type="button" class="btn" @click="pickerOpen = false">{{ tr('取消') }}</button>
+        <button
+          v-if="pickerMode === 'batch'"
+          type="button"
+          class="btn primary"
+          :disabled="!selectedCandidates.size || busy"
+          data-testid="picker-batch-commit"
+          @click="commitBatchPicker"
+        >
+          {{ tr('批量添加（{0}）', { 0: selectedCandidates.size }) }}
+        </button>
+      </template>
     </Modal>
 
     <!-- Global LAN / NAS Whitelist Modal -->
@@ -1744,16 +2616,15 @@ watch(
       :subtitle="tr('最多 32 条私有网段；自动排除默认网关，严禁放行 53 / 853 端口')"
       detent="medium"
       wide
-      data-testid="lan-whitelist-modal"
       @close="lanModalOpen = false"
     >
-      <div class="ar-form">
+      <div class="ar-form" data-testid="lan-whitelist-modal">
         <p v-if="lanError" class="ar-error" role="alert">{{ lanError }}</p>
         <div class="ar-grid">
           <input v-model="newLanCidr" class="input mono" :placeholder="tr('私有 IP / CIDR，如 192.168.1.0/24')" />
           <input v-model="newLanPorts" class="input mono" :placeholder="tr('可选端口（逗号分隔，禁 53/853）')" />
           <input v-model="newLanNote" class="input" :placeholder="tr('备注（如 NAS）')" />
-          <button type="button" class="btn small primary" @click="addLanEntry">{{ tr('添加条目') }}</button>
+          <button type="button" class="btn sm primary" @click="addLanEntry">{{ tr('添加条目') }}</button>
         </div>
 
         <div v-for="(entry, idx) in lanDraft" :key="`${entry.cidr}-${idx}`" class="ar-picker-row">
@@ -1762,7 +2633,7 @@ watch(
             <span v-if="entry.ports?.length"> : {{ entry.ports.join(',') }}</span>
             <span v-if="entry.note" class="ar-hint"> ({{ entry.note }})</span>
           </div>
-          <button type="button" class="btn small" @click="removeLanEntry(idx)">{{ tr('移除') }}</button>
+          <button type="button" class="btn ghost sm" @click="removeLanEntry(idx)">{{ tr('移除') }}</button>
         </div>
       </div>
 
@@ -1780,60 +2651,46 @@ watch(
       :subtitle="tr('最多 64 个单节点快照；切换订阅后仍可供应用规则固定出站')"
       detent="tall"
       wide
-      data-testid="static-proxies-modal"
       @close="staticModalOpen = false"
     >
-      <div class="ar-form">
+      <div class="ar-form" data-testid="static-proxies-modal">
         <p v-if="staticError" class="ar-error" role="alert">{{ staticError }}</p>
-        <div class="ar-grid">
-          <label class="ar-field">
-            <span>{{ tr('静态节点名称') }}</span>
-            <input
-              v-model="staticForm.name"
-              class="input"
-              data-testid="static-proxy-name-input"
-              :placeholder="tr('例如：JP-Static-01')"
+
+        <!-- Primary one-click pin from active subscription -->
+        <div v-if="pinNodeOptions.length" class="ar-pin-section" data-testid="static-proxy-pin-section">
+          <div class="ar-pin-title">{{ tr('从当前订阅节点一键固定') }}</div>
+          <div class="ar-pin-row">
+            <SelectField
+              v-model="pinNodeName"
+              :options="pinNodeOptions"
+              :sheet="compact"
+              size="sm"
+              node-names
+              :label="tr('选择节点')"
+              class="ar-pin-select"
+              data-testid="static-proxy-pin-select"
             />
-          </label>
-          <label class="ar-field">
-            <span>{{ tr('来源说明（可选）') }}</span>
             <input
-              v-model="staticForm.source_profile"
-              class="input"
-              data-testid="static-proxy-source-input"
-              :placeholder="tr('例如：主订阅快照')"
+              v-model="pinAlias"
+              class="input sm ar-pin-alias"
+              type="text"
+              :placeholder="tr('留空则沿用原节点名')"
+              :aria-label="tr('静态节点别名（可选）')"
+              data-testid="static-proxy-pin-alias"
             />
-          </label>
-        </div>
-        <label class="ar-field">
-          <span>{{ tr('单节点 YAML（Clash proxies 条目对象）') }}</span>
-          <textarea
-            v-model="staticForm.raw_yaml"
-            class="input ar-textarea mono"
-            rows="4"
-            data-testid="static-proxy-yaml-input"
-            placeholder="name: JP-Static-01&#10;type: vless&#10;server: example.com&#10;port: 443"
-          />
-        </label>
-        <div class="ar-rule-actions">
-          <button
-            v-if="editingStaticIndex !== null"
-            type="button"
-            class="btn small"
-            @click="resetStaticForm"
-          >
-            {{ tr('取消编辑') }}
-          </button>
-          <button
-            type="button"
-            class="btn small primary"
-            data-testid="static-proxy-commit-btn"
-            @click="commitStaticProxy"
-          >
-            {{ editingStaticIndex !== null ? tr('更新静态节点') : tr('添加到列表') }}
-          </button>
+            <button
+              type="button"
+              class="btn sm primary"
+              :disabled="!pinNodeName || busy"
+              data-testid="static-proxy-pin-btn"
+              @click="pinSelectedNode"
+            >
+              <Icon name="pin" :size="13" />{{ tr('固定为静态节点') }}
+            </button>
+          </div>
         </div>
 
+        <!-- Saved static proxies list (always redacted summary) -->
         <div v-if="!staticDraft.length" class="ar-empty">
           <span>{{ tr('尚未添加跨订阅静态节点') }}</span>
         </div>
@@ -1841,17 +2698,96 @@ watch(
           <div class="min0">
             <div class="ar-rule-head">
               <span class="ar-rule-name">{{ sp.name }}</span>
-              <span v-if="sp.source_profile" class="ar-chip">{{ sp.source_profile }}</span>
+              <span v-if="sp.source_profile" class="ar-rule-extras">· {{ sp.source_profile }}</span>
             </div>
             <div class="ar-rule-sub mono" :data-testid="`static-proxy-summary-${idx}`">
               {{ summarizeStaticProxyYaml(sp.raw_yaml) }}
             </div>
           </div>
           <div class="ar-rule-actions">
-            <button type="button" class="btn small" @click="startEditStaticProxy(idx)">{{ tr('编辑') }}</button>
-            <button type="button" class="btn small" @click="removeStaticProxy(idx)">{{ tr('移除') }}</button>
+            <button
+              type="button"
+              class="icon-btn sm"
+              :title="tr('编辑')"
+              :aria-label="tr('编辑')"
+              @click="startEditStaticProxy(idx)"
+            >
+              <Icon name="edit" :size="14" />
+            </button>
+            <button
+              type="button"
+              class="icon-btn sm danger-text"
+              :title="tr('移除')"
+              :aria-label="tr('移除')"
+              @click="removeStaticProxy(idx)"
+            >
+              <Icon name="trash" :size="14" />
+            </button>
           </div>
         </div>
+
+        <!-- Collapsible advanced manual YAML editor -->
+        <button
+          type="button"
+          class="ar-editor-disclosure"
+          :aria-expanded="staticYamlOpen"
+          data-testid="static-proxy-yaml-toggle"
+          @click="staticYamlOpen = !staticYamlOpen"
+        >
+          <span>{{ tr('手动导入 YAML（高级）') }}</span>
+          <Icon name="chevron-right" :size="14" class="ar-chevron" :class="{ open: staticYamlOpen }" />
+        </button>
+
+        <template v-if="staticYamlOpen">
+          <div class="ar-grid">
+            <label class="ar-field">
+              <span>{{ tr('静态节点名称') }}</span>
+              <input
+                v-model="staticForm.name"
+                class="input"
+                data-testid="static-proxy-name-input"
+                :placeholder="tr('例如：JP-Static-01')"
+              />
+            </label>
+            <label class="ar-field">
+              <span>{{ tr('来源说明（可选）') }}</span>
+              <input
+                v-model="staticForm.source_profile"
+                class="input"
+                data-testid="static-proxy-source-input"
+                :placeholder="tr('例如：主订阅快照')"
+              />
+            </label>
+          </div>
+          <label class="ar-field">
+            <span>{{ tr('单节点 YAML（Clash proxies 条目对象）') }}</span>
+            <textarea
+              v-model="staticForm.raw_yaml"
+              class="input ar-textarea mono"
+              rows="4"
+              data-testid="static-proxy-yaml-input"
+              placeholder="name: JP-Static-01&#10;type: vless&#10;server: example.com&#10;port: 443"
+            />
+          </label>
+          <div class="ar-rule-actions">
+            <button
+              v-if="editingStaticIndex !== null"
+              type="button"
+              class="btn sm"
+              @click="resetStaticForm"
+            >
+              {{ tr('取消编辑') }}
+            </button>
+            <button
+              type="button"
+              class="btn sm"
+              data-testid="static-proxy-commit-btn"
+              @click="commitStaticProxy"
+            >
+              {{ editingStaticIndex !== null ? tr('更新静态节点') : tr('添加到列表') }}
+            </button>
+          </div>
+        </template>
       </div>
 
       <template #footer>
@@ -1897,26 +2833,32 @@ watch(
 .app-rules-panel {
   display: flex;
   flex-direction: column;
-  gap: var(--group-gap, 16px);
+  gap: 14px;
   width: 100%;
-  max-width: 1020px;
+  max-width: 1040px;
   min-width: 0;
 }
 
-.ar-notice {
+/* Compact single-line notices */
+.ar-strip {
   display: flex;
-  align-items: flex-start;
+  align-items: center;
   gap: 10px;
-  padding: 12px 14px;
-  border-radius: 10px;
+  padding: 9px 14px;
+  border-radius: var(--radius-sm);
   font-size: 13px;
-  line-height: 1.45;
+  line-height: 1.4;
   color: var(--text);
   background: var(--surface-2);
+  min-width: 0;
 }
 
-.ar-notice.warn {
+.ar-strip.warn {
   background: var(--fair-soft);
+}
+
+.ar-degrade-strip {
+  align-items: flex-start;
 }
 
 .ar-degrade-list {
@@ -1926,102 +2868,169 @@ watch(
   color: var(--text-2);
 }
 
-.ar-inline-controls {
+/* Top single-line compact status bar */
+.ar-bar {
   display: flex;
   align-items: center;
-  flex-wrap: nowrap;
-  gap: 8px;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px 14px;
+  padding: 12px 16px;
+  min-width: 0;
 }
 
-.ar-toolbar {
+.ar-bar.is-off {
+  flex-wrap: nowrap;
+  padding: 14px 16px;
+}
+
+.ar-bar-off-main {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.ar-bar-title {
+  font-size: 14px;
+  font-weight: 600;
+  color: var(--text);
+  white-space: nowrap;
+}
+
+.ar-bar-sub {
+  font-size: 12.5px;
+  color: var(--text-2);
+}
+
+.ar-bar-count {
+  font-size: 12px;
+  color: var(--text-3);
+}
+
+.ar-bar-left {
   display: flex;
   align-items: center;
-  flex-wrap: nowrap;
+  flex-wrap: wrap;
+  gap: 10px;
+  flex: 1 1 auto;
+}
+
+.ar-bar-switch {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+  flex: none;
+}
+
+.ar-bar-sep {
+  width: 1px;
+  height: 18px;
+  background: var(--separator);
+  flex: none;
+}
+
+.ar-bar-policy {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
   gap: 8px;
   min-width: 0;
 }
 
-.app-rules-panel.compact .ar-toolbar {
-  flex-wrap: wrap;
-}
-
-.ar-select {
+.ar-policy-select {
   min-width: 112px;
 }
 
-.ar-target-input {
-  min-width: 140px;
-  max-width: 180px;
+.ar-policy-target {
+  min-width: 132px;
+  max-width: 210px;
 }
 
-.ar-search {
-  width: 180px;
-  min-width: 130px;
+.ar-bar-right {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.ar-search-box {
+  width: 184px;
+  min-width: 136px;
   flex: 0 1 200px;
 }
 
-.ar-disclosure-row {
+/* Airy onboarding section */
+.ar-onboard {
   display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 12px;
-  width: 100%;
-  padding: 11px 16px;
-  border: 0;
-  border-top: 1px solid var(--separator);
-  background: transparent;
-  color: var(--text-2);
+  flex-direction: column;
+  gap: 14px;
+  padding: 16px 4px 8px;
+  min-width: 0;
+}
+
+.ar-onboard-lead {
+  margin: 0;
   font-size: 13px;
-  text-align: left;
-  cursor: pointer;
-  transition: background 0.14s ease, color 0.14s ease;
+  color: var(--text-2);
 }
 
-.ar-disclosure-row:hover {
-  background: var(--surface-2);
-  color: var(--text);
+.ar-quick-grid {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
-.ar-disclosure-title {
-  font-weight: 500;
-}
-
-.ar-disclosure-meta {
+.ar-quick-item {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
-  font-size: 12px;
-  color: var(--text-3, var(--text-2));
+  gap: 8px;
+  max-width: 220px;
+  min-height: 36px;
+  padding: 6px 10px 6px 8px;
+  border: 1px solid var(--card-border-subtle);
+  border-radius: var(--radius-sm);
+  background: var(--card-bg);
+  color: var(--text);
+  font-size: 13px;
+  cursor: pointer;
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
 }
 
-.ar-editor-disclosure {
+.ar-quick-item:hover:not(:disabled) {
+  background: var(--hover);
+  border-color: var(--accent-ring);
+}
+
+.ar-quick-name {
+  min-width: 0;
+  font-weight: 500;
+}
+
+.ar-quick-plus {
+  color: var(--text-3);
+  flex: none;
+}
+
+.ar-onboard-actions {
   display: flex;
   align-items: center;
-  justify-content: space-between;
-  width: 100%;
-  padding: 10px 0 4px;
-  border: 0;
-  border-top: 1px solid var(--separator);
-  background: transparent;
-  color: var(--text-2);
-  font-size: 12.5px;
-  font-weight: 500;
-  cursor: pointer;
+  flex-wrap: wrap;
+  gap: 8px;
 }
 
-.ar-editor-disclosure:hover {
-  color: var(--text);
-}
-
-.ar-chevron {
-  transition: transform 0.15s ease;
-}
-
-.ar-chevron.open {
-  transform: rotate(90deg);
+/* Rules list card */
+.ar-list-card {
+  padding: 0;
 }
 
 .ar-empty {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-wrap: wrap;
+  gap: 10px;
   padding: 24px 16px;
   font-size: 13px;
   color: var(--text-2);
@@ -2032,80 +3041,108 @@ watch(
   display: flex;
   align-items: center;
   gap: 12px;
-  padding: 12px 16px;
+  padding: 11px 16px;
+  min-width: 0;
+  transition: background var(--dur-fast) var(--ease);
+}
+
+.ar-rule-row + .ar-rule-row {
   border-top: 1px solid var(--separator);
+}
+
+.ar-rule-row:hover {
+  background: var(--hover);
+}
+
+.ar-rule-row:first-child {
+  border-top-left-radius: var(--radius-card);
+  border-top-right-radius: var(--radius-card);
+}
+
+.ar-rule-row:last-child {
+  border-bottom-left-radius: var(--radius-card);
+  border-bottom-right-radius: var(--radius-card);
+}
+
+.ar-rule-row.disabled .ar-rule-identity,
+.ar-rule-row.disabled .ar-rule-controls {
+  opacity: 0.52;
+}
+
+.ar-rule-identity {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  flex: 1 1 200px;
   min-width: 0;
 }
 
-.ar-rule-row.disabled {
-  opacity: 0.56;
+.ar-app-slot {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  flex: none;
 }
 
-.app-rules-panel.compact .ar-rule-row {
-  flex-wrap: wrap;
+.ar-app-slot.sm {
+  width: 24px;
+  height: 24px;
+}
+
+.ar-app-icon {
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
+  object-fit: contain;
+}
+
+.ar-app-icon.sm {
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
 }
 
 .ar-avatar {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 30px;
-  height: 30px;
-  border-radius: 8px;
+  width: 28px;
+  height: 28px;
+  border-radius: 7px;
   background: var(--surface-2);
   color: var(--text-2);
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 600;
   flex: none;
 }
 
 .ar-avatar.sm {
-  width: 28px;
-  height: 28px;
-  border-radius: 7px;
-  font-size: 12px;
+  width: 22px;
+  height: 22px;
+  border-radius: 5px;
+  font-size: 11px;
 }
 
 .ar-rule-info {
-  flex: 1 1 auto;
   display: flex;
   flex-direction: column;
   gap: 2px;
+  flex: 1 1 auto;
 }
 
 .ar-rule-head {
   display: flex;
   align-items: baseline;
   flex-wrap: wrap;
-  gap: 8px;
+  gap: 6px;
 }
 
 .ar-rule-name {
   font-weight: 600;
   font-size: 13.5px;
   color: var(--text);
-}
-
-.ar-action-text {
-  font-size: 12px;
-  font-weight: 500;
-}
-
-.ar-action-text.proxy {
-  color: var(--accent-ink);
-}
-
-.ar-action-text.direct {
-  color: var(--good-ink);
-}
-
-.ar-action-text.block {
-  color: var(--fair-ink);
-}
-
-.ar-action-text.muted,
-.ar-rule-extras {
-  color: var(--text-2);
 }
 
 .ar-rule-sub {
@@ -2116,13 +3153,40 @@ watch(
   white-space: nowrap;
 }
 
-.ar-chip {
-  font-size: 11px;
-  line-height: 1.4;
-  padding: 1px 7px;
-  border-radius: 999px;
-  background: var(--surface-2);
+.ar-rule-extras {
   color: var(--text-2);
+  font-size: 12px;
+}
+
+.ar-rule-controls {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  flex: 0 1 auto;
+  min-width: 0;
+}
+
+.ar-inline-action {
+  min-width: 92px;
+  width: auto;
+  flex: none;
+}
+
+.ar-inline-action.proxy {
+  color: var(--accent-ink);
+}
+
+.ar-inline-action.direct {
+  color: var(--good-ink);
+}
+
+.ar-inline-action.block {
+  color: var(--fair-ink);
+}
+
+.ar-inline-target {
+  min-width: 140px;
+  max-width: 210px;
 }
 
 .ar-rule-actions {
@@ -2132,6 +3196,16 @@ watch(
   flex: none;
 }
 
+.ar-action-text {
+  font-size: 12px;
+  font-weight: 500;
+}
+
+.ar-action-text.muted {
+  color: var(--text-2);
+}
+
+/* Modal forms & controls */
 .ar-form {
   display: flex;
   flex-direction: column;
@@ -2160,14 +3234,9 @@ watch(
   min-width: 0;
 }
 
-.ar-inline-select > .input {
+.ar-flex-select {
   flex: 1 1 auto;
   min-width: 0;
-}
-
-.ar-inline-select > .btn {
-  flex: none;
-  white-space: nowrap;
 }
 
 .ar-textarea {
@@ -2182,22 +3251,48 @@ watch(
   gap: 8px;
 }
 
-.ar-picker-bar .ar-resolve-box {
+.ar-resolve-box {
   display: flex;
   align-items: center;
-  flex: 1 1 260px;
-  gap: 6px;
+  gap: 8px;
   min-width: 0;
 }
 
-.ar-picker-bar .ar-resolve-box > .input {
+.ar-resolve-box > .input {
   flex: 1 1 auto;
   min-width: 0;
 }
 
-.ar-picker-bar .ar-resolve-box > .btn {
+.ar-resolve-box > .btn {
   flex: none;
   white-space: nowrap;
+}
+
+.ar-editor-disclosure {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  width: 100%;
+  padding: 10px 0 4px;
+  border: 0;
+  border-top: 1px solid var(--separator);
+  background: transparent;
+  color: var(--text-2);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+}
+
+.ar-editor-disclosure:hover {
+  color: var(--text);
+}
+
+.ar-chevron {
+  transition: transform var(--dur-fast) var(--ease);
+}
+
+.ar-chevron.open {
+  transform: rotate(90deg);
 }
 
 .ar-section-head {
@@ -2206,33 +3301,30 @@ watch(
   justify-content: space-between;
   flex-wrap: wrap;
   gap: 8px;
-  padding-top: 6px;
+  padding-top: 8px;
   border-top: 1px solid var(--separator);
   font-size: 13px;
 }
 
-.ar-mini-select {
-  width: auto;
-  min-width: 140px;
-}
-
-.ar-checks {
+.ar-toggle-list {
   display: flex;
-  flex-wrap: wrap;
-  gap: 10px 18px;
+  flex-direction: column;
+  border-top: 1px solid var(--separator);
 }
 
-.ar-check {
-  display: inline-flex;
+.ar-toggle-row {
+  display: flex;
   align-items: center;
-  gap: 6px;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 9px 2px;
+  border-bottom: 1px solid var(--separator);
   font-size: 13px;
   color: var(--text);
-  cursor: pointer;
 }
 
 .ar-hint {
-  margin: 0;
+  margin: 2px 0 0;
   font-size: 12px;
   color: var(--text-2);
 }
@@ -2240,7 +3332,7 @@ watch(
 .ar-error {
   margin: 0;
   padding: 8px 10px;
-  border-radius: 8px;
+  border-radius: var(--radius-xs);
   background: var(--poor-soft);
   color: var(--poor-ink);
   font-size: 12.5px;
@@ -2280,12 +3372,24 @@ watch(
   align-items: center;
   justify-content: space-between;
   gap: 8px;
+  padding: 4px 0;
+}
+
+.ar-preset-main {
+  display: inline-flex;
+  align-items: center;
+  gap: 10px;
+}
+
+.ar-preset-name {
+  font-size: 13px;
+  color: var(--text);
 }
 
 .ar-preset-preview {
-  margin-top: 6px;
+  margin-top: 4px;
   padding: 8px 10px;
-  border-radius: 8px;
+  border-radius: var(--radius-xs);
   background: var(--surface-2);
 }
 
@@ -2296,6 +3400,7 @@ watch(
   word-break: break-all;
 }
 
+/* Picker Modal */
 .ar-picker {
   display: flex;
   flex-direction: column;
@@ -2310,14 +3415,14 @@ watch(
 }
 
 .ar-picker-search {
-  flex: 1 1 200px;
-  min-width: 160px;
+  flex: 1 1 180px;
+  min-width: 150px;
 }
 
 .ar-picker-list {
   display: flex;
   flex-direction: column;
-  max-height: 430px;
+  max-height: 360px;
   overflow: auto;
 }
 
@@ -2331,24 +3436,47 @@ watch(
   min-width: 0;
 }
 
+.ar-proc-group {
+  display: flex;
+  flex-direction: column;
+}
+
+.ar-proc-row {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+  min-width: 0;
+}
+
+.ar-expand-btn {
+  flex: none;
+  white-space: nowrap;
+}
+
 .ar-picker-item {
   display: flex;
   align-items: center;
-  gap: 12px;
+  gap: 10px;
+  flex: 1 1 auto;
   width: 100%;
-  padding: 9px 10px;
+  min-height: 40px;
+  padding: 7px 10px;
   border: 0;
-  border-radius: 8px;
+  border-radius: var(--radius-xs);
   background: transparent;
   color: var(--text);
   text-align: left;
   cursor: pointer;
-  transition: background 0.12s ease;
+  transition: background var(--dur-fast) var(--ease);
   min-width: 0;
 }
 
 .ar-picker-item:hover:not(:disabled) {
-  background: var(--surface-2);
+  background: var(--hover);
+}
+
+.ar-picker-item.selected {
+  background: var(--accent-soft);
 }
 
 .ar-picker-item:disabled {
@@ -2356,20 +3484,23 @@ watch(
   cursor: not-allowed;
 }
 
-.ar-app-slot {
+.ar-check-box {
   display: inline-flex;
   align-items: center;
   justify-content: center;
-  width: 28px;
-  height: 28px;
+  width: 18px;
+  height: 18px;
+  border-radius: 5px;
+  border: 1.5px solid var(--border);
+  background: transparent;
+  color: var(--on-accent);
   flex: none;
+  transition: background var(--dur-fast) var(--ease), border-color var(--dur-fast) var(--ease);
 }
 
-.ar-app-icon {
-  width: 26px;
-  height: 26px;
-  border-radius: 6px;
-  object-fit: contain;
+.ar-check-box.checked {
+  border-color: var(--accent);
+  background: var(--accent);
 }
 
 .ar-picker-meta {
@@ -2390,30 +3521,25 @@ watch(
 }
 
 .ar-picker-arrow {
-  color: var(--text-3, var(--text-2));
+  color: var(--text-3);
   opacity: 0;
   flex: none;
-  transition: opacity 0.12s ease;
+  transition: opacity var(--dur-fast) var(--ease);
 }
 
 .ar-picker-item:hover:not(:disabled) .ar-picker-arrow {
   opacity: 1;
 }
 
-.ar-proc-group {
-  display: flex;
-  flex-direction: column;
-}
-
 .ar-instance-item {
   display: flex;
   align-items: center;
-  justify-content: space-between;
   gap: 10px;
   width: 100%;
-  padding: 6px 10px 6px 50px;
+  min-height: 36px;
+  padding: 6px 10px 6px 40px;
   border: 0;
-  border-radius: 6px;
+  border-radius: var(--radius-xs);
   background: transparent;
   color: var(--text-2);
   text-align: left;
@@ -2421,7 +3547,142 @@ watch(
 }
 
 .ar-instance-item:hover:not(:disabled) {
-  background: var(--surface-2);
+  background: var(--hover);
   color: var(--text);
+}
+
+.ar-instance-item.selected {
+  background: var(--accent-soft);
+  color: var(--text);
+}
+
+.ar-batch-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding-top: 12px;
+  border-top: 1px solid var(--separator);
+}
+
+.ar-batch-label {
+  font-size: 12.5px;
+  font-weight: 500;
+  color: var(--text-2);
+}
+
+.ar-batch-controls {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ar-batch-target {
+  min-width: 150px;
+  max-width: 220px;
+}
+
+.ar-footer-lead {
+  margin-right: auto;
+}
+
+/* Static proxies one-click pin */
+.ar-pin-section {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 12px;
+  border-radius: var(--radius-sm);
+  background: var(--surface-2);
+}
+
+.ar-pin-title {
+  font-size: 13px;
+  font-weight: 600;
+  color: var(--text);
+}
+
+.ar-pin-row {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 8px;
+  min-width: 0;
+}
+
+.ar-pin-select {
+  flex: 1 1 200px;
+  min-width: 160px;
+}
+
+.ar-pin-alias {
+  flex: 1 1 150px;
+  min-width: 130px;
+}
+
+/* Responsive layout for narrow viewports (360 / 390 / 768px) */
+@container main (max-width: 780px) {
+  .ar-bar-sep {
+    display: none;
+  }
+
+  .ar-rule-row {
+    flex-wrap: wrap;
+    row-gap: 10px;
+  }
+
+  .ar-rule-controls {
+    order: 3;
+    flex: 1 0 100%;
+    padding-left: 40px;
+  }
+
+  .ar-inline-target {
+    flex: 1 1 140px;
+    max-width: none;
+  }
+}
+
+.app-rules-panel.compact .ar-bar-sep {
+  display: none;
+}
+
+.app-rules-panel.compact .ar-bar-right {
+  width: 100%;
+}
+
+.app-rules-panel.compact .ar-search-box {
+  flex: 1 1 140px;
+  width: auto;
+}
+
+.app-rules-panel.compact .ar-rule-row {
+  flex-wrap: wrap;
+  row-gap: 10px;
+}
+
+.app-rules-panel.compact .ar-rule-controls {
+  order: 3;
+  flex: 1 0 100%;
+  padding-left: 0;
+}
+
+.app-rules-panel.compact .ar-inline-action {
+  min-height: var(--touch-min);
+}
+
+.app-rules-panel.compact .ar-inline-target {
+  flex: 1 1 140px;
+  max-width: none;
+  min-height: var(--touch-min);
+}
+
+.app-rules-panel.compact .ar-quick-item,
+.app-rules-panel.compact .ar-picker-item,
+.app-rules-panel.compact .ar-rule-actions .icon-btn {
+  min-height: var(--touch-min);
 }
 </style>
