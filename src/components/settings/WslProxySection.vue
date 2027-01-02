@@ -1,7 +1,7 @@
 <script setup lang="ts">
 import { computed, onMounted, ref, watch } from 'vue'
 import Icon from '../Icon.vue'
-import SelectField from '../SelectField.vue'
+import SelectField, { type SelectOption } from '../SelectField.vue'
 import Toggle from '../Toggle.vue'
 import SettingsRow from './SettingsRow.vue'
 import SettingsSection from './SettingsSection.vue'
@@ -29,7 +29,6 @@ const portText = ref(String(wslConfig.value.port))
 const portError = ref<string | null>(null)
 const targetTypeDraft = ref<string>(wslConfig.value.target_type)
 const targetDraft = ref(wslConfig.value.target ?? '')
-const targetError = ref<string | null>(null)
 
 watch(
   () => wslConfig.value.port,
@@ -42,14 +41,7 @@ watch(
   ([nextType, nextTarget]) => {
     targetTypeDraft.value = nextType
     targetDraft.value = nextTarget ?? ''
-    targetError.value = null
   },
-)
-
-const targetDirty = computed(
-  () =>
-    targetTypeDraft.value !== wslConfig.value.target_type ||
-    targetDraft.value.trim() !== (wslConfig.value.target ?? ''),
 )
 
 const TARGET_TYPES = computed(() => [
@@ -59,18 +51,45 @@ const TARGET_TYPES = computed(() => [
   { value: 'direct', label: tr('直连') },
 ])
 
-const groupNames = computed(() =>
-  store.nodeCatalog.value.filter((g) => !g.hidden && g.name !== 'GLOBAL').map((g) => g.name),
-)
-const nodeNames = computed(() => {
+const groupOptions = computed<SelectOption[]>(() => {
+  const list: SelectOption[] = store.nodeCatalog.value
+    .filter((g) => !g.hidden && g.name !== 'GLOBAL')
+    .map((g) => ({
+      value: g.name,
+      label: g.name,
+      hint: g.now || undefined,
+      groupName: g.name,
+      groupIcon: g.icon,
+      groupType: g.group_type,
+    }))
+  const cur = targetDraft.value.trim()
+  if (targetTypeDraft.value === 'group' && cur && !list.some((o) => o.value === cur)) {
+    list.unshift({ value: cur, label: cur })
+  }
+  return list
+})
+
+const nodeOptions = computed<SelectOption[]>(() => {
   const seen = new Set<string>()
+  const list: SelectOption[] = []
   for (const g of store.nodeCatalog.value) {
     for (const n of g.nodes) {
-      if (n.name && !['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS'].includes(n.name)) seen.add(n.name)
+      if (n.name && !['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS'].includes(n.name) && !seen.has(n.name)) {
+        seen.add(n.name)
+        list.push({ value: n.name, label: n.name, hint: n.node_type || undefined })
+      }
     }
   }
-  return Array.from(seen)
+  const cur = targetDraft.value.trim()
+  if (targetTypeDraft.value === 'node' && cur && !seen.has(cur)) {
+    list.unshift({ value: cur, label: cur })
+  }
+  return list
 })
+
+const targetSelectOptions = computed<SelectOption[]>(() =>
+  targetTypeDraft.value === 'group' ? groupOptions.value : nodeOptions.value,
+)
 
 async function refreshStatus() {
   if (refreshing.value) return
@@ -110,7 +129,6 @@ function commitPort() {
 }
 
 function onTargetTypeChange(next: string) {
-  targetError.value = null
   targetTypeDraft.value = next
   if (next === 'default' || next === 'direct') {
     targetDraft.value = ''
@@ -122,16 +140,10 @@ function onTargetTypeChange(next: string) {
   targetDraft.value = next === wslConfig.value.target_type ? (wslConfig.value.target ?? '') : ''
 }
 
-function commitTarget(requireValue = false) {
-  if (targetTypeDraft.value !== 'group' && targetTypeDraft.value !== 'node') return
-  const trimmed = targetDraft.value.trim()
-  if (!trimmed) {
-    if (requireValue) {
-      targetError.value = tr('请选择或填写固定出站目标')
-    }
-    return
-  }
-  targetError.value = null
+function onTargetSelect(nextTarget: string) {
+  const trimmed = nextTarget.trim()
+  if (!trimmed || (targetTypeDraft.value !== 'group' && targetTypeDraft.value !== 'node')) return
+  targetDraft.value = trimmed
   if (
     targetTypeDraft.value !== wslConfig.value.target_type ||
     trimmed !== (wslConfig.value.target ?? '')
@@ -247,12 +259,7 @@ onMounted(() => {
         </div>
       </SettingsRow>
 
-      <SettingsRow :title="tr('WSL 出站目标')" :stacked="compact">
-        <template #below>
-          <span v-if="targetError" class="field-error small" role="alert" data-testid="wsl-target-error">
-            <Icon name="alert" :size="13" /><span>{{ targetError }}</span>
-          </span>
-        </template>
+      <SettingsRow :title="tr('WSL 出站目标')" :stacked="compact" data-testid="wsl-target-row">
         <div class="wsl-target-controls">
           <SelectField
             :model-value="targetTypeDraft"
@@ -263,33 +270,24 @@ onMounted(() => {
             data-testid="wsl-target-type"
             @update:model-value="(v) => onTargetTypeChange(String(v))"
           />
-          <template v-if="targetTypeDraft === 'group' || targetTypeDraft === 'node'">
-            <input
-              v-model="targetDraft"
-              class="input sm srow-input"
-              :list="targetTypeDraft === 'group' ? 'wsl-group-list' : 'wsl-node-list'"
-              :placeholder="tr('输入或选择目标')"
-              data-testid="wsl-target-input"
-              @input="targetError = null"
-              @blur="commitTarget(false)"
-              @keydown.enter.prevent="commitTarget(true)"
-            />
-            <button
-              v-if="targetDirty || targetError"
-              type="button"
-              class="btn sm"
-              :disabled="busy"
-              data-testid="wsl-target-save"
-              @mousedown.prevent
-              @click="commitTarget(true)"
-            >{{ tr('保存') }}</button>
-          </template>
-          <datalist id="wsl-group-list">
-            <option v-for="g in groupNames" :key="g" :value="g" />
-          </datalist>
-          <datalist id="wsl-node-list">
-            <option v-for="n in nodeNames" :key="n" :value="n" />
-          </datalist>
+          <SelectField
+            v-if="(targetTypeDraft === 'group' || targetTypeDraft === 'node') && targetSelectOptions.length"
+            :model-value="targetDraft"
+            :options="targetSelectOptions"
+            :sheet="compact"
+            size="sm"
+            :node-names="targetTypeDraft === 'node'"
+            :label="targetTypeDraft === 'group' ? tr('目标策略组') : tr('目标节点')"
+            data-testid="wsl-target-select"
+            @update:model-value="(v) => onTargetSelect(String(v))"
+          />
+          <span
+            v-else-if="targetTypeDraft === 'group' || targetTypeDraft === 'node'"
+            class="small muted"
+            data-testid="wsl-target-empty"
+          >
+            {{ tr('暂无可用节点') }}
+          </span>
         </div>
       </SettingsRow>
 
@@ -320,18 +318,23 @@ onMounted(() => {
       </SettingsRow>
 
       <div v-if="status?.shell_export_command" class="srow srow-form wsl-env-box" data-testid="wsl-env-box">
-        <div class="wsl-env-head">
-          <span class="small strong">{{ tr('WSL 终端代理命令') }}</span>
-          <button
-            type="button"
-            class="btn ghost sm"
-            data-testid="wsl-copy-env"
-            @click="copyShellCommand"
-          >
-            <Icon name="copy" :size="13" />{{ tr('复制命令') }}
-          </button>
+        <div class="wsl-code-card">
+          <div class="wsl-env-head">
+            <span class="wsl-env-title small strong">
+              <Icon name="terminal" :size="13" class="muted" />
+              <span>{{ tr('WSL 终端代理命令') }}</span>
+            </span>
+            <button
+              type="button"
+              class="btn sm tonal"
+              data-testid="wsl-copy-env"
+              @click="copyShellCommand"
+            >
+              <Icon name="copy" :size="13" />{{ tr('复制命令') }}
+            </button>
+          </div>
+          <pre class="wsl-cmd mono small" data-testid="wsl-env-command">{{ status.shell_export_command }}</pre>
         </div>
-        <code class="wsl-cmd mono small" data-testid="wsl-env-command">{{ status.shell_export_command }}</code>
       </div>
     </template>
   </SettingsSection>
@@ -349,7 +352,15 @@ onMounted(() => {
   display: flex;
   flex-direction: column;
   align-items: stretch;
+}
+.wsl-code-card {
+  display: flex;
+  flex-direction: column;
   gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border);
+  background: var(--sunken);
 }
 .wsl-env-head {
   display: flex;
@@ -357,12 +368,17 @@ onMounted(() => {
   justify-content: space-between;
   width: 100%;
   gap: 8px;
+  flex-wrap: wrap;
+}
+.wsl-env-title {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
 }
 .wsl-cmd {
-  display: block;
-  padding: 8px 10px;
-  border-radius: var(--radius-control);
-  background: var(--sunken);
+  margin: 0;
+  line-height: 1.5;
+  white-space: pre-wrap;
   overflow-wrap: anywhere;
   user-select: text;
 }

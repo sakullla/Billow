@@ -49,6 +49,8 @@ const remainingSecs = computed(() => {
   return Math.max(0, Math.ceil((current.value.expiresAtMs - nowMs.value) / 1000))
 })
 
+const isUrgent = computed(() => remainingSecs.value <= 10)
+
 const formattedArgs = computed(() => {
   if (!current.value) return ''
   try {
@@ -85,32 +87,32 @@ async function decide(approved: boolean) {
     :subtitle="pending.length > 1 ? tr('待确认队列：剩余 {0} 项', { 0: pending.length }) : tr('超时将自动拒绝，请核对调用方与影响范围')"
     :close-on-backdrop="false"
     detent="auto"
-    data-testid="mcp-confirm-modal"
     @close="decide(false)"
   >
-    <div class="mcp-confirm">
-      <div class="mcp-confirm-banner" role="alert">
-        <Icon name="shield" :size="18" class="mcp-confirm-icon" />
-        <div class="min0">
-          <div class="mcp-confirm-action">{{ current.actionSummary || current.tool }}</div>
-          <p v-if="current.impactSummary" class="mcp-confirm-impact">{{ current.impactSummary }}</p>
+    <div class="mcp-confirm" data-testid="mcp-confirm-modal">
+      <div class="mcp-confirm-hero" :class="{ urgent: isUrgent }" role="alert" data-testid="mcp-confirm-summary">
+        <div class="mcp-confirm-hero-top">
+          <span class="mcp-confirm-eyebrow">
+            <Icon name="shield-alert" :size="15" class="mcp-confirm-icon" />
+            <span>{{ tr('操作摘要与影响范围') }}</span>
+          </span>
+          <span class="mcp-confirm-countdown mono tabular" :class="{ urgent: isUrgent }" data-testid="mcp-confirm-countdown">
+            <Icon name="clock" :size="13" />
+            <span>{{ tr('{0} 秒后自动拒绝', { 0: remainingSecs }) }}</span>
+          </span>
         </div>
+        <div class="mcp-confirm-action">{{ current.actionSummary || current.tool }}</div>
+        <p v-if="current.impactSummary" class="mcp-confirm-impact">{{ current.impactSummary }}</p>
       </div>
 
       <dl class="mcp-confirm-meta">
         <div>
           <dt>{{ tr('调用方') }}</dt>
-          <dd class="mono">{{ current.clientName }} ({{ transportLabel }})</dd>
+          <dd class="mono">{{ current.clientName }} · {{ transportLabel }}</dd>
         </div>
         <div>
           <dt>{{ tr('工具名称') }}</dt>
           <dd class="mono">{{ current.tool }}</dd>
-        </div>
-        <div>
-          <dt>{{ tr('剩余确认时间') }}</dt>
-          <dd class="mono" :class="{ urgent: remainingSecs <= 10 }">
-            {{ tr('{0} 秒后自动拒绝', { 0: remainingSecs }) }}
-          </dd>
         </div>
       </dl>
 
@@ -123,7 +125,7 @@ async function decide(approved: boolean) {
     <template #footer>
       <button
         type="button"
-        class="btn"
+        class="btn ghost"
         :disabled="busy"
         data-testid="mcp-confirm-deny"
         @click="decide(false)"
@@ -151,64 +153,101 @@ async function decide(approved: boolean) {
   min-width: 0;
 }
 
-.mcp-confirm-banner {
+.mcp-confirm-hero {
   display: flex;
-  align-items: flex-start;
-  gap: 10px;
-  padding: 12px;
-  border-radius: 10px;
+  flex-direction: column;
+  gap: 8px;
+  padding: 14px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border);
   background: var(--fair-soft);
   color: var(--text);
 }
 
-.mcp-confirm-icon {
-  flex: none;
-  margin-top: 2px;
+.mcp-confirm-hero.urgent {
+  background: var(--poor-soft);
+}
+
+.mcp-confirm-hero-top {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+
+.mcp-confirm-eyebrow {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  font-size: var(--text-sm);
+  font-weight: 600;
   color: var(--fair-ink);
 }
 
+.mcp-confirm-hero.urgent .mcp-confirm-eyebrow {
+  color: var(--poor-ink);
+}
+
+.mcp-confirm-icon {
+  flex: none;
+}
+
+.mcp-confirm-countdown {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  font-size: var(--text-sm);
+  font-weight: 560;
+  color: var(--text-2);
+}
+
+.mcp-confirm-countdown.urgent {
+  color: var(--poor-ink);
+  font-weight: 650;
+}
+
 .mcp-confirm-action {
-  font-weight: 600;
-  font-size: 14px;
+  font-weight: 650;
+  font-size: 15px;
   line-height: 1.4;
+  color: var(--text);
   word-break: break-word;
 }
 
 .mcp-confirm-impact {
-  margin: 4px 0 0;
-  font-size: 12.5px;
+  margin: 0;
+  font-size: 13px;
   color: var(--text-2);
-  line-height: 1.45;
+  line-height: 1.5;
   word-break: break-word;
 }
 
 .mcp-confirm-meta {
   display: grid;
-  grid-template-columns: repeat(auto-fit, minmax(160px, 1fr));
-  gap: 10px 14px;
+  grid-template-columns: repeat(auto-fit, minmax(170px, 1fr));
+  gap: 10px 16px;
   margin: 0;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  background: var(--surface-2);
 }
 
 .mcp-confirm-meta dt {
-  font-size: 11.5px;
+  font-size: var(--text-xs);
   color: var(--text-3);
   margin-bottom: 2px;
 }
 
 .mcp-confirm-meta dd {
   margin: 0;
-  font-size: 13px;
+  font-size: var(--text-md);
   color: var(--text);
   word-break: break-all;
 }
 
-.mcp-confirm-meta dd.urgent {
-  color: var(--poor-ink);
-  font-weight: 600;
-}
-
 .mcp-confirm-args-label {
-  font-size: 12px;
+  font-size: var(--text-sm);
   color: var(--text-2);
   margin-bottom: 6px;
 }
@@ -218,9 +257,9 @@ async function decide(approved: boolean) {
   padding: 10px 12px;
   max-height: 180px;
   overflow: auto;
-  border-radius: 8px;
-  background: var(--surface-2);
-  font-size: 12px;
+  border-radius: var(--radius-control);
+  background: var(--sunken);
+  font-size: var(--text-sm);
   line-height: 1.45;
   white-space: pre-wrap;
   word-break: break-word;

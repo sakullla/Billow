@@ -17,20 +17,42 @@ const serverMode = useServerMode()
 const status = computed(() => store.mcpStatus.value)
 const busy = computed(() => Boolean(store.busy.mcp))
 const showStdio = computed(() => !serverMode.value && !status.value.headless)
+const stdioActive = computed(() => showStdio.value && status.value.stdioEnabled)
+const httpActive = computed(() => status.value.httpEnabled)
+const anyMcpActive = computed(() => Boolean(stdioActive.value || httpActive.value))
+
+type McpClientPreset = 'claude' | 'cursor' | 'codex' | 'json'
+type McpConfigTransport = 'stdio' | 'http'
+type McpAuditDecisionFilter = 'all' | 'approved' | 'denied' | 'error'
 
 const portText = ref(String(status.value.httpPort))
 const portError = ref<string | null>(null)
 const freshToken = ref<McpTokenResetView | null>(null)
 const tokenVisible = ref(false)
+const clientPreset = ref<McpClientPreset>('claude')
+const configTransport = ref<McpConfigTransport>(stdioActive.value ? 'stdio' : 'http')
 const auditOpen = ref(false)
 const auditLoading = ref(false)
 const auditEntries = ref<McpAuditEntry[]>([])
+const auditFilter = ref<McpAuditDecisionFilter>('all')
 
 watch(
   () => status.value.httpPort,
   (next) => {
     if (!portError.value) portText.value = String(next)
   },
+)
+
+watch(
+  [stdioActive, httpActive],
+  ([hasStdio, hasHttp]) => {
+    if (configTransport.value === 'stdio' && !hasStdio && hasHttp) {
+      configTransport.value = 'http'
+    } else if (configTransport.value === 'http' && !hasHttp && hasStdio) {
+      configTransport.value = 'stdio'
+    }
+  },
+  { immediate: true },
 )
 
 onBeforeUnmount(() => {
@@ -44,7 +66,29 @@ const TIERS = computed<{ id: McpPermissionTier; label: string }[]>(() => [
   { id: 'full_ops', label: tr('完整运维') },
 ])
 
-const anyMcpActive = computed(() => Boolean((showStdio.value && status.value.stdioEnabled) || status.value.httpEnabled))
+const CLIENT_PRESETS = computed<{ id: McpClientPreset; label: string }[]>(() => [
+  { id: 'claude', label: 'Claude Code' },
+  { id: 'cursor', label: 'Cursor' },
+  { id: 'codex', label: 'Codex' },
+  { id: 'json', label: tr('通用 JSON') },
+])
+
+const TRANSPORT_OPTIONS = computed<{ id: McpConfigTransport; label: string }[]>(() => [
+  { id: 'stdio', label: tr('CLI stdio') },
+  { id: 'http', label: tr('本地 HTTP') },
+])
+
+const AUDIT_FILTERS = computed<{ id: McpAuditDecisionFilter; label: string }[]>(() => [
+  { id: 'all', label: tr('全部决策') },
+  { id: 'approved', label: tr('已批准') },
+  { id: 'denied', label: tr('已拒绝') },
+  { id: 'error', label: tr('失败') },
+])
+
+const effectiveTransport = computed<McpConfigTransport>(() => {
+  if (stdioActive.value && httpActive.value) return configTransport.value
+  return httpActive.value ? 'http' : 'stdio'
+})
 
 const tierHint = computed(() => {
   if (status.value.permissionTier === 'full_ops') {
@@ -61,6 +105,99 @@ const tierHint = computed(() => {
 const httpBadge = computed(() => {
   if (!status.value.httpEnabled) return undefined
   return status.value.httpRunning ? tr('监听中') : undefined
+})
+
+const presetTargetMeta = computed(() => {
+  if (clientPreset.value === 'claude') return 'CLI'
+  if (clientPreset.value === 'cursor') return '.cursor/mcp.json'
+  if (clientPreset.value === 'codex') return '~/.codex/config.toml'
+  return 'mcp.json'
+})
+
+const clientConfigSnippet = computed(() => {
+  const transport = effectiveTransport.value
+  const httpConfigObj = freshToken.value?.httpClientConfig ?? status.value.httpClientConfigMasked
+  if (clientPreset.value === 'cursor' || clientPreset.value === 'json') {
+    return JSON.stringify(transport === 'http' ? httpConfigObj : status.value.stdioClientConfig, null, 2)
+  }
+
+  if (transport === 'stdio') {
+    const servers = (
+      status.value.stdioClientConfig as {
+        mcpServers?: Record<string, { command?: unknown; args?: unknown }>
+      }
+    )?.mcpServers
+    const billow = servers?.billow
+    const cmd = typeof billow?.command === 'string' && billow.command.trim() ? billow.command.trim() : 'billow'
+    const args = Array.isArray(billow?.args) && billow.args.length ? billow.args.map(String) : ['mcp']
+
+    if (clientPreset.value === 'claude') {
+      return `claude mcp add --transport stdio billow -- ${[cmd, ...args].join(' ')}`
+    }
+    return [
+      '[mcp_servers.billow]',
+      `command = ${JSON.stringify(cmd)}`,
+      `args = ${JSON.stringify(args)}`,
+    ].join('\n')
+  }
+
+  const httpServers = (
+    httpConfigObj as {
+      mcpServers?: Record<string, { url?: unknown; headers?: Record<string, unknown> }>
+    }
+  )?.mcpServers
+  const httpBillow = httpServers?.billow
+  const url =
+    typeof httpBillow?.url === 'string' && httpBillow.url.trim()
+      ? httpBillow.url.trim()
+      : status.value.httpEndpointUrl
+  const authHeader =
+    typeof httpBillow?.headers?.Authorization === 'string' && httpBillow.headers.Authorization.trim()
+      ? httpBillow.headers.Authorization.trim()
+      : `Bearer ${freshToken.value?.token || status.value.tokenMasked || '****'}`
+
+  if (clientPreset.value === 'claude') {
+    return `claude mcp add --transport http billow ${url} --header "Authorization: ${authHeader}"`
+  }
+  return [
+    '[mcp_servers.billow]',
+    `url = ${JSON.stringify(url)}`,
+    `http_headers = { Authorization = ${JSON.stringify(authHeader)} }`,
+  ].join('\n')
+})
+
+function auditCategory(entry: McpAuditEntry): Exclude<McpAuditDecisionFilter, 'all'> {
+  const d = (entry.decision || '').toLowerCase()
+  if (entry.error || d.includes('error') || d.includes('fail')) return 'error'
+  if (d.includes('deny') || d.includes('denied') || d.includes('reject') || d.includes('timeout') || d.includes('block')) {
+    return 'denied'
+  }
+  return 'approved'
+}
+
+function decisionLabel(entry: McpAuditEntry): string {
+  const cat = auditCategory(entry)
+  if (cat === 'error') return tr('失败')
+  if (cat === 'denied') return tr('已拒绝')
+  return tr('已批准')
+}
+
+function decisionTone(entry: McpAuditEntry): string {
+  const cat = auditCategory(entry)
+  if (cat === 'error') return 'poor'
+  if (cat === 'denied') return 'warn'
+  return 'ok'
+}
+
+function transportLabel(raw: string): string {
+  const lower = (raw || '').toLowerCase()
+  if (lower === 'http' || lower === 'streamable_http') return tr('本地 HTTP')
+  return tr('CLI stdio')
+}
+
+const filteredAuditEntries = computed(() => {
+  if (auditFilter.value === 'all') return auditEntries.value
+  return auditEntries.value.filter((entry) => auditCategory(entry) === auditFilter.value)
 })
 
 async function onChangeTier(tier: McpPermissionTier) {
@@ -96,20 +233,18 @@ async function resetToken() {
   }
 }
 
-async function copyStdioConfig() {
-  const json = JSON.stringify(status.value.stdioClientConfig, null, 2)
-  await store.copyText(json, tr('已复制 MCP stdio 客户端配置'))
-}
-
-async function copyHttpConfig() {
-  const configObj = freshToken.value?.httpClientConfig ?? status.value.httpClientConfigMasked
-  const json = JSON.stringify(configObj, null, 2)
-  await store.copyText(
-    json,
-    freshToken.value
-      ? tr('已复制 MCP HTTP 客户端配置（含新令牌）')
-      : tr('已复制 MCP HTTP 客户端配置（令牌已脱敏，如需明文请先重置令牌）'),
-  )
+async function copyClientConfig() {
+  const text = clientConfigSnippet.value
+  if (effectiveTransport.value === 'http') {
+    await store.copyText(
+      text,
+      freshToken.value
+        ? tr('已复制 MCP HTTP 客户端配置（含新令牌）')
+        : tr('已复制 MCP HTTP 客户端配置（令牌已脱敏，如需明文请先重置令牌）'),
+    )
+    return
+  }
+  await store.copyText(text, tr('已复制 MCP stdio 客户端配置'))
 }
 
 async function copyFreshToken() {
@@ -118,6 +253,7 @@ async function copyFreshToken() {
 }
 
 async function openAuditLogs() {
+  auditFilter.value = 'all'
   auditOpen.value = true
   auditLoading.value = true
   try {
@@ -136,7 +272,7 @@ function formatTime(ms: number): string {
 
 function formatArgs(args: unknown): string {
   try {
-    return JSON.stringify(args ?? {})
+    return JSON.stringify(args ?? {}, null, 2)
   } catch {
     return '{}'
   }
@@ -148,7 +284,30 @@ onMounted(() => {
 </script>
 
 <template>
-  <div class="sgroup-part" data-testid="mcp-server-section">
+  <div
+    class="sgroup-part"
+    :data-setting="!anyMcpActive ? 'mcp-server' : undefined"
+    data-testid="mcp-server-section"
+  >
+    <SettingsRow
+      v-if="anyMcpActive"
+      :title="tr('MCP 权限档位')"
+      :description="tierHint"
+      setting="mcp-server"
+      :stacked="compact"
+      data-testid="mcp-server-row"
+    >
+      <Segmented
+        :model-value="status.permissionTier"
+        :options="TIERS"
+        size="sm"
+        :disabled="busy"
+        :label="tr('MCP 权限档位')"
+        data-testid="mcp-tier-select"
+        @update:model-value="onChangeTier"
+      />
+    </SettingsRow>
+
     <SettingsRow
       v-if="showStdio"
       :title="tr('MCP 命令行传输（stdio）')"
@@ -156,24 +315,13 @@ onMounted(() => {
       setting="mcp-stdio"
       data-testid="mcp-stdio-row"
     >
-      <div class="mcp-inline-actions">
-        <button
-          v-if="status.stdioEnabled"
-          type="button"
-          class="btn ghost sm"
-          data-testid="mcp-copy-stdio"
-          @click="copyStdioConfig"
-        >
-          <Icon name="copy" :size="13" />{{ tr('复制配置') }}
-        </button>
-        <Toggle
-          :model-value="status.stdioEnabled"
-          :busy="busy"
-          :label="tr('MCP 命令行传输（stdio）')"
-          data-testid="mcp-stdio-toggle"
-          @update:model-value="onToggleStdio"
-        />
-      </div>
+      <Toggle
+        :model-value="status.stdioEnabled"
+        :busy="busy"
+        :label="tr('MCP 命令行传输（stdio）')"
+        data-testid="mcp-stdio-toggle"
+        @update:model-value="onToggleStdio"
+      />
     </SettingsRow>
 
     <SettingsRow
@@ -194,26 +342,6 @@ onMounted(() => {
         :label="tr('MCP 本地 HTTP 服务')"
         data-testid="mcp-http-toggle"
         @update:model-value="onToggleHttp"
-      />
-    </SettingsRow>
-
-    <SettingsRow
-      v-if="anyMcpActive"
-      nested
-      :title="tr('MCP 权限档位')"
-      :description="tierHint"
-      setting="mcp-server"
-      :stacked="compact"
-      data-testid="mcp-server-row"
-    >
-      <Segmented
-        :model-value="status.permissionTier"
-        :options="TIERS"
-        size="sm"
-        :disabled="busy"
-        :label="tr('MCP 权限档位')"
-        data-testid="mcp-tier-select"
-        @update:model-value="onChangeTier"
       />
     </SettingsRow>
 
@@ -246,7 +374,7 @@ onMounted(() => {
               >{{ tr('保存') }}</button>
             </div>
           </label>
-          <span class="mono small muted" data-testid="mcp-http-url">{{ status.httpEndpointUrl }}</span>
+          <code class="mono small muted mcp-endpoint" data-testid="mcp-http-url">{{ status.httpEndpointUrl }}</code>
         </div>
         <p v-if="portError" class="field-error small" role="alert" data-testid="mcp-http-port-error">
           <Icon name="alert" :size="13" /><span>{{ portError }}</span>
@@ -289,18 +417,45 @@ onMounted(() => {
             >
               <Icon name="refresh" :size="13" />{{ tr('重置令牌') }}
             </button>
-            <button
-              type="button"
-              class="btn sm tonal"
-              data-testid="mcp-copy-http-config"
-              @click="copyHttpConfig"
-            >
-              <Icon name="copy" :size="13" />{{ tr('复制客户端配置') }}
-            </button>
           </div>
         </div>
       </div>
     </template>
+
+    <div v-if="anyMcpActive" class="srow srow-form nested mcp-presets-box" data-testid="mcp-client-presets">
+      <div class="mcp-presets-head">
+        <Segmented
+          v-model="clientPreset"
+          :options="CLIENT_PRESETS"
+          size="sm"
+          :label="tr('复制客户端配置')"
+          data-testid="mcp-client-preset"
+        />
+        <Segmented
+          v-if="stdioActive && httpActive"
+          v-model="configTransport"
+          :options="TRANSPORT_OPTIONS"
+          size="sm"
+          :label="tr('传输方式')"
+          data-testid="mcp-client-transport"
+        />
+      </div>
+
+      <div class="mcp-code-card">
+        <div class="mcp-code-head">
+          <span class="mono small muted">{{ presetTargetMeta }} · {{ transportLabel(effectiveTransport) }}</span>
+          <button
+            type="button"
+            class="btn sm tonal"
+            data-testid="mcp-copy-client-config"
+            @click="copyClientConfig"
+          >
+            <Icon name="copy" :size="13" />{{ tr('复制客户端配置') }}
+          </button>
+        </div>
+        <pre class="mcp-code-pre mono small" data-testid="mcp-client-config-preview">{{ clientConfigSnippet }}</pre>
+      </div>
+    </div>
 
     <SettingsRow
       v-if="anyMcpActive"
@@ -321,25 +476,45 @@ onMounted(() => {
       @close="auditOpen = false"
     >
       <div class="mcp-audit-body" data-testid="mcp-audit-modal">
+        <div class="mcp-audit-toolbar">
+          <Segmented
+            v-model="auditFilter"
+            :options="AUDIT_FILTERS"
+            size="sm"
+            :label="tr('全部决策')"
+            data-testid="mcp-audit-filter"
+          />
+          <span v-if="!auditLoading" class="small muted tabular">{{ filteredAuditEntries.length }}</span>
+        </div>
+
         <div v-if="auditLoading" class="muted small mcp-audit-empty">
           <span class="spinner xs" aria-hidden="true" /><span>{{ tr('正在读取…') }}</span>
         </div>
-        <p v-else-if="!auditEntries.length" class="muted small mcp-audit-empty" data-testid="mcp-audit-empty">
-          {{ tr('暂无 MCP 审计记录') }}
+        <p v-else-if="!filteredAuditEntries.length" class="muted small mcp-audit-empty" data-testid="mcp-audit-empty">
+          {{ auditEntries.length ? tr('无匹配项') : tr('暂无 MCP 审计记录') }}
         </p>
         <ul v-else class="mcp-audit-list" data-testid="mcp-audit-list">
-          <li v-for="(entry, idx) in auditEntries" :key="`${entry.timestampMs}-${idx}`" class="mcp-audit-item">
+          <li
+            v-for="(entry, idx) in filteredAuditEntries"
+            :key="`${entry.timestampMs}-${idx}`"
+            class="mcp-audit-item"
+            data-testid="mcp-audit-item"
+          >
             <div class="mcp-audit-head">
               <span class="mono small strong">{{ entry.tool }}</span>
-              <span class="mcp-badge">{{ entry.decision }}</span>
-              <span class="mcp-badge">{{ entry.transport }}</span>
-              <span class="muted small mono">{{ formatTime(entry.timestampMs) }} · {{ entry.durationMs }}ms</span>
+              <span class="mcp-decision" :class="decisionTone(entry)">{{ decisionLabel(entry) }}</span>
+              <span class="muted small mono">
+                {{ transportLabel(entry.transport) }} · {{ formatTime(entry.timestampMs) }} · {{ entry.durationMs }}ms
+              </span>
             </div>
             <div class="muted small">
               {{ entry.clientName || 'MCP Client' }} · {{ entry.tier }}
               <span v-if="entry.error" class="field-error"> · {{ entry.error }}</span>
             </div>
-            <code class="mono small mcp-audit-args">{{ formatArgs(entry.redactedArgs) }}</code>
+            <details class="mcp-audit-args-fold">
+              <summary class="small muted">{{ tr('调用参数（已脱敏）') }}</summary>
+              <pre class="mono small mcp-audit-args">{{ formatArgs(entry.redactedArgs) }}</pre>
+            </details>
           </li>
         </ul>
       </div>
@@ -360,13 +535,16 @@ onMounted(() => {
   gap: 6px;
   margin-top: 6px;
 }
-.mcp-http-box {
+.mcp-http-box,
+.mcp-presets-box {
   display: flex;
   flex-direction: column;
+  align-items: stretch;
   gap: 10px;
 }
 .mcp-http-row,
-.mcp-token-row {
+.mcp-token-row,
+.mcp-presets-head {
   display: flex;
   align-items: center;
   justify-content: space-between;
@@ -379,6 +557,9 @@ onMounted(() => {
   gap: 8px;
   flex-wrap: wrap;
 }
+.mcp-endpoint {
+  overflow-wrap: anywhere;
+}
 .mcp-token-meta {
   display: flex;
   align-items: center;
@@ -386,15 +567,47 @@ onMounted(() => {
   flex-wrap: wrap;
 }
 .mcp-token-value {
-  padding: 2px 6px;
-  border-radius: var(--radius-control);
+  padding: 2px 7px;
+  border-radius: var(--radius-xs);
   background: var(--sunken);
   word-break: break-all;
+}
+.mcp-code-card {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  padding: 10px 12px;
+  border-radius: var(--radius-control);
+  border: 1px solid var(--border);
+  background: var(--sunken);
+}
+.mcp-code-head {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  flex-wrap: wrap;
+}
+.mcp-code-pre {
+  margin: 0;
+  max-height: 150px;
+  overflow: auto;
+  line-height: 1.45;
+  white-space: pre-wrap;
+  word-break: break-word;
+  user-select: text;
 }
 .mcp-audit-body {
   display: flex;
   flex-direction: column;
+  gap: 10px;
+}
+.mcp-audit-toolbar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
   gap: 8px;
+  flex-wrap: wrap;
 }
 .mcp-audit-empty {
   display: flex;
@@ -408,13 +621,13 @@ onMounted(() => {
   padding: 0;
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 10px;
 }
 .mcp-audit-item {
   display: flex;
   flex-direction: column;
   gap: 4px;
-  padding-bottom: 8px;
+  padding-bottom: 10px;
   border-bottom: 1px solid var(--separator);
 }
 .mcp-audit-item:last-child {
@@ -423,23 +636,39 @@ onMounted(() => {
 }
 .mcp-audit-head {
   display: flex;
-  align-items: center;
+  align-items: baseline;
   flex-wrap: wrap;
-  gap: 6px;
+  gap: 8px;
 }
-.mcp-badge {
-  font-size: 11px;
-  line-height: 1.4;
-  padding: 1px 7px;
-  border-radius: 999px;
-  background: var(--surface-2);
-  color: var(--text-2);
+.mcp-decision {
+  font-size: var(--text-sm);
+  font-weight: 560;
+}
+.mcp-decision.ok {
+  color: var(--good-ink);
+}
+.mcp-decision.warn {
+  color: var(--fair-ink);
+}
+.mcp-decision.poor {
+  color: var(--poor-ink);
+}
+.mcp-audit-args-fold {
+  margin-top: 2px;
+}
+.mcp-audit-args-fold > summary {
+  cursor: pointer;
+  user-select: none;
+  display: inline-block;
 }
 .mcp-audit-args {
-  display: block;
-  padding: 4px 6px;
-  border-radius: var(--radius-control);
+  margin: 6px 0 0;
+  padding: 6px 8px;
+  border-radius: var(--radius-xs);
   background: var(--sunken);
   overflow-wrap: anywhere;
+  white-space: pre-wrap;
+  max-height: 160px;
+  overflow: auto;
 }
 </style>

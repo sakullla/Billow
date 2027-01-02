@@ -1,8 +1,9 @@
 <script setup lang="ts">
 import { computed, onMounted, reactive, ref, watch } from 'vue'
 import Icon from '../Icon.vue'
+import Menu, { type MenuItem } from '../Menu.vue'
 import Segmented from '../Segmented.vue'
-import SelectField from '../SelectField.vue'
+import SelectField, { type SelectOption } from '../SelectField.vue'
 import Toggle from '../Toggle.vue'
 import EditorDialog from './EditorDialog.vue'
 import SettingsRow from './SettingsRow.vue'
@@ -33,6 +34,28 @@ const wslPort = computed(() => (snap.value.settings.wsl_proxy?.enabled ? snap.va
 
 const firewallDrift = ref<FirewallDriftReport | null>(null)
 const firewallBusy = ref(false)
+
+const openMenuId = ref<string | null>(null)
+const menuAnchors = new Map<string, HTMLElement>()
+function setMenuAnchor(id: string, el: unknown) {
+  if (el instanceof HTMLElement) menuAnchors.set(id, el)
+  else menuAnchors.delete(id)
+}
+
+function inboundMenuItems(): MenuItem[] {
+  return [
+    { id: 'copy', label: tr('复制代理地址'), icon: 'copy' },
+    { id: 'edit', label: tr('编辑'), icon: 'edit', testId: 'custom-inbound-edit', disabled: busy.value },
+    { id: 'delete', label: tr('删除'), icon: 'trash', danger: true, testId: 'custom-inbound-delete', disabled: busy.value },
+  ]
+}
+
+function onInboundMenuSelect(entry: CustomInbound, item: MenuItem) {
+  openMenuId.value = null
+  if (item.id === 'copy') void copyInboundUrl(entry)
+  else if (item.id === 'edit') openEdit(entry)
+  else if (item.id === 'delete') void removeInbound(entry.id)
+}
 
 async function checkFirewallDrift() {
   if (!isWindowsDesktop.value || !hasLanInbound.value) {
@@ -81,20 +104,45 @@ const TARGET_TYPES = computed(() => [
   { value: 'direct', label: tr('直连') },
 ])
 
-const groupNames = computed(() =>
-  store.nodeCatalog.value.filter((g) => !g.hidden && g.name !== 'GLOBAL').map((g) => g.name),
-)
-const nodeNames = computed(() => {
+const groupOptions = computed<SelectOption[]>(() => {
+  const list: SelectOption[] = store.nodeCatalog.value
+    .filter((g) => !g.hidden && g.name !== 'GLOBAL')
+    .map((g) => ({
+      value: g.name,
+      label: g.name,
+      hint: g.now || undefined,
+      groupName: g.name,
+      groupIcon: g.icon,
+      groupType: g.group_type,
+    }))
+  const cur = form.target.trim()
+  if (form.target_type === 'group' && cur && !list.some((o) => o.value === cur)) {
+    list.unshift({ value: cur, label: cur })
+  }
+  return list
+})
+
+const nodeOptions = computed<SelectOption[]>(() => {
   const seen = new Set<string>()
+  const list: SelectOption[] = []
   for (const g of store.nodeCatalog.value) {
     for (const n of g.nodes) {
-      if (n.name && !['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS'].includes(n.name)) {
+      if (n.name && !['DIRECT', 'REJECT', 'REJECT-DROP', 'PASS'].includes(n.name) && !seen.has(n.name)) {
         seen.add(n.name)
+        list.push({ value: n.name, label: n.name, hint: n.node_type || undefined })
       }
     }
   }
-  return Array.from(seen)
+  const cur = form.target.trim()
+  if (form.target_type === 'node' && cur && !seen.has(cur)) {
+    list.unshift({ value: cur, label: cur })
+  }
+  return list
 })
+
+const targetSelectOptions = computed<SelectOption[]>(() =>
+  form.target_type === 'group' ? groupOptions.value : nodeOptions.value,
+)
 
 function protocolLabel(proto: CustomInboundProtocol): string {
   if (proto === 'socks5') return 'SOCKS5'
@@ -140,6 +188,7 @@ async function removeInbound(id: string) {
 // ── Editor dialog
 const editorOpen = ref(false)
 const editingId = ref<string | null>(null)
+const advancedOpen = ref(false)
 const showPassword = ref(false)
 const formError = ref<string | null>(null)
 const initialFormSnapshot = ref('')
@@ -160,6 +209,16 @@ const form = reactive({
 })
 const snapshotForm = () => JSON.stringify(form)
 const formDirty = computed(() => snapshotForm() !== initialFormSnapshot.value)
+
+const advancedCustomCount = computed(() => {
+  let count = 0
+  if (form.username.trim() || form.password) count += 1
+  if (form.allow_lan) count += 1
+  if (!form.udp) count += 1
+  if (!form.bypass_lan) count += 1
+  if (!form.fail_closed) count += 1
+  return count
+})
 
 function nextAvailablePort(): number {
   const used = new Set<number>([mixedPort.value])
@@ -192,6 +251,7 @@ function openCreate() {
   form.target_type = 'default'
   form.target = ''
   form.fail_closed = true
+  advancedOpen.value = false
   initialFormSnapshot.value = snapshotForm()
   editorOpen.value = true
 }
@@ -213,6 +273,7 @@ function openEdit(item: CustomInbound) {
   form.target_type = item.target_type
   form.target = item.target ?? ''
   form.fail_closed = item.fail_closed
+  advancedOpen.value = advancedCustomCount.value > 0
   initialFormSnapshot.value = snapshotForm()
   editorOpen.value = true
 }
@@ -336,27 +397,15 @@ async function saveInbound() {
           </button>
         </div>
       </template>
-      <div class="ci-head-actions">
-        <button
-          v-if="isWindowsDesktop && hasLanInbound"
-          type="button"
-          class="btn ghost sm"
-          :disabled="firewallBusy"
-          data-testid="custom-inbounds-firewall-btn"
-          @click="syncFirewall"
-        >
-          {{ tr('同步防火墙') }}
-        </button>
-        <button
-          type="button"
-          class="btn sm tonal"
-          :disabled="busy || inbounds.length >= 16"
-          data-testid="custom-inbound-add"
-          @click="openCreate"
-        >
-          <Icon name="plus" :size="14" />{{ tr('添加入口') }}
-        </button>
-      </div>
+      <button
+        type="button"
+        class="btn sm tonal"
+        :disabled="busy || inbounds.length >= 16"
+        data-testid="custom-inbound-add"
+        @click="openCreate"
+      >
+        <Icon name="plus" :size="14" />{{ tr('添加入口') }}
+      </button>
     </SettingsRow>
 
     <div
@@ -370,7 +419,17 @@ async function saveInbound() {
       <div class="srow-main min0">
         <div class="ci-item-head">
           <span class="srow-title">{{ item.name }}</span>
-          <span class="ci-endpoint mono">{{ effectiveListen(item) }}:{{ item.port }}</span>
+          <button
+            type="button"
+            class="ci-endpoint-btn mono"
+            :title="tr('复制代理地址')"
+            :aria-label="tr('复制代理地址')"
+            data-testid="custom-inbound-copy"
+            @click="copyInboundUrl(item)"
+          >
+            <span>{{ effectiveListen(item) }}:{{ item.port }}</span>
+            <Icon name="copy" :size="12" />
+          </button>
           <span v-if="item.allow_lan && lanNarrowed" class="ci-tag warn">{{ tr('已收窄') }}</span>
           <span v-if="item.username" class="ci-tag" data-testid="custom-inbound-auth-badge">{{ tr('需认证') }}</span>
         </div>
@@ -380,38 +439,6 @@ async function saveInbound() {
         </div>
       </div>
       <div class="ci-item-actions">
-        <button
-          type="button"
-          class="icon-btn sm"
-          :title="tr('复制代理地址')"
-          :aria-label="tr('复制代理地址')"
-          data-testid="custom-inbound-copy"
-          @click="copyInboundUrl(item)"
-        >
-          <Icon name="copy" :size="14" />
-        </button>
-        <button
-          type="button"
-          class="icon-btn sm"
-          :disabled="busy"
-          :title="tr('编辑')"
-          :aria-label="tr('编辑')"
-          data-testid="custom-inbound-edit"
-          @click="openEdit(item)"
-        >
-          <Icon name="edit" :size="14" />
-        </button>
-        <button
-          type="button"
-          class="icon-btn sm danger-text"
-          :disabled="busy"
-          :title="tr('删除')"
-          :aria-label="tr('删除')"
-          data-testid="custom-inbound-delete"
-          @click="removeInbound(item.id)"
-        >
-          <Icon name="trash" :size="14" />
-        </button>
         <Toggle
           :model-value="item.enabled"
           :disabled="busy"
@@ -419,6 +446,29 @@ async function saveInbound() {
           data-testid="custom-inbound-toggle"
           @update:model-value="(on) => toggleInbound(item.id, on)"
         />
+        <div :ref="(el) => setMenuAnchor(item.id, el)" class="menu-anchor">
+          <button
+            type="button"
+            class="icon-btn sm menu-trigger"
+            :disabled="busy"
+            :title="tr('更多操作')"
+            :aria-label="tr('更多操作')"
+            aria-haspopup="menu"
+            :aria-expanded="openMenuId === item.id"
+            data-testid="custom-inbound-more"
+            @click="openMenuId = openMenuId === item.id ? null : item.id"
+          >
+            <Icon name="more" :size="15" />
+          </button>
+          <Menu
+            :open="openMenuId === item.id"
+            :items="inboundMenuItems()"
+            :anchor="menuAnchors.get(item.id) ?? null"
+            :label="item.name"
+            @select="(choice) => onInboundMenuSelect(item, choice)"
+            @close="openMenuId = null"
+          />
+        </div>
       </div>
     </div>
 
@@ -481,72 +531,103 @@ async function saveInbound() {
           </label>
           <label v-if="form.target_type === 'group' || form.target_type === 'node'" class="field">
             <span>{{ form.target_type === 'group' ? tr('目标策略组') : tr('目标节点') }}</span>
-            <input
-              v-model="form.target"
-              class="input"
-              :list="form.target_type === 'group' ? 'ci-group-list' : 'ci-node-list'"
-              :placeholder="tr('输入或选择目标')"
+            <SelectField
+              :model-value="form.target"
+              :options="targetSelectOptions"
+              :sheet="compact"
+              :node-names="form.target_type === 'node'"
+              :label="form.target_type === 'group' ? tr('目标策略组') : tr('目标节点')"
               data-testid="custom-inbound-target"
+              @update:model-value="(v) => { form.target = String(v) }"
             />
-            <datalist id="ci-group-list">
-              <option v-for="g in groupNames" :key="g" :value="g" />
-            </datalist>
-            <datalist id="ci-node-list">
-              <option v-for="n in nodeNames" :key="n" :value="n" />
-            </datalist>
           </label>
         </div>
 
-        <div class="field">
-          <span>{{ tr('可选认证（留空免认证）') }}</span>
-          <div class="form-grid">
-            <input
-              v-model="form.username"
-              class="input"
-              autocomplete="off"
-              spellcheck="false"
-              :placeholder="tr('用户名')"
-              data-testid="custom-inbound-user"
-            />
-            <div class="input-with-action">
-              <input
-                v-model="form.password"
-                class="input"
-                :type="showPassword ? 'text' : 'password'"
-                autocomplete="new-password"
-                :placeholder="tr('密码')"
-                data-testid="custom-inbound-pass"
-              />
-              <button
-                type="button"
-                class="icon-btn sm"
-                :aria-label="showPassword ? tr('隐藏密码') : tr('显示密码')"
-                @click="showPassword = !showPassword"
-              >
-                <Icon :name="showPassword ? 'eye-off' : 'eye'" :size="14" />
-              </button>
+        <details
+          class="ci-advanced-fold"
+          :open="advancedOpen || undefined"
+          data-testid="custom-inbound-advanced"
+          @toggle="advancedOpen = ($event.target as HTMLDetailsElement).open"
+        >
+          <summary class="ci-advanced-summary">
+            <span class="ci-advanced-title">
+              {{ tr('高级选项') }}
+              <span v-if="advancedCustomCount" class="small muted">
+                · {{ tr('已自定义 {0} 项', { 0: advancedCustomCount }) }}
+              </span>
+            </span>
+            <Icon :name="advancedOpen ? 'chevron-down' : 'chevron-right'" :size="14" class="muted" />
+          </summary>
+
+          <div class="ci-advanced-body">
+            <div class="field">
+              <span>{{ tr('可选认证（留空免认证）') }}</span>
+              <div class="form-grid">
+                <input
+                  v-model="form.username"
+                  class="input"
+                  autocomplete="off"
+                  spellcheck="false"
+                  :placeholder="tr('用户名')"
+                  data-testid="custom-inbound-user"
+                />
+                <div class="input-with-action">
+                  <input
+                    v-model="form.password"
+                    class="input"
+                    :type="showPassword ? 'text' : 'password'"
+                    autocomplete="new-password"
+                    :placeholder="tr('密码')"
+                    data-testid="custom-inbound-pass"
+                  />
+                  <button
+                    type="button"
+                    class="icon-btn sm"
+                    :aria-label="showPassword ? tr('隐藏密码') : tr('显示密码')"
+                    @click="showPassword = !showPassword"
+                  >
+                    <Icon :name="showPassword ? 'eye-off' : 'eye'" :size="14" />
+                  </button>
+                </div>
+              </div>
+            </div>
+
+            <div class="ci-toggle-list">
+              <div class="ci-toggle-row">
+                <span class="ci-toggle-label">{{ tr('允许局域网访问（Windows 自动同步防火墙）') }}</span>
+                <Toggle
+                  v-model="form.allow_lan"
+                  :label="tr('允许局域网访问（Windows 自动同步防火墙）')"
+                  data-testid="custom-inbound-allow-lan"
+                />
+              </div>
+              <div class="ci-toggle-row">
+                <span class="ci-toggle-label">{{ tr('允许 UDP 转发') }}</span>
+                <Toggle
+                  v-model="form.udp"
+                  :label="tr('允许 UDP 转发')"
+                  data-testid="custom-inbound-udp"
+                />
+              </div>
+              <div class="ci-toggle-row">
+                <span class="ci-toggle-label">{{ tr('局域网与私有地址直连绕过') }}</span>
+                <Toggle
+                  v-model="form.bypass_lan"
+                  :label="tr('局域网与私有地址直连绕过')"
+                  data-testid="custom-inbound-bypass-lan"
+                />
+              </div>
+              <div class="ci-toggle-row">
+                <span class="ci-toggle-label">{{ tr('目标失效时阻断') }}</span>
+                <Toggle
+                  v-model="form.fail_closed"
+                  :label="tr('目标失效时阻断')"
+                  data-testid="custom-inbound-fail-closed"
+                />
+              </div>
             </div>
           </div>
-        </div>
-
-        <div class="ci-toggles">
-          <label class="ci-check">
-            <input v-model="form.allow_lan" type="checkbox" data-testid="custom-inbound-allow-lan" />
-            <span>{{ tr('允许局域网访问（Windows 自动同步防火墙）') }}</span>
-          </label>
-          <label class="ci-check">
-            <input v-model="form.udp" type="checkbox" data-testid="custom-inbound-udp" />
-            <span>{{ tr('允许 UDP 转发') }}</span>
-          </label>
-          <label class="ci-check">
-            <input v-model="form.bypass_lan" type="checkbox" data-testid="custom-inbound-bypass-lan" />
-            <span>{{ tr('局域网与私有地址直连绕过') }}</span>
-          </label>
-          <label class="ci-check">
-            <input v-model="form.fail_closed" type="checkbox" data-testid="custom-inbound-fail-closed" />
-            <span>{{ tr('目标失效时阻断 (Fail-Closed)') }}</span>
-          </label>
-        </div>
+        </details>
 
         <p v-if="formError" class="field-error small" role="alert" data-testid="custom-inbound-error">
           <Icon name="alert" :size="13" /><span>{{ formError }}</span>
@@ -557,11 +638,10 @@ async function saveInbound() {
 </template>
 
 <style scoped>
-.ci-head-actions,
 .ci-item-actions {
   display: inline-flex;
   align-items: center;
-  gap: 6px;
+  gap: 8px;
   flex-wrap: wrap;
 }
 .ci-item {
@@ -572,16 +652,28 @@ async function saveInbound() {
 }
 .ci-item-head {
   display: flex;
-  align-items: baseline;
+  align-items: center;
   flex-wrap: wrap;
   gap: 8px;
 }
-.ci-endpoint {
-  font-size: 12px;
+.ci-endpoint-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 4px;
+  padding: 2px 6px;
+  border-radius: var(--radius-xs);
+  font-size: var(--text-sm);
   color: var(--text-2);
+  background: var(--sunken);
+  transition: color var(--dur-fast) var(--ease), background var(--dur-fast) var(--ease);
+}
+.ci-endpoint-btn:hover {
+  color: var(--accent-ink);
+  background: var(--accent-soft);
 }
 .ci-tag {
-  font-size: 11.5px;
+  font-size: var(--text-sm);
+  font-weight: 540;
   color: var(--text-2);
 }
 .ci-tag.warn {
@@ -604,17 +696,48 @@ async function saveInbound() {
   flex-wrap: wrap;
   margin-top: 6px;
 }
-.ci-toggles {
+.ci-advanced-fold {
+  border-top: 1px solid var(--separator);
+  padding-top: 10px;
+}
+.ci-advanced-summary {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  cursor: pointer;
+  user-select: none;
+  list-style: none;
+  padding: 4px 0;
+}
+.ci-advanced-summary::-webkit-details-marker {
+  display: none;
+}
+.ci-advanced-title {
+  font-size: var(--text-md);
+  font-weight: 560;
+  color: var(--text);
+}
+.ci-advanced-body {
   display: flex;
   flex-direction: column;
-  gap: 8px;
+  gap: 12px;
+  padding-top: 12px;
 }
-.ci-check {
-  display: inline-flex;
+.ci-toggle-list {
+  display: flex;
+  flex-direction: column;
+  gap: 10px;
+}
+.ci-toggle-row {
+  display: flex;
   align-items: center;
-  gap: 8px;
-  font-size: var(--text-sm);
+  justify-content: space-between;
+  gap: 12px;
+}
+.ci-toggle-label {
+  font-size: var(--text-md);
   color: var(--text);
-  cursor: pointer;
+  line-height: 1.4;
 }
 </style>
