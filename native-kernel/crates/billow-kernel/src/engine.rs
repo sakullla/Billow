@@ -2467,20 +2467,26 @@ struct InboundListeners {
     _tls_watch: Option<Arc<notify::RecommendedWatcher>>,
 }
 
+fn overlapping_standard_inbounds(
+    old_config: &Config,
+    next_config: &Config,
+    failed_port: u16,
+) -> Option<Vec<ExtraInbound>> {
+    let next: Vec<_> = next_config.standard_inbounds()
+        .filter(|entry| entry.addr.port() != 0)
+        .collect();
+    let conflicts: Vec<_> = old_config.standard_inbounds()
+        .filter(|old| next.iter().any(|new| {
+            old.addr.port() == new.addr.port() && old.addr.ip() != new.addr.ip()
+                && (old.addr.ip().is_unspecified() || new.addr.ip().is_unspecified())
+        }))
+        .collect();
+    conflicts.iter().any(|entry| entry.addr.port() == failed_port).then_some(conflicts)
+}
+
 impl InboundListeners {
     fn without_overlapping_standard_ports(&self, next: &Config, failed_port: u16) -> Option<Self> {
-        let next: Vec<_> = next.standard_inbounds()
-            .filter(|entry| !entry.kind.is_transparent() && entry.addr.port() != 0)
-            .collect();
-        let conflicts: Vec<_> = self.context.runtime.config.standard_inbounds()
-            .filter(|old| !old.kind.is_transparent() && next.iter().any(|new| {
-                old.addr.port() == new.addr.port() && old.addr.ip() != new.addr.ip()
-                    && (old.addr.ip().is_unspecified() || new.addr.ip().is_unspecified())
-            }))
-            .collect();
-        if !conflicts.iter().any(|entry| entry.addr.port() == failed_port) {
-            return None;
-        }
+        let conflicts = overlapping_standard_inbounds(&self.context.runtime.config, next, failed_port)?;
         Some(Self {
             context: self.context.clone(),
             tcp: self.tcp.iter().filter(|(_, entry)| !conflicts.contains(entry.as_ref())).cloned().collect(),
@@ -9886,5 +9892,36 @@ rules:
         assert!(inner.is_dns_fail_closed());
 
         kernel.stop().unwrap();
+    }
+
+    #[test]
+    fn without_overlapping_standard_ports_releases_transparent_redir_and_tproxy_on_allow_lan_toggle() {
+        let mut loopback_cfg = crate::config::load_profile_config(
+            "mixed-port: 7893\nallow-lan: false\nrules: ['MATCH,DIRECT']\n",
+            "loopback.yaml",
+        )
+        .unwrap()
+        .config;
+        let mut lan_cfg = crate::config::load_profile_config(
+            "mixed-port: 7893\nallow-lan: true\nrules: ['MATCH,DIRECT']\n",
+            "lan.yaml",
+        )
+        .unwrap()
+        .config;
+        // Set transparent ports explicitly so this runs on every host OS.
+        loopback_cfg.redir_port = 7892;
+        lan_cfg.redir_port = 7892;
+        loopback_cfg.tproxy_port = 7894;
+        lan_cfg.tproxy_port = 7894;
+
+        let to_lan = overlapping_standard_inbounds(&loopback_cfg, &lan_cfg, 7892)
+            .expect("redir-port overlap between 127.0.0.1 and [::] must trigger release");
+        assert!(to_lan.iter().any(|entry| entry.addr.port() == 7892 && entry.kind == InboundKind::Redir));
+        assert!(to_lan.iter().any(|entry| entry.addr.port() == 7894 && entry.kind == InboundKind::Tproxy));
+        assert!(to_lan.iter().any(|entry| entry.addr.port() == 7893 && entry.kind == InboundKind::Mixed));
+
+        let to_loopback = overlapping_standard_inbounds(&lan_cfg, &loopback_cfg, 7892)
+            .expect("redir-port overlap between [::] and 127.0.0.1 must also trigger release");
+        assert!(to_loopback.iter().any(|entry| entry.addr.port() == 7892 && entry.kind == InboundKind::Redir));
     }
 }

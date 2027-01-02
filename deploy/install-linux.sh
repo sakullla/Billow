@@ -79,11 +79,17 @@ rewrite_github_url() {
     fi
     case "$GITHUB_MIRROR" in
         *://)
-            printf '%s%s\n' "$GITHUB_MIRROR" "${url#https://}"
+            case "$url" in
+                "${GITHUB_MIRROR}"*) printf '%s\n' "$url" ;;
+                *) printf '%s%s\n' "$GITHUB_MIRROR" "${url#https://}" ;;
+            esac
             ;;
         *)
             prefix="${GITHUB_MIRROR%/}"
-            printf '%s/%s\n' "$prefix" "${url#https://}"
+            case "$url" in
+                "${prefix}/"*) printf '%s\n' "$url" ;;
+                *) printf '%s/%s\n' "$prefix" "${url#https://}" ;;
+            esac
             ;;
     esac
 }
